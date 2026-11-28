@@ -3760,6 +3760,99 @@ async fn production_stop_recovers_open_capability_tokens() {
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
+#[tokio::test]
+async fn production_stop_interrupts_a_published_capability_token_like_base() {
+    let path = temporary_db_path();
+    let workspace = path.with_file_name(format!("ws-cap-published-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let state = AgentGatewayState::with_agent_source_and_sqlite(
+        AgentGatewayConfig::default(),
+        test_source(),
+        &path,
+    )
+    .expect("SQLite gateway should open");
+    let service = state.service();
+    service
+        .set_run_limits(RunLimits::new(8, 8, 65_536, &workspace).expect("limits"))
+        .expect("set limits");
+    let admitted = service
+        .admit(admit_request(None))
+        .await
+        .expect("admit should succeed");
+    let call = ToolCall {
+        id: "call-cap-published".to_string(),
+        name: "read_file".to_string(),
+        arguments: json!({"path": "unread.txt"}),
+    };
+    commit_tool_parent(&service, &admitted.run_id, &call);
+    let (lifecycle, owner) = service
+        .capability_lifecycle(&admitted.run_id)
+        .expect("production lifecycle");
+    let registry_identity = service.tool_registry_snapshot().identity().to_string();
+    let token = match lifecycle
+        .prepare(
+            &owner,
+            PrepareMetadata {
+                run_id: admitted.run_id.clone(),
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                argument_digest: "digest-cap-published".to_string(),
+                registry_identity,
+                risk_class: CapabilityRisk::Read,
+                summary: "published effect".to_string(),
+            },
+        )
+        .expect("prepare should issue a token")
+    {
+        PrepareOutcome::Execute {
+            execution_token, ..
+        } => execution_token,
+        other => panic!("expected execute, got {other:?}"),
+    };
+    let artifacts = rustscript_agent::capabilities::ArtifactCapability::new(
+        lifecycle.as_ref().clone(),
+        owner.clone(),
+        rustscript_agent::capabilities::ArtifactLimits::default(),
+    )
+    .expect("artifacts");
+    let stored = artifacts
+        .put_result(&token, b"published artifact\n", &json!({}))
+        .expect("real published artifact");
+    assert_eq!(stored.len, "published artifact\n".len());
+
+    assert_eq!(service.stop(&admitted.run_id).as_deref(), Some("stopping"));
+    let replayed = common::dispatch_rss(&service, &admitted.run_id, std::slice::from_ref(&call))
+        .expect("stop recovery must dispatch");
+    assert!(
+        !replayed[0].ok,
+        "the managed lifecycle must keep base abort semantics: {:?}",
+        replayed[0]
+    );
+    assert_eq!(
+        replayed[0].error.as_ref().map(|error| error.code.as_str()),
+        Some("interrupted_effect"),
+        "base recovery interrupts even a token whose artifact crossed the fence: {:?}",
+        replayed[0]
+    );
+    assert!(
+        replayed[0].artifacts.is_empty(),
+        "an interrupted receipt must not claim a settled artifact: {:?}",
+        replayed[0]
+    );
+    assert!(
+        artifacts.stored(&stored.id).is_none(),
+        "the managed interrupt must retract the inserted artifact like base"
+    );
+    assert_eq!(
+        artifacts.stored_len(),
+        0,
+        "the interrupted result artifact must not stay visible"
+    );
+    drop(state);
+    std::fs::remove_file(path).expect("temporary SQLite state should be removed");
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
 fn cache_script(tag: &str) -> String {
     format!("pub fn run(context: map) -> map {{ {{status: \"completed\", output: \"{tag}\"}}; }}")
 }

@@ -96,6 +96,9 @@ fn fail_host(error: map) -> map {
     if code == "publication_indeterminate" {
         data = { publication: "indeterminate" };
     }
+    if code == "publication_restored" {
+        data = { publication: "restored" };
+    }
     fail(code, message, data)
 }
 

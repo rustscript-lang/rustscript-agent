@@ -339,7 +339,114 @@ fn compact_overflow_envelope(result: map) -> map {
     compacted
 }
 
-fn enforce_serialized_cap(result: map, cap: int) -> map {
+/// JSON-encoded byte contribution of one string value, including escaping.
+///
+/// The host serializer is the only encoder admitted by this pin, so measuring
+/// two otherwise identical maps isolates the exact escaped size of the string.
+fn json_string_bytes(value: string) -> int {
+    let mut with_value: map = {};
+    with_value.v = value;
+    let mut without_value: map = {};
+    without_value.v = "";
+    let delta: int = encoded_len(with_value) - encoded_len(without_value);
+    if delta < 0 => { 0 } else => { delta }
+}
+
+/// Truncates `text` to at most `limit` JSON-encoded bytes.
+fn truncate_json_bytes(text: string, limit: int) -> string {
+    let mut end: int = 0;
+    let mut used: int = 0;
+    let mut walking: bool = true;
+    while walking && end < text.length {
+        let ch: string = char_at(text, end);
+        let ch_bytes: int = json_string_bytes(ch);
+        if used + ch_bytes > limit {
+            walking = false;
+        } else {
+            used = used + ch_bytes;
+            end = end + 1;
+        }
+    }
+    text[0:end]
+}
+
+/// At most one artifact identity, truncated to its canonical 36-byte form.
+fn bounded_artifacts(artifacts: array) -> array {
+    let mut bounded: array = [];
+    if artifacts.length > 0 {
+        if type(artifacts[0].copy()) == "string" {
+            let first: string = artifacts[0];
+            bounded[0] = truncate_json_bytes(first, 36);
+        }
+    }
+    bounded
+}
+
+fn minimal_terminal_status(data: map) -> map {
+    let mut status: map = {};
+    let name: string = truncate_json_bytes(types::map_string(data, "status", ""), 8);
+    if utf8_len(name) > 0 {
+        status.status = name;
+    }
+    if data.has("exit_code") {
+        status.exit_code = map_int(data, "exit_code", 0);
+    }
+    if data.has("signal") {
+        status.signal = map_int(data, "signal", 0);
+    }
+    status
+}
+
+fn minimal_receipt(ok: bool, code: string, message: string, status: map, artifacts: array) -> map {
+    if ok => {
+        {
+            ok: true,
+            content: "",
+            data: status,
+            error: (),
+            truncated: true,
+            artifacts: artifacts
+        }
+    } else => {
+        let mut error: map = { code: code };
+        if message.length > 0 {
+            error.message = message;
+        }
+        {
+            ok: false,
+            content: "",
+            data: status,
+            error: error,
+            truncated: true,
+            artifacts: artifacts
+        }
+    }
+}
+
+// The MCP coding floor admits this receipt with JSON-escaped text and a
+// canonical artifact ID; the managed dispatch keeps its own overflow result.
+fn minimal_canonical_receipt(result: map) -> map {
+    let ok: bool = map_bool(result, "ok", false);
+    let data: map = types::map_map(result, "data");
+    let error: map = types::map_map(result, "error");
+    let code: string = types::map_string(error, "code", "output_truncated");
+    let message: string = types::map_string(error, "message", "tool result exceeds the configured bound");
+    minimal_receipt(
+        ok,
+        truncate_json_bytes(code, 48),
+        truncate_json_bytes(message, 96),
+        minimal_terminal_status(data),
+        bounded_artifacts(types::map_array(result, "artifacts"))
+    )
+}
+
+/// Applies the serialized output cap.
+///
+/// The managed/agent path keeps the historical `e9da5dc` envelope exactly: a
+/// receipt that cannot hold even the stripped data becomes the canonical
+/// `output_truncated` failure. Only the MCP dispatch configuration selects the
+/// canonical terminal receipt, which keeps terminal status and artifact identity.
+fn enforce_serialized_cap(result: map, cap: int, lossless: bool) -> map {
     let mut bounded: map = result;
     if encoded_len(bounded) > cap {
         bounded.truncated = true;
@@ -353,7 +460,11 @@ fn enforce_serialized_cap(result: map, cap: int) -> map {
         data.stderr = "";
         bounded.data = data;
         if encoded_len(bounded) > cap {
-            bounded = fail_with("output_truncated", "tool result exceeds the configured bound", "", unpublished(), true);
+            if lossless {
+                bounded = minimal_canonical_receipt(bounded);
+            } else {
+                bounded = fail_with("output_truncated", "tool result exceeds the configured bound", "", unpublished(), true);
+            }
         } else {
             let budget: int = cap - encoded_len(bounded);
             bounded.content = truncate_to_bytes(original_content, budget);
@@ -377,11 +488,15 @@ fn enforce_serialized_cap(result: map, cap: int) -> map {
                 data.stderr = "";
                 bounded.data = data;
                 if encoded_len(bounded) > cap {
-                    bounded = fail_with("output_truncated", "tool result exceeds the configured bound", "", unpublished(), true);
-                    if encoded_len(bounded) > cap {
-                        bounded = fail_with("output_truncated", "bounded", "", unpublished(), true);
+                    if lossless {
+                        bounded = minimal_canonical_receipt(bounded);
+                    } else {
+                        bounded = fail_with("output_truncated", "tool result exceeds the configured bound", "", unpublished(), true);
                         if encoded_len(bounded) > cap {
-                            bounded = fail_with("output_truncated", "", "", unpublished(), true);
+                            bounded = fail_with("output_truncated", "bounded", "", unpublished(), true);
+                            if encoded_len(bounded) > cap {
+                                bounded = fail_with("output_truncated", "", "", unpublished(), true);
+                            }
                         }
                     }
                 }
@@ -429,7 +544,8 @@ fn apply_output_bounds(result: map, token: string, config: map, envelope: map) -
                 data.retained_bytes = payload.length;
                 bounded.data = data;
             }
-            bounded = enforce_serialized_cap(bounded, max_output_bytes);
+            let lossless: bool = map_bool(config, "overflow_lossless", false);
+            bounded = enforce_serialized_cap(bounded, max_output_bytes, lossless);
         }
     }
     bounded

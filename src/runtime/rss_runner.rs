@@ -502,8 +502,12 @@ pub fn bundled_tool_registry() -> std::result::Result<ToolRegistry, String> {
 }
 
 fn load_bundled_tool_registry() -> std::result::Result<ToolRegistry, String> {
-    let runner = AgentRunner::from_bundled("rss/tools/registry.rss", AgentConfig::default())
-        .map_err(|error| error.to_string())?;
+    let runner = AgentRunner::from_bundled_provider_disabled(
+        "rss/tools/registry.rss",
+        "run",
+        AgentConfig::default(),
+    )
+    .map_err(|error| error.to_string())?;
     let result = runner
         .run_with_context(json_to_vm_value(
             &json!({"kind": "descriptors", "config": {}}),
@@ -780,6 +784,9 @@ struct RunCancellationInner {
     token: CancellationToken,
     /// Set when a timeout/deadline cannot be represented as `Instant`.
     deadline_overflow: AtomicBool,
+    /// Set by the watcher after it really jumped the VM epoch. A test can wait
+    /// for this acknowledgment instead of racing the watcher's schedule.
+    epoch_advanced: Arc<AtomicBool>,
 }
 
 /// RAII guard that disarms the epoch watcher on every exit path, including panic.
@@ -833,6 +840,7 @@ impl RunCancellation {
                 stop: Arc::new(AtomicBool::new(false)),
                 token: CancellationToken::new(),
                 deadline_overflow: AtomicBool::new(false),
+                epoch_advanced: Arc::new(AtomicBool::new(false)),
             }),
         }
     }
@@ -888,6 +896,15 @@ impl RunCancellation {
         self.inner.watcher.lock().expect("watcher lock").is_some()
     }
 
+    /// True once the armed watcher really advanced the VM epoch after a
+    /// request/deadline. Waiting on this acknowledgment makes a pre-commit
+    /// stop deterministic; waiting on `requested()` alone does not, because the
+    /// watcher runs on its own schedule.
+    #[doc(hidden)]
+    pub fn epoch_advanced(&self) -> bool {
+        self.inner.epoch_advanced.load(Ordering::SeqCst)
+    }
+
     pub fn request(&self, reason: CancellationReason) {
         let mut requested = self.inner.requested.lock().expect("requested lock");
         if requested.is_none() {
@@ -940,6 +957,7 @@ impl RunCancellation {
                 deadline_overflow: AtomicBool::new(
                     self.inner.deadline_overflow.load(Ordering::SeqCst),
                 ),
+                epoch_advanced: Arc::new(AtomicBool::new(false)),
             }),
         }
     }
@@ -958,6 +976,7 @@ impl RunCancellation {
         let requested = Arc::clone(&self.inner.requested);
         let deadline = Arc::clone(&self.inner.deadline);
         let token = self.inner.token.clone();
+        let epoch_advanced = Arc::clone(&self.inner.epoch_advanced);
         let watcher = thread::Builder::new()
             .name("run-epoch-watcher".to_string())
             .spawn(move || {
@@ -970,6 +989,7 @@ impl RunCancellation {
                     if fire {
                         token.cancel();
                         epoch.increment_by(RUN_EPOCH_DEADLINE_TICKS);
+                        epoch_advanced.store(true, Ordering::SeqCst);
                         return;
                     }
                     thread::sleep(Duration::from_millis(1));
@@ -994,6 +1014,18 @@ impl Default for RunCancellation {
     }
 }
 
+/// Whether an [`AgentRunner`] may reach the default provider bridge.
+///
+/// Legacy construction stays provider-enabled. The provider-free MCP tool
+/// core uses [`AgentRunner::from_bundled_provider_disabled`] so registry
+/// compilation/loading and tool dispatch fail closed without constructing
+/// `RssAdapterProvider` or loading native auth credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderMode {
+    Enabled,
+    Disabled,
+}
+
 /// Compiles and drives one exported `run(context)` callable per run.
 #[derive(Clone)]
 pub struct AgentRunner {
@@ -1003,7 +1035,11 @@ pub struct AgentRunner {
     config: AgentConfig,
     registry: Arc<HostFunctionRegistry>,
     host: AgentHostBridges,
+    provider_mode: ProviderMode,
     prepare_fault: RunnerPrepareFault,
+    /// Test-only override of the VM epoch check interval. Production runners
+    /// keep the standard interval.
+    epoch_check_interval: Option<u32>,
     snapshot_digest: String,
     /// Private origin metadata of a bundled runner: the chosen catalog key,
     /// the requested logical export, and the exact root callable. `None` for
@@ -1256,6 +1292,18 @@ impl AgentRunner {
         Self::from_program(program, config, digest)
     }
 
+    /// Compiles one source without any provider or native auth bridge.
+    ///
+    /// The runner still compiles the full restricted host catalog, so an
+    /// `agent::provider_call` that becomes reachable fails closed with a
+    /// canonical `provider_disabled` envelope instead of constructing the
+    /// default RSS provider adapter or loading credentials.
+    pub fn from_source_provider_disabled(source: &str, config: AgentConfig) -> Result<Self> {
+        let mut runner = Self::from_source(source, config)?;
+        runner.provider_mode = ProviderMode::Disabled;
+        Ok(runner)
+    }
+
     pub fn from_file(path: impl AsRef<Path>, config: AgentConfig) -> Result<Self> {
         let (program, digest) = compiled_file_program(path.as_ref())?;
         Self::from_program(program, config, digest)
@@ -1282,7 +1330,9 @@ impl AgentRunner {
             config,
             registry: Arc::new(registry),
             host: AgentHostBridges::default(),
+            provider_mode: ProviderMode::Enabled,
             prepare_fault: RunnerPrepareFault::None,
+            epoch_check_interval: None,
             snapshot_digest,
             bundled_origin,
             expected_call: None,
@@ -1312,6 +1362,27 @@ impl AgentRunner {
         Self::from_program_with_origin(program, config, identity, Some(origin))
     }
 
+    /// Compiles one verified bundled resource without any provider bridge.
+    ///
+    /// This is the narrow provider-free execution path used by the standalone
+    /// MCP tool registry/dispatch runners. It never reads provider credentials
+    /// and never instantiates the default RSS provider adapter.
+    pub fn from_bundled_provider_disabled(
+        resource_key: &str,
+        entry_export: &str,
+        config: AgentConfig,
+    ) -> Result<Self> {
+        let mut runner = Self::from_bundled_named(resource_key, entry_export, config)?;
+        runner.provider_mode = ProviderMode::Disabled;
+        Ok(runner)
+    }
+
+    /// Provider access policy fixed at construction. Legacy callers remain
+    /// [`ProviderMode::Enabled`].
+    pub fn provider_mode(&self) -> ProviderMode {
+        self.provider_mode
+    }
+
     /// The embedded catalog key this runner was compiled from, or `None` for a
     /// legacy source/file runner. Consumed by service integration.
     #[allow(dead_code)]
@@ -1337,6 +1408,14 @@ impl AgentRunner {
         self
     }
 
+    /// Test-only deterministic control over how often the VM observes armed
+    /// cancellation. Production runners keep [`RUN_EPOCH_CHECK_INTERVAL`].
+    #[doc(hidden)]
+    pub fn with_epoch_check_interval_for_test(mut self, interval: u32) -> Self {
+        self.epoch_check_interval = Some(interval.max(1));
+        self
+    }
+
     /// Installs a scripted or custom provider for the serial loop host bridge.
     pub fn with_provider(mut self, provider: Arc<dyn AgentProviderHost>) -> Self {
         self.host.provider = Some(provider);
@@ -1345,7 +1424,8 @@ impl AgentRunner {
 
     /// Replaces the full host-bridge bundle for one run.
     pub fn with_host(mut self, host: AgentHostBridges) -> Self {
-        if host.provider.is_none()
+        if self.provider_mode == ProviderMode::Enabled
+            && host.provider.is_none()
             && host.auth_host_factory.is_some()
             && self
                 .program
@@ -1601,10 +1681,17 @@ impl AgentRunner {
         self.registry
             .bind_vm_cached(&mut vm)
             .map_err(RunError::Setup)?;
-        let provider: Arc<dyn AgentProviderHost> =
-            self.host.provider.clone().unwrap_or_else(|| {
+        if self.provider_mode == ProviderMode::Disabled && self.host.auth_host_factory.is_some() {
+            return Err(RunError::Setup(VmError::HostError(
+                "provider-disabled runner cannot install an auth host factory".to_string(),
+            )));
+        }
+        let provider: Arc<dyn AgentProviderHost> = match self.provider_mode {
+            ProviderMode::Disabled => Arc::new(ProviderDisabledHost),
+            ProviderMode::Enabled => self.host.provider.clone().unwrap_or_else(|| {
                 new_default_agent_provider_host(self.host.auth_host_factory.clone(), None)
-            });
+            }),
+        };
         vm.host_context().set_module_state(AgentHostState {
             provider,
             cancellation: cancellation
@@ -1621,6 +1708,7 @@ impl AgentRunner {
             artifacts: self.host.artifacts.clone(),
             leases: Arc::new(Mutex::new(HashMap::new())),
             control_hook: self.host.control_hook.clone(),
+            commit_observer: self.host.commit_observer.clone(),
             pinned_tool: self.host.pinned_tool.clone(),
             allow_stateless_pin: self.host.allow_stateless_pin,
             expected_call: self.expected_call.clone(),
@@ -1660,8 +1748,11 @@ impl AgentRunner {
             None
         };
         if let Some(cancellation) = cancellation {
-            vm.set_epoch_check_interval(RUN_EPOCH_CHECK_INTERVAL)
-                .map_err(RunError::Setup)?;
+            vm.set_epoch_check_interval(
+                self.epoch_check_interval
+                    .unwrap_or(RUN_EPOCH_CHECK_INTERVAL),
+            )
+            .map_err(RunError::Setup)?;
             vm.set_epoch_deadline(RUN_EPOCH_DEADLINE_TICKS)
                 .map_err(RunError::Setup)?;
             cancellation.arm(vm.epoch_handle());
@@ -2058,6 +2149,37 @@ fn new_default_agent_provider_host(
     })
 }
 
+/// Fail-closed provider bridge for provider-free runners.
+///
+/// It owns no adapter, auth factory, credential store, or network client. A
+/// reachable `agent::provider_call` receives the canonical typed failure.
+struct ProviderDisabledHost;
+
+impl AgentProviderHost for ProviderDisabledHost {
+    fn call(
+        &self,
+        _request: &serde_json::Value,
+        _cancellation: &RunCancellation,
+    ) -> serde_json::Value {
+        super::agent_host::typed_fail(
+            "provider_disabled",
+            "provider access is disabled for this runner",
+        )
+    }
+
+    fn approval_storage(
+        &self,
+        _operation: &str,
+        _payload: &serde_json::Value,
+        _cancellation: &RunCancellation,
+    ) -> serde_json::Value {
+        super::agent_host::typed_fail(
+            "provider_disabled",
+            "provider access is disabled for this runner",
+        )
+    }
+}
+
 struct RssAdapterProvider {
     /// Native auth host factory injected into the child VM. `None` fails closed.
     factory: Option<AuthHostFactory>,
@@ -2209,7 +2331,9 @@ pub(crate) fn invoke_retained_tool_with_child(
         config: AgentConfig::default(),
         registry: Arc::clone(registry),
         host,
+        provider_mode: ProviderMode::Enabled,
         prepare_fault: RunnerPrepareFault::None,
+        epoch_check_interval: None,
         snapshot_digest: "pinned-tool".to_string(),
         bundled_origin: None,
         expected_call,
@@ -2248,7 +2372,9 @@ pub(crate) fn invoke_retained_child(
         config: AgentConfig::default(),
         registry: Arc::clone(registry),
         host,
+        provider_mode: ProviderMode::Enabled,
         prepare_fault: RunnerPrepareFault::None,
+        epoch_check_interval: None,
         snapshot_digest: "pinned-child".to_string(),
         bundled_origin: None,
         expected_call: None,

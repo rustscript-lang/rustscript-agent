@@ -22,7 +22,7 @@ use rustscript_agent::{
         CapabilityLifecycle, CapabilityOwner, CapabilityRisk, DurableStarted, DurableToolLifecycle,
         FilesystemCapability, FilesystemLimits, LifecycleClock, LifecycleError, LifecycleLimits,
         NeverCancelled, PrepareMetadata, PrepareOutcome, ProcessCapability, ProcessLimits,
-        SystemClock, TokenIssuer,
+        PublishedTokenPolicy, SystemClock, TokenIssuer,
     },
 };
 use rustscript_vm::{HostTypeSchema, Value as VmValue};
@@ -221,6 +221,10 @@ fn token_of(outcome: PrepareOutcome) -> String {
 
 impl Fixture {
     fn new(label: &str) -> Self {
+        Self::with_policy(label, PublishedTokenPolicy::Abort)
+    }
+
+    fn with_policy(label: &str, policy: PublishedTokenPolicy) -> Self {
         let root = tmp_root(label);
         let owner = owner();
         let clock = ScriptedClock::new(1_000);
@@ -241,6 +245,7 @@ impl Fixture {
             .approval(Arc::new(AllowAll) as Arc<dyn ApprovalGate>)
             .cancellation(Arc::clone(&cancel) as Arc<dyn CancellationFlag>)
             .generation(1)
+            .published_token_policy(policy)
             .build()
             .expect("lifecycle");
         Self {
@@ -920,7 +925,15 @@ fn process_spawn_with_stdin_writes_before_return() {
         .wait(&token, &spawned.handle, Some(2_000))
         .expect("wait");
     assert!(snapshot.stdout.contains("from-spawn"));
-    processes.kill(&token, &spawned.handle).expect("kill");
+    assert_eq!(
+        processes.table_len(),
+        0,
+        "a foreground wait's final snapshot must retire its handle-less record"
+    );
+    let error = processes
+        .kill(&token, &spawned.handle)
+        .expect_err("a retired foreground record has no later operation to serve");
+    assert_eq!(error_code(&error), "process_not_found");
 }
 
 #[test]
@@ -1976,7 +1989,13 @@ fn result_artifact_is_retracted_on_commit_storage_failure() {
 #[test]
 fn result_artifact_is_retracted_on_interrupt_and_reservation_is_released() {
     let fixture = Fixture::new("artifact-interrupt");
-    let artifacts = fixture.artifacts(default_artifact_limits());
+    // The total quota exactly fits the first payload. A retained charge would
+    // reject the republish below.
+    let artifacts = fixture.artifacts(ArtifactLimits {
+        max_object_bytes: 1024,
+        max_total_bytes: 7,
+        max_objects: 8,
+    });
     let token = fixture.token(CapabilityRisk::Read);
     let published = artifacts
         .put_result(&token, b"payload", &json!({}))
@@ -1985,6 +2004,8 @@ fn result_artifact_is_retracted_on_interrupt_and_reservation_is_released() {
     fixture.lifecycle.recover_open_tokens().expect("recover");
     assert!(artifacts.stored(&published.id).is_none());
     assert_eq!(artifacts.stored_len(), 0);
+    // The quota charge was released with the object, so the next call can
+    // publish again under the same store limits.
     let token2 = fixture.token(CapabilityRisk::Read);
     let again = artifacts
         .put_result(&token2, b"again", &json!({}))
@@ -2015,6 +2036,52 @@ fn result_artifact_is_retracted_on_cancel_after_publication() {
 }
 
 #[test]
+fn result_artifact_is_retracted_on_deadline_after_publication() {
+    let fixture = Fixture::new("artifact-deadline");
+    let artifacts = fixture.artifacts(default_artifact_limits());
+    let token = fixture.token(CapabilityRisk::Read);
+    let published = artifacts
+        .put_result(&token, b"payload", &json!({}))
+        .expect("put");
+    fixture.clock.set_now_ms(60_000);
+    let error = fixture
+        .lifecycle
+        .commit(
+            &fixture.owner,
+            &token,
+            json!({"ok": true, "content": "done"}),
+        )
+        .expect_err("deadline elapsed");
+    assert!(matches!(error, LifecycleError::DeadlineElapsed));
+    assert!(artifacts.stored(&published.id).is_none());
+    assert_eq!(artifacts.stored_len(), 0);
+}
+
+#[test]
+fn result_artifact_survives_cancel_after_publication_in_mcp_retention_mode() {
+    let fixture = Fixture::with_policy(
+        "artifact-cancel-mcp",
+        PublishedTokenPolicy::RetainForSettlement,
+    );
+    let artifacts = fixture.artifacts(default_artifact_limits());
+    let token = fixture.token(CapabilityRisk::Read);
+    let published = artifacts
+        .put_result(&token, b"payload", &json!({}))
+        .expect("put");
+    fixture.cancel.cancel();
+    fixture
+        .lifecycle
+        .commit(
+            &fixture.owner,
+            &token,
+            json!({"ok": true, "content": "done"}),
+        )
+        .expect("a retained published artifact still settles after a late cancellation");
+    assert!(artifacts.stored(&published.id).is_some());
+    assert_eq!(artifacts.stored_len(), 1);
+}
+
+#[test]
 fn successful_commit_retains_result_artifact_for_replay() {
     let fixture = Fixture::new("artifact-keep");
     let artifacts = fixture.artifacts(default_artifact_limits());
@@ -2038,28 +2105,22 @@ fn successful_commit_retains_result_artifact_for_replay() {
 }
 
 #[test]
-fn concurrent_result_artifacts_rollback_only_failed_call() {
+fn concurrent_result_artifacts_roll_back_only_the_unpublished_call() {
     let fixture = Fixture::new("artifact-concurrent");
     let artifacts = Arc::new(fixture.artifacts(default_artifact_limits()));
     let token_ok = fixture.token(CapabilityRisk::Read);
     let token_fail = fixture.token(CapabilityRisk::Read);
-    thread::scope(|scope| {
-        let artifacts_ok = Arc::clone(&artifacts);
-        let artifacts_fail = Arc::clone(&artifacts);
-        let token_ok = token_ok.clone();
-        let token_fail = token_fail.clone();
-        scope.spawn(move || {
-            artifacts_ok
-                .put_result(&token_ok, b"ok-payload", &json!({}))
-                .expect("put ok");
-        });
-        scope.spawn(move || {
-            artifacts_fail
-                .put_result(&token_fail, b"fail-payload", &json!({}))
-                .expect("put fail");
-        });
-    });
-    assert_eq!(artifacts.stored_len(), 2);
+    let artifacts_ok = Arc::clone(&artifacts);
+    let token_ok_clone = token_ok.clone();
+    thread::spawn(move || {
+        artifacts_ok
+            .put_result(&token_ok_clone, b"ok-payload", &json!({}))
+            .expect("put ok");
+    })
+    .join()
+    .expect("publisher ok");
+    assert_eq!(artifacts.stored_len(), 1);
+
     fixture
         .lifecycle
         .commit(
@@ -2069,14 +2130,10 @@ fn concurrent_result_artifacts_rollback_only_failed_call() {
         )
         .expect("commit ok");
     fixture.cancel.cancel();
-    fixture
-        .lifecycle
-        .commit(
-            &fixture.owner,
-            &token_fail,
-            json!({"ok": true, "content": "done"}),
-        )
-        .expect_err("cancelled fail call");
+    let unpublished = artifacts
+        .put_result(&token_fail, b"fail-payload", &json!({}))
+        .expect_err("cancellation before publication must add no artifact");
+    assert_eq!(error_code(&unpublished), "cancelled");
     assert_eq!(artifacts.stored_len(), 1);
 }
 
@@ -2695,7 +2752,26 @@ fn process_shutdown_all_terminates_uncommitted_os_process() {
         .expect("spawn thread")
         .expect_err("uncommitted handle must not insert after close");
     assert_eq!(error_code(&error), "capability_unavailable");
+    // The OS spawn really happened, so the converted record stays owned by the
+    // closing table until its reap/drain proof; it is never silently dropped.
+    assert_eq!(
+        processes.table_len(),
+        1,
+        "a converted child must keep a visible owner until cleanup proof"
+    );
+    let retained_pids = processes.live_pids();
+    assert_eq!(
+        processes.shutdown_all_within(std::time::Instant::now() + Duration::from_secs(2)),
+        rustscript_agent::capabilities::ProcessCleanupProof::Clean,
+        "a later cleanup must prove the retained converted record"
+    );
     assert_eq!(processes.table_len(), 0);
+    assert!(
+        retained_pids
+            .into_iter()
+            .all(|pid| !Path::new(&format!("/proc/{pid}")).exists()),
+        "the retained converted child must be reaped"
+    );
     let later = processes.spawn(
         &fixture.token(CapabilityRisk::Execute),
         &["/bin/echo".to_string(), "late".to_string()],

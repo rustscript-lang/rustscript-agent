@@ -5,7 +5,7 @@ use json;
 
 struct ToolCapabilityFailure {
     code: string,
-    message: string
+    message: Option<string>
 }
 
 struct AgentCanonicalToolResult {
@@ -36,7 +36,11 @@ pub fn file_replay_result(text: string) -> map {
 }
 
 fn with_replay_error(result: map, failure: ToolCapabilityFailure) -> map {
-    result.error = { code: failure.code, message: failure.message };
+    let message: string = match failure.message {
+        Some(text) => text,
+        None => ""
+    };
+    result.error = { code: failure.code, message: message };
     result
 }
 

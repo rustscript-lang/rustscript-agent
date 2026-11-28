@@ -340,6 +340,7 @@ async fn fresh_host_rejects_wrong_risk_name_arguments_and_registry_then_same_vm_
             artifacts: host.artifacts.clone(),
             leases: Default::default(),
             control_hook: None,
+            commit_observer: None,
             pinned_tool: host.pinned_tool.clone(),
             allow_stateless_pin: false,
             expected_call: None,

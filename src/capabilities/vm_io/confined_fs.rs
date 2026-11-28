@@ -288,6 +288,16 @@ pub enum ConfinedPublicationState {
         /// Observed staging identity, if the entry could be read.
         staging: Option<ConfinedObservedIdentity>,
     },
+    /// A successful exchange was followed by a proven reverse exchange that
+    /// restored the destination directory. The net effect is unpublished, but
+    /// the irreversible exchange did happen and is reported explicitly rather
+    /// than as a pre-publication failure.
+    RestoredAfterExchange {
+        /// Observed restored destination (the displaced directory).
+        destination: Option<ConfinedObservedIdentity>,
+        /// Observed staging entry before its owned link was removed.
+        staging: Option<ConfinedObservedIdentity>,
+    },
 }
 
 impl ConfinedPublicationState {
@@ -376,6 +386,16 @@ impl ConfinedFsError {
             ConfinedFsErrorKind::InvalidConfiguration,
             "fs::configure",
             message,
+        )
+    }
+
+    /// Sentinel for a capability-owned publication boundary that refused the
+    /// effect. The capability replaces it with its precise typed refusal.
+    pub(crate) fn publication_refused() -> Self {
+        Self::new(
+            ConfinedFsErrorKind::RaceDetected,
+            "fs::write_file",
+            "publication boundary refused",
         )
     }
 
@@ -714,7 +734,6 @@ impl ConfinedDirectory {
 }
 
 /// A securely created temporary file and its retained parent directory.
-#[derive(Debug)]
 pub struct ConfinedTempFile {
     #[cfg(unix)]
     parent: OwnedFd,
@@ -732,6 +751,11 @@ pub struct ConfinedTempFile {
     written: usize,
     #[cfg(unix)]
     completed: bool,
+    /// Publication boundary callback, run after every fallible pre-publication
+    /// check and immediately before the destination entry is created. The
+    /// write helpers install the capability's per-call fence here so that a
+    /// refusal cannot leave a published effect behind.
+    before_publish: Option<Box<dyn FnMut() -> Result<(), ConfinedFsError> + Send>>,
 }
 
 impl ConfinedTempFile {
@@ -1374,13 +1398,36 @@ impl ConfinedFsRoot {
         path: &str,
         data: &[u8],
     ) -> Result<ConfinedPublication, ConfinedFsError> {
+        self.write_file_with_hooks(path, data, None, None)
+    }
+
+    /// Writes a regular file with a staging observation point and a publication
+    /// boundary callback.
+    ///
+    /// `during_staging` runs once the temporary content is written and flushed
+    /// but before it is synchronized or published. `before_publish` runs after
+    /// every fallible pre-publication check and immediately before the
+    /// destination entry is created; returning an error leaves the workspace
+    /// unchanged and removes the temporary. Production callers use
+    /// [`Self::write_file`] and install no hooks.
+    pub fn write_file_with_hooks(
+        &self,
+        path: &str,
+        data: &[u8],
+        during_staging: Option<Box<dyn FnMut() + Send>>,
+        before_publish: Option<Box<dyn FnMut() -> Result<(), ConfinedFsError> + Send>>,
+    ) -> Result<ConfinedPublication, ConfinedFsError> {
         let path = validate_relative_path(path, "fs::write_file")?;
         let parent = &path.components[..path.components.len() - 1];
         let destination = path.components.last().expect("validated path is nonempty");
         let mut temp = self.create_temp_in_components(parent, ".rustscript-tmp")?;
         temp.write_all(data)?;
         temp.flush()?;
+        if let Some(mut during_staging) = during_staging {
+            during_staging();
+        }
         temp.sync_all()?;
+        temp.before_publish = before_publish;
         self.atomic_replace(temp, destination)
     }
 }
@@ -2197,6 +2244,7 @@ mod unix {
             max_write_bytes,
             written: 0,
             completed: false,
+            before_publish: None,
         })
     }
 
@@ -2320,6 +2368,14 @@ mod unix {
             },
         };
 
+        // The per-call publication fence is entered here: every fallible
+        // pre-publication check is done, and the following staging link plus
+        // `renameat2` are the irreversible publication itself. A refusal runs
+        // before any destination or staging entry exists.
+        if let Some(before_publish) = temp.before_publish.as_mut() {
+            before_publish()?;
+        }
+
         let staging_name = link_temp_inode(temp, current_identity)?;
         let staging_bytes = staging_name.as_bytes();
         let source_identity_after_link =
@@ -2383,10 +2439,36 @@ mod unix {
             destination.as_bytes(),
         );
 
-        let destination_entry = observe_entry(temp.parent.as_raw_fd(), destination.as_bytes())
-            .map_err(|error| ConfinedFsError::os("fs::replace", &error))?;
-        let staging_entry = observe_entry(temp.parent.as_raw_fd(), staging_bytes)
-            .map_err(|error| ConfinedFsError::os("fs::replace", &error))?;
+        // From this point on the destination name may already contain the new
+        // inode. `temp.completed` prevents the temporary guard from treating
+        // the published file as an unfinished staging artifact, and every error
+        // is classified as Published/Indeterminate: a plain `NotPublished`
+        // failure here would make the caller drop its permit and roll back a
+        // destination that really changed.
+        temp.completed = true;
+        let destination_entry = match observe_entry(temp.parent.as_raw_fd(), destination.as_bytes())
+        {
+            Ok(entry) => entry,
+            Err(error) => {
+                return Err(ConfinedFsError::os("fs::replace", &error).with_publication(
+                    ConfinedPublicationState::Indeterminate {
+                        destination: None,
+                        staging: None,
+                    },
+                ));
+            }
+        };
+        let staging_entry = match observe_entry(temp.parent.as_raw_fd(), staging_bytes) {
+            Ok(entry) => entry,
+            Err(error) => {
+                return Err(ConfinedFsError::os("fs::replace", &error).with_publication(
+                    ConfinedPublicationState::Indeterminate {
+                        destination: destination_entry.as_ref().map(observed_identity),
+                        staging: None,
+                    },
+                ));
+            }
+        };
         let dest_is_ours = destination_entry
             .as_ref()
             .is_some_and(|entry| entry.identity == current_identity && entry.metadata.is_file());
@@ -2402,7 +2484,11 @@ mod unix {
                 ConfinedFsErrorKind::RaceDetected,
                 "fs::replace",
                 "replacement destination does not contain the retained inode",
-            ));
+            )
+            .with_publication(ConfinedPublicationState::Indeterminate {
+                destination: destination_entry.as_ref().map(observed_identity),
+                staging: staging_entry.as_ref().map(observed_identity),
+            }));
         }
 
         let staging_cleaned = match publish_mode {
@@ -2436,7 +2522,10 @@ mod unix {
                         current_identity,
                         staging.identity,
                     ) {
-                        ReverseDirectoryOutcome::DirectoryRestored => {
+                        ReverseDirectoryOutcome::DirectoryRestored {
+                            destination: observed_destination,
+                            staging: observed_staging,
+                        } => {
                             let _ = unlink_exact(
                                 temp.parent.as_raw_fd(),
                                 staging_bytes,
@@ -2447,6 +2536,12 @@ mod unix {
                                 ConfinedFsErrorKind::RaceDetected,
                                 "fs::replace",
                                 "replacement destination changed to a directory during publication",
+                            )
+                            .with_publication(
+                                ConfinedPublicationState::RestoredAfterExchange {
+                                    destination: observed_destination,
+                                    staging: observed_staging,
+                                },
                             ));
                         }
                         ReverseDirectoryOutcome::DestinationPublished => false,
@@ -2484,6 +2579,24 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     fn observe_entry(parent_fd: RawFd, name: &[u8]) -> Result<Option<ObservedEntry>, io::Error> {
+        #[cfg(test)]
+        {
+            let index = POST_RENAME_OBSERVE_INDEX.with(|counter| {
+                let index = counter.get();
+                counter.set(index.saturating_add(1));
+                index
+            });
+            let target = FAIL_POST_RENAME_OBSERVE_AT.with(|target| target.replace(None));
+            if target == Some(index) {
+                // Deterministic seam for the post-rename readback failure: the
+                // rename already succeeded, so the caller must classify the
+                // effect as published/indeterminate rather than roll it back.
+                POST_RENAME_OBSERVE_INDEX.with(|counter| counter.set(0));
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            } else {
+                FAIL_POST_RENAME_OBSERVE_AT.with(|slot| slot.set(target));
+            }
+        }
         match metadata_at(parent_fd, name) {
             Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(None),
             Err(error) => Err(error),
@@ -2494,10 +2607,36 @@ mod unix {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    thread_local! {
+        /// 0-based index of the post-rename observation that must fail.
+        static FAIL_POST_RENAME_OBSERVE_AT: Cell<Option<usize>> = const { Cell::new(None) };
+        static POST_RENAME_OBSERVE_INDEX: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Test-only: fail exactly the next post-rename destination/staging
+    /// observation with `EIO`.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn fail_next_post_rename_observe() {
+        fail_post_rename_observe_at(0);
+    }
+
+    /// Test-only: fail the 0-based `index`-th post-rename observation with
+    /// `EIO`. Index 0 is the destination readback; index 1 is the staging
+    /// readback that must retain the already observed destination identity.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn fail_post_rename_observe_at(index: usize) {
+        POST_RENAME_OBSERVE_INDEX.with(|counter| counter.set(0));
+        FAIL_POST_RENAME_OBSERVE_AT.with(|slot| slot.set(Some(index)));
+    }
+
     #[cfg(target_os = "linux")]
     enum ReverseDirectoryOutcome {
         DestinationPublished,
-        DirectoryRestored,
+        DirectoryRestored {
+            destination: Option<ConfinedObservedIdentity>,
+            staging: Option<ConfinedObservedIdentity>,
+        },
         Indeterminate {
             destination: Option<ConfinedObservedIdentity>,
             staging: Option<ConfinedObservedIdentity>,
@@ -2560,7 +2699,10 @@ mod unix {
             .as_ref()
             .is_some_and(|entry| entry.identity == displaced_directory && entry.metadata.is_dir())
         {
-            ReverseDirectoryOutcome::DirectoryRestored
+            ReverseDirectoryOutcome::DirectoryRestored {
+                destination: destination_entry.as_ref().map(observed_identity),
+                staging: staging_entry.as_ref().map(observed_identity),
+            }
         } else {
             ReverseDirectoryOutcome::Indeterminate {
                 destination: destination_entry.as_ref().map(observed_identity),
@@ -3183,5 +3325,330 @@ mod unix {
                 libc::closedir(self.0);
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fail_post_rename_observe_at_for_test(index: usize) {
+    unix::fail_post_rename_observe_at(index);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use serde_json::{Value, json};
+
+    use super::fail_post_rename_observe_at_for_test;
+    use super::{
+        ConfinedFsLimits, ConfinedFsRoot,
+        unix::{DestinationReplaceHookGuard, PostRenameHookGuard, fail_next_post_rename_observe},
+    };
+    use crate::capabilities::{
+        AllowAllApproval, CallCancellationSource, CallCancellationState, CancellationFlag,
+        CapabilityLifecycle, CapabilityOwner, CapabilityRisk, DurableStarted, DurableToolLifecycle,
+        FilesystemCapability, FilesystemLimits, LifecycleClock, LifecycleError, LifecycleLimits,
+        NeverCancelled, PrepareMetadata, PrepareOutcome, SystemClock, TokenIssuer, UuidIssuer,
+    };
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    fn fixture_root(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "confined-post-rename-{label}-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("fixture root");
+        path
+    }
+
+    #[test]
+    fn post_rename_readback_failure_is_classified_indeterminate() {
+        let root = fixture_root("readback");
+        let confined =
+            ConfinedFsRoot::with_limits(&root, ConfinedFsLimits::default()).expect("confined root");
+        fail_next_post_rename_observe();
+        let error = confined
+            .write_file_with_hooks("out.txt", b"new-content\n", None, None)
+            .expect_err("the injected readback failure must surface");
+        assert_ne!(
+            error.publication_state(),
+            super::ConfinedPublicationState::NotPublished,
+            "a failure after the rename must never be reported as unpublished: {error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("out.txt")).expect("published destination"),
+            "new-content\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn unlink_destination(parent: libc::c_int, _staging: &[u8], destination: &[u8]) {
+        let Ok(name) = std::ffi::CString::new(destination.to_vec()) else {
+            return;
+        };
+        // SAFETY: parent is the retained directory fd and name is a valid
+        // NUL-terminated single component.
+        let _ = unsafe { libc::unlinkat(parent, name.as_ptr(), 0) };
+    }
+
+    #[test]
+    fn staging_readback_failure_retains_the_observed_destination_identity() {
+        let root = fixture_root("staging-readback");
+        let confined =
+            ConfinedFsRoot::with_limits(&root, ConfinedFsLimits::default()).expect("confined root");
+        fail_post_rename_observe_at_for_test(1);
+        let error = confined
+            .write_file_with_hooks("out.txt", b"new-content\n", None, None)
+            .expect_err("the injected staging readback failure must surface");
+        match error.publication_state() {
+            super::ConfinedPublicationState::Indeterminate {
+                destination: Some(destination),
+                staging: None,
+            } => {
+                assert_eq!(destination.file_type(), super::ConfinedFileType::File);
+                assert!(destination.inode() > 0);
+            }
+            state => panic!("expected retained destination identity, got {state:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("out.txt")).expect("published destination"),
+            "new-content\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn replace_destination_with_directory(parent: libc::c_int, destination: &[u8]) {
+        let Ok(name) = std::ffi::CString::new(destination.to_vec()) else {
+            return;
+        };
+        // SAFETY: parent is a retained directory fd and name is a valid
+        // NUL-terminated single component.
+        let _ = unsafe { libc::unlinkat(parent, name.as_ptr(), 0) };
+        let _ = unsafe { libc::mkdirat(parent, name.as_ptr(), 0o755) };
+    }
+
+    #[test]
+    fn proven_directory_restoration_is_an_explicit_restored_outcome() {
+        let root = fixture_root("restored");
+        fs::write(root.join("out.txt"), b"old-content\n").expect("destination file");
+        let confined =
+            ConfinedFsRoot::with_limits(&root, ConfinedFsLimits::default()).expect("confined root");
+        let _hook = DestinationReplaceHookGuard::new(replace_destination_with_directory);
+        let error = confined
+            .write_file_with_hooks("out.txt", b"new-content\n", None, None)
+            .expect_err("the directory exchange race must surface");
+        match error.publication_state() {
+            super::ConfinedPublicationState::RestoredAfterExchange {
+                destination: Some(destination),
+                staging: Some(staging),
+            } => {
+                assert_eq!(destination.file_type(), super::ConfinedFileType::Directory);
+                assert_eq!(staging.file_type(), super::ConfinedFileType::File);
+            }
+            state => panic!("expected an explicit restored exchange outcome, got {state:?}"),
+        }
+        assert!(
+            root.join("out.txt").is_dir(),
+            "the original destination directory must be restored"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_rename_destination_race_is_classified_indeterminate() {
+        let root = fixture_root("race");
+        let confined =
+            ConfinedFsRoot::with_limits(&root, ConfinedFsLimits::default()).expect("confined root");
+        let _hook = PostRenameHookGuard::new(unlink_destination);
+        let error = confined
+            .write_file_with_hooks("out.txt", b"new-content\n", None, None)
+            .expect_err("the removed destination must be classified");
+        assert!(
+            matches!(
+                error.publication_state(),
+                super::ConfinedPublicationState::Indeterminate { .. }
+            ),
+            "an observed post-rename race must be indeterminate, not unpublished: {error:?}"
+        );
+    }
+
+    struct ManualCall(Arc<AtomicBool>);
+
+    impl CallCancellationSource for ManualCall {
+        fn call_state(&self, _call_id: &str) -> CallCancellationState {
+            if self.0.load(Ordering::SeqCst) {
+                CallCancellationState::Cancelled
+            } else {
+                CallCancellationState::Active
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryDurable;
+
+    impl DurableToolLifecycle for MemoryDurable {
+        fn assert_active_run(&self, _run_id: &str) -> Result<(), LifecycleError> {
+            Ok(())
+        }
+
+        fn prepare_parent(
+            &self,
+            _run_id: &str,
+            _call_id: &str,
+            _tool_name: &str,
+        ) -> Result<(), LifecycleError> {
+            Ok(())
+        }
+
+        fn replay_result(
+            &self,
+            _run_id: &str,
+            _call_id: &str,
+            _tool_name: &str,
+        ) -> Result<Option<Value>, LifecycleError> {
+            Ok(None)
+        }
+
+        fn commit_started(&self, _record: &DurableStarted) -> Result<(), LifecycleError> {
+            Ok(())
+        }
+
+        fn commit_result(&self, _call_id: &str, result: &Value) -> Result<Value, LifecycleError> {
+            Ok(result.clone())
+        }
+
+        fn interrupt(&self, _call_id: &str) -> Result<(), LifecycleError> {
+            Ok(())
+        }
+    }
+
+    fn lifecycle(
+        root: &std::path::Path,
+        cancel: Arc<AtomicBool>,
+    ) -> (CapabilityLifecycle, CapabilityOwner) {
+        let owner = CapabilityOwner::new("confined-fs-test", "session", "run").expect("owner");
+        let lifecycle = CapabilityLifecycle::builder()
+            .owner(owner.clone())
+            .registry_identity("registry")
+            .workspace(root)
+            .limits(LifecycleLimits {
+                max_tool_calls: 8,
+                max_output_bytes: 8192,
+                max_summary_bytes: 256,
+            })
+            .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+            .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+            .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+            .durable(Arc::new(MemoryDurable) as Arc<dyn DurableToolLifecycle>)
+            .approval(Arc::new(AllowAllApproval) as Arc<dyn crate::capabilities::ApprovalGate>)
+            .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+            .call_cancellation(Arc::new(ManualCall(cancel)) as Arc<dyn CallCancellationSource>)
+            .build()
+            .expect("lifecycle");
+        (lifecycle, owner)
+    }
+
+    fn prepare(lifecycle: &CapabilityLifecycle, owner: &CapabilityOwner, call_id: &str) -> String {
+        match lifecycle
+            .prepare(
+                owner,
+                PrepareMetadata {
+                    run_id: owner.run().to_string(),
+                    call_id: call_id.to_string(),
+                    tool_name: "write_file".to_string(),
+                    argument_digest: "digest".to_string(),
+                    registry_identity: "registry".to_string(),
+                    risk_class: CapabilityRisk::Write,
+                    summary: "write".to_string(),
+                },
+            )
+            .expect("prepare")
+        {
+            PrepareOutcome::Execute {
+                execution_token, ..
+            } => execution_token,
+            other => panic!("expected execute, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn indeterminate_write_keeps_the_permit_published_for_settlement() {
+        let root = fixture_root("settle");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (lifecycle, owner) = lifecycle(&root, Arc::clone(&cancel));
+        let filesystem = FilesystemCapability::new(
+            lifecycle.clone(),
+            owner.clone(),
+            FilesystemLimits::default(),
+        )
+        .expect("filesystem");
+        let token = prepare(&lifecycle, &owner, "indeterminate-write");
+        fail_next_post_rename_observe();
+        let error = filesystem
+            .write_atomic(&token, "out.txt", "*", b"new-content\n")
+            .expect_err("the injected readback failure must surface");
+        assert_eq!(error.code(), "publication_indeterminate", "{error:?}");
+        assert!(lifecycle.request_call_cancellation("indeterminate-write"));
+        let receipt = json!({
+            "ok": false,
+            "content": "",
+            "data": {"publication": "indeterminate"},
+            "error": {"code": "publication_indeterminate", "message": "unknown"},
+            "truncated": false,
+            "artifacts": []
+        });
+        let settlement = lifecycle
+            .settle_call_with_receipt("indeterminate-write", Some(&receipt))
+            .expect("settle");
+        assert_eq!(
+            settlement.interrupted, 0,
+            "an indeterminate post-rename effect must never be interrupted as unpublished"
+        );
+        assert_eq!(settlement.committed, 1);
+        assert_eq!(
+            fs::read_to_string(root.join("out.txt")).expect("published destination"),
+            "new-content\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancellation_immediately_before_the_rename_loses_to_the_fence() {
+        let root = fixture_root("before-rename");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (lifecycle, owner) = lifecycle(&root, Arc::clone(&cancel));
+        let filesystem = FilesystemCapability::new(
+            lifecycle.clone(),
+            owner.clone(),
+            FilesystemLimits::default(),
+        )
+        .expect("filesystem");
+        let token = prepare(&lifecycle, &owner, "before-rename");
+        // The hook runs inside the already-entered fence, immediately before
+        // the rename. A cancellation requested at that exact point can no
+        // longer refuse the irreversible effect.
+        filesystem.inject_before_publish({
+            let cancel = Arc::clone(&cancel);
+            Arc::new(move || cancel.store(true, Ordering::SeqCst))
+        });
+        let write = filesystem
+            .write_atomic(&token, "out.txt", "*", b"new-content\n")
+            .expect("an already-entered publication must still rename");
+        assert_eq!(write.len, "new-content\n".len());
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "the hook must have requested the cancellation at the rename boundary"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("out.txt")).expect("published destination"),
+            "new-content\n"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

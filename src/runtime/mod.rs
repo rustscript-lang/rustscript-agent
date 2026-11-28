@@ -14,7 +14,8 @@ pub(crate) mod native_tools;
 pub mod rss_runner;
 
 pub use agent_host::{
-    AgentHostBridges, AgentProviderHost, ControlCheckHook, ScriptedProvider, agent_host_catalog,
+    AgentHostBridges, AgentProviderHost, CommitObserver, ControlCheckHook, ScriptedProvider,
+    agent_host_catalog,
 };
 pub use auth_runner::{AuthCommandInput, AuthEntryError, AuthEntryRunner};
 pub use rss_runner::{

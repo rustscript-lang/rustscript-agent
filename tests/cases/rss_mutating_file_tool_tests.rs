@@ -2561,3 +2561,104 @@ fn nested_and_swapped_parent_symlink_race_does_not_touch_outside_secret() {
         "inside\n"
     );
 }
+
+/// Runs one mutating tool through a shared filesystem capability whose
+/// pre-publication hook replaces the destination file with a directory. The
+/// exchange then steals the new file into staging, and the proven reverse
+/// exchange restores the original directory: the tool receives the explicit
+/// `publication_restored` outcome.
+fn run_restored_publication_tool(
+    fixture: &Fixture,
+    module: &'static str,
+    tool_name: &'static str,
+    arguments: Value,
+    call_id: &'static str,
+) -> RssRun {
+    let config = fixture.config();
+    let durable = MemoryDurable::new();
+    let lifecycle = Arc::new(build_lifecycle(
+        &fixture.root,
+        Arc::clone(&durable),
+        Arc::new(AllowAll),
+        Arc::new(NeverCancelled),
+        Arc::new(SystemClock),
+        SystemClock.now_ms() + 60_000,
+    ));
+    let filesystem = Arc::new(
+        FilesystemCapability::new(
+            lifecycle.as_ref().clone(),
+            owner(),
+            filesystem_limits(&config),
+        )
+        .expect("filesystem capability"),
+    );
+    let destination = fixture.root.join("out.txt");
+    filesystem.inject_before_publish(Arc::new(move || {
+        fs::remove_file(&destination).expect("replace the destination file");
+        fs::create_dir(&destination).expect("plant a directory at the destination");
+    }));
+    let mut exec = mutation_exec(module, tool_name, arguments, durable, call_id);
+    exec.shared_lifecycle = Some(lifecycle);
+    exec.shared_filesystem = Some(filesystem);
+    run_rss_exec(fixture, &config, exec)
+}
+
+#[test]
+fn round5_restored_write_reports_restored_publication() {
+    let fixture = Fixture::new("r5-restored-write");
+    fs::write(fixture.root.join("out.txt"), "old\n").expect("destination file");
+    let run = run_restored_publication_tool(
+        &fixture,
+        "write_file_entry.rss",
+        "write_file",
+        json!({"path": "out.txt", "content": "new\n"}),
+        "call-r5-restored-write",
+    );
+    assert_eq!(run.result["ok"], json!(false), "rss={}", run.result);
+    assert_eq!(
+        run.result["error"]["code"],
+        json!("publication_restored"),
+        "rss={}",
+        run.result
+    );
+    assert_eq!(
+        run.result["data"]["publication"],
+        json!("restored"),
+        "a restored exchange must report its truthful publication state: {}",
+        run.result
+    );
+    assert!(
+        fixture.root.join("out.txt").is_dir(),
+        "the proven reverse exchange must restore the original directory"
+    );
+}
+
+#[test]
+fn round5_restored_patch_reports_restored_publication() {
+    let fixture = Fixture::new("r5-restored-patch");
+    fs::write(fixture.root.join("out.txt"), "old\n").expect("destination file");
+    let run = run_restored_publication_tool(
+        &fixture,
+        "patch_entry.rss",
+        "patch",
+        json!({"path": "out.txt", "old_string": "old\n", "new_string": "new\n"}),
+        "call-r5-restored-patch",
+    );
+    assert_eq!(run.result["ok"], json!(false), "rss={}", run.result);
+    assert_eq!(
+        run.result["error"]["code"],
+        json!("publication_restored"),
+        "rss={}",
+        run.result
+    );
+    assert_eq!(
+        run.result["data"]["publication"],
+        json!("restored"),
+        "a restored exchange must report its truthful publication state: {}",
+        run.result
+    );
+    assert!(
+        fixture.root.join("out.txt").is_dir(),
+        "the proven reverse exchange must restore the original directory"
+    );
+}

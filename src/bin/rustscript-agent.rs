@@ -20,9 +20,10 @@ use rustscript_agent::auth::native_browser::NativeBrowserOpener;
 use rustscript_agent::auth::native_https::NativeHttpsTransport;
 use rustscript_agent::auth::oauth::{OAuthError, OAuthHost};
 use rustscript_agent::cli::{
-    CliInvocation, CliOutput, cli_usage, execute_auth_cli, execute_config_path_cli, parse_cli_args,
-    resolve_cli_paths,
+    CliInvocation, CliOutput, ToolsServeOptions, cli_usage, execute_auth_cli,
+    execute_config_path_cli, parse_cli_args, resolve_cli_paths,
 };
+use rustscript_agent::mcp::server::RustScriptToolServer;
 use rustscript_agent::runtime::{AuthEntryRunner, RunCancellation};
 use rustscript_agent::{
     AgentConfig, AgentRunner, CancellationReason, RunDeliveryError, RunError, RunEventSink,
@@ -77,6 +78,13 @@ const PATH_SOURCES: &[(&str, &str)] =
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // The Linux pre-exec gate re-executes this packaged binary to hold a child
+    // before any tool code exists. It is parsed before the public CLI so the
+    // gate argument never becomes an admitted invocation.
+    #[cfg(target_os = "linux")]
+    if let Some(code) = rustscript_agent::capabilities::run_exec_gate_if_requested() {
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     let invocation = match parse_cli_args(env::args_os().skip(1)) {
         Ok(invocation) => invocation,
         Err(error) => {
@@ -94,8 +102,57 @@ async fn main() -> ExitCode {
             stdout: format!("{}\n", cli_usage()),
             stderr: String::new(),
         }),
+        // MCP mode owns stdout exclusively: it must never pass through the
+        // human-oriented `CliOutput` renderer or the legacy signal driver.
+        CliInvocation::ToolsServe(options) => run_tool_server(options).await,
         invocation => run_with_owned_signal(invocation).await,
     }
+}
+
+async fn run_tool_server(options: ToolsServeOptions) -> ExitCode {
+    // Start the bounded stderr writer before any fallible construction. A
+    // constructor refusal then goes through the same non-blocking, guaranteed
+    // path as the serving diagnostics; a synchronous `eprintln!` here could
+    // block forever on a stalled stderr pipe.
+    rustscript_agent::mcp::server::install_tool_server_diagnostics();
+    let server = match RustScriptToolServer::new(options.executor_config().with_exec_gate()) {
+        Ok(server) => server,
+        Err(error) => {
+            rustscript_agent::mcp::server::write_construction_diagnostic(&error);
+            return ExitCode::from(1);
+        }
+    };
+    let exit_code = match server.serve_stdio().await {
+        Ok(outcome) => {
+            if outcome.cleanup.is_clean() {
+                0
+            } else {
+                1
+            }
+        }
+        Err(_) => {
+            // `serve_stdio` already emitted the one bounded diagnostic
+            // carrying the stable code; printing it here would duplicate it.
+            1
+        }
+    };
+    // The rmcp stdio worker may still own an uncancellable blocking stdin read
+    // or a stdout write stalled behind a peer that stopped reading. Dropping
+    // the Tokio runtime would wait for those blocking tasks; the server has
+    // already produced its bounded teardown proof.
+    //
+    // A worker can also be parked between the OS spawn and the conversion of
+    // its spawn reservation into a killable process-table record. Exit would
+    // remove the only thread that could make that conversion, so every
+    // registered pid (including reservation-owned spawns) is signalled and
+    // reaped directly before the process leaves.
+    let retained = rustscript_agent::capabilities::sweep_spawned_children(
+        std::time::Instant::now() + Duration::from_secs(2),
+    );
+    // The sweep result is part of the teardown proof, not just an exit status.
+    rustscript_agent::mcp::server::write_exit_sweep_diagnostic(retained);
+    let exit_code = if retained == 0 { exit_code } else { 1 };
+    std::process::exit(exit_code);
 }
 
 async fn run_with_owned_signal(invocation: CliInvocation) -> ExitCode {
@@ -175,6 +232,9 @@ fn execute_invocation(invocation: CliInvocation, cancellation: RunCancellation) 
         } => execute_legacy_run(script, allowed_hosts, &cancellation),
         CliInvocation::Auth(input) => execute_auth(input, &cancellation),
         CliInvocation::ConfigPath(input) => execute_config_path(input, &cancellation),
+        // `tools serve` runs on the async tool-server path in `main`; reaching
+        // this synchronous legacy driver means the mode was misrouted.
+        CliInvocation::ToolsServe(_) => code_output("tools_serve_unavailable", 1),
     }
 }
 

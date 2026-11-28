@@ -21,15 +21,32 @@ pub use host::{
     capability_error_envelope, error_envelope, parse_prepare_metadata, tool_commit, tool_prepare,
 };
 pub use lifecycle::{
-    AllowAllApproval, ApprovalGate, CancellationFlag, CapabilityLifecycle,
-    CapabilityLifecycleBuilder, DurableToolLifecycle, ExecutionLease, GuardianApprovalGate,
-    LifecycleClock, NeverCancelled, SystemClock, TokenIssuer, UuidIssuer, positive_duration_ms,
+    AllowAllApproval, AllowAllCallCancellation, ApprovalGate, CallCancellationSource,
+    CallCancellationState, CallReceipt, CallSettlement, CallTerminalDecision, CallTerminalRequest,
+    CancellationFlag, CapabilityLifecycle, CapabilityLifecycleBuilder, DurableToolLifecycle,
+    ExecutionLease, GuardianApprovalGate, LifecycleClock, NativeArtifactIdentity,
+    NativeEffectError, NativeEffectKind, NativeEffectOutcome, NativeEffectRecord,
+    NativeEffectStatus, NativeIndeterminateEvidence, NativeObservedFileType,
+    NativeObservedIdentity, NativeProcessOutcome, NativeProcessState, NativeWriteOutcome,
+    NeverCancelled, PublicationPermit, PublishedTokenPolicy, SystemClock, TokenIssuer, UuidIssuer,
+    positive_duration_ms,
 };
 pub(crate) use process::ManagedReapProof;
+#[cfg(all(unix, any(test, feature = "workspace-io-fault")))]
+pub use process::hold_reap_serial_for_test;
 pub use process::{
-    ProcessCapability, ProcessLimits, ProcessLogCursor, ProcessSnapshot, ProcessSpawn,
+    ProcessCapability, ProcessCleanupProof, ProcessLimits, ProcessLogCursor, ProcessSnapshot,
+    ProcessSpawn, ProcessTableLimits, sweep_spawned_children,
 };
+#[cfg(any(test, feature = "workspace-io-fault"))]
+pub use process::{clear_sweep_group_observer_for_test, set_sweep_group_observer_for_test};
+#[cfg(any(test, feature = "workspace-io-fault"))]
+pub use process::{registered_child_for_test, sweep_registered_child_for_test};
 pub use types::{
     CapabilityError, CapabilityOwner, CapabilityRisk, CommitOutcome, DurableStarted,
     LifecycleError, LifecycleLimits, PrepareMetadata, PrepareOutcome, TokenClaims,
 };
+#[cfg(all(unix, any(test, feature = "workspace-io-fault")))]
+pub use vm_io::bounded_process::pause_retained_reaper_for_test;
+#[cfg(target_os = "linux")]
+pub use vm_io::run_exec_gate_if_requested;

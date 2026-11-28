@@ -648,8 +648,7 @@ impl AgentService {
                 std::thread::sleep(Duration::from_millis(5));
             }
             if !handle.terminal.load(Ordering::Acquire)
-                || *handle.cleanup_outcome.lock().expect("cleanup outcome lock")
-                    != Some(CleanupOutcome::Clean)
+                || handle.cleanup_outcome() != Some(CleanupOutcome::Clean)
             {
                 return Err(failure("managed_restore_busy"));
             }
