@@ -947,6 +947,20 @@ fn installed_status_and_config_check_use_guest_default_and_reference_policy() {
 
 #[test]
 fn installed_logout_mutates_only_its_home_and_repeats_as_absent() {
+    let assert_logout_report = |stdout: &[u8], credential_id: &str, status: &str| {
+        let line = stdout
+            .strip_suffix(b"\n")
+            .expect("LF-terminated logout report");
+        assert!(
+            !line.contains(&b'\n') && !line.contains(&b'\r'),
+            "expected a single logout report line"
+        );
+        let report: serde_json::Value = serde_json::from_slice(line).expect("JSON logout report");
+        assert_eq!(
+            report,
+            serde_json::json!({"credential_id": credential_id, "status": status})
+        );
+    };
     let area = TestArea::new("logout-isolation");
     let selected = area.home("selected-home");
     let peer_home = area.home("peer-home");
@@ -990,10 +1004,7 @@ fn installed_logout_mutates_only_its_home_and_repeats_as_absent() {
 
     let logout = area.invoke(&selected, &["auth", "logout", "fixture-codex"]);
     assert_eq!(logout.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8(logout.stdout.clone()).expect("logout report"),
-        "{\"credential_id\":\"fixture-codex\",\"status\":\"deleted\"}\n"
-    );
+    assert_logout_report(&logout.stdout, "fixture-codex", "deleted");
     assert!(logout.stderr.is_empty());
     assert_redacted(&logout, &selected);
     let selected_after: serde_yaml::Value =
@@ -1015,19 +1026,13 @@ fn installed_logout_mutates_only_its_home_and_repeats_as_absent() {
 
     let repeated = area.invoke(&selected, &["auth", "logout", "fixture-codex"]);
     assert_eq!(repeated.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8(repeated.stdout.clone()).expect("repeat logout report"),
-        "{\"credential_id\":\"fixture-codex\",\"status\":\"already_absent\"}\n"
-    );
+    assert_logout_report(&repeated.stdout, "fixture-codex", "already_absent");
     assert!(repeated.stderr.is_empty());
     assert_redacted(&repeated, &selected);
 
     let orphan_logout = area.invoke(&selected, &["auth", "logout", "orphan-credential"]);
     assert_eq!(orphan_logout.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8(orphan_logout.stdout.clone()).expect("orphan logout report"),
-        "{\"credential_id\":\"orphan-credential\",\"status\":\"deleted\"}\n"
-    );
+    assert_logout_report(&orphan_logout.stdout, "orphan-credential", "deleted");
     let expected_after_orphan = {
         let mut credentials = expected_credentials.clone();
         credentials
@@ -1047,9 +1052,10 @@ fn installed_logout_mutates_only_its_home_and_repeats_as_absent() {
     );
     let orphan_repeated = area.invoke(&selected, &["auth", "logout", "orphan-credential"]);
     assert_eq!(orphan_repeated.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8(orphan_repeated.stdout.clone()).expect("repeat orphan report"),
-        "{\"credential_id\":\"orphan-credential\",\"status\":\"already_absent\"}\n"
+    assert_logout_report(
+        &orphan_repeated.stdout,
+        "orphan-credential",
+        "already_absent",
     );
     assert_redacted(&orphan_logout, &selected);
     assert_redacted(&orphan_repeated, &selected);
