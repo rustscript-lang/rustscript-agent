@@ -938,7 +938,11 @@ struct ResponsesWireFunctionCallOutputItem {
 pub fn responses_build_public_body(request: map, model: string, stream: bool) -> string {
     let messages: array = types::request_array(request, "messages");
     let instructions: string = responses_collect_instructions(messages);
-    let input_json: string = responses_build_input(messages);
+    // Each input item was historically encoded through `serde_json`, so its
+    // object keys were sorted at every depth. The host projection restores that
+    // per-item byte stream while the top-level key order stays the manual
+    // Codex-compatible assembly below.
+    let input_json: string = agent::canonical_json_text(responses_build_input(messages));
     let head: string = "{\"model\":" + json::encode::<string>(model) +
         ",\"instructions\":" + json::encode::<string>(instructions) +
         ",\"input\":" + input_json;
@@ -1075,7 +1079,7 @@ fn responses_tool_output(part: map) -> string {
             message: types::request_string(error, "message"),
             content: content
         };
-        json::encode::<ResponsesWireToolError>(failure)
+        agent::canonical_json_text(json::encode::<ResponsesWireToolError>(failure))
     } else if field_is_map(part, "result") => {
         responses_tool_success(part)
     } else => {

@@ -732,8 +732,13 @@ pub(crate) fn canonical_provider_request_fingerprint(request: &JsonValue) -> Str
             }
         }
     }
-    let bytes = serde_json::to_vec(&JsonValue::Object(safe)).unwrap_or_else(|_| b"{}".to_vec());
-    format!("sha256:{}", crate::registry::sha256_hex(&bytes))
+    // `safe` is inserted in `SAFE_REQUEST_KEYS` order, which is not key order.
+    // Persisted `sha256:` fingerprints record the recursively sorted bytes the
+    // pre-`preserve_order` `BTreeMap` produced, so the projection is applied
+    // here rather than relying on map insertion order.
+    let bytes = crate::json_canonical::to_canonical_string(&JsonValue::Object(safe))
+        .unwrap_or_else(|_| "{}".to_string());
+    format!("sha256:{}", crate::registry::sha256_hex(bytes.as_bytes()))
 }
 
 pub(crate) fn canonical_provider_step_from_envelope(
@@ -919,7 +924,8 @@ fn tool_call_block(call: &JsonValue) -> LlmContentBlock {
     let arguments_json = if let Some(raw) = call.get("arguments_json").and_then(JsonValue::as_str) {
         Some(raw.to_string())
     } else {
-        call.get("arguments").map(ToString::to_string)
+        call.get("arguments")
+            .and_then(|arguments| crate::json_canonical::to_canonical_string(arguments).ok())
     };
     let arguments = call.get("arguments").cloned().or_else(|| {
         arguments_json
@@ -1066,7 +1072,7 @@ fn parse_strict_tool_arguments(
                 "tool_call arguments must be a JSON object".to_string(),
             ));
         }
-        let encoded = serde_json::to_string(arguments).map_err(|_| {
+        let encoded = crate::json_canonical::to_canonical_string(arguments).map_err(|_| {
             EventCommitError::Corrupt("tool_call arguments could not be encoded".to_string())
         })?;
         return Ok((Some(encoded), None));
@@ -1770,6 +1776,19 @@ mod tests {
             .collect()
     }
 
+    fn model_events(state: &AgentGatewayState, run_id: &str) -> Vec<JsonValue> {
+        state
+            .service()
+            .run_events(run_id)
+            .into_iter()
+            .filter(|event| {
+                event["event"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("model."))
+            })
+            .collect()
+    }
+
     fn retryable_error() -> JsonValue {
         json!({
             "status": 503,
@@ -1818,6 +1837,259 @@ mod tests {
             })),
             fingerprint
         );
+    }
+
+    /// The reference request is the one persisted under `e9da5dc` by the
+    /// independent pre-ACP oracle (`serde_json` without `preserve_order`).
+    /// Its safe projection and digest are byte-for-byte historical.
+    const PRE_ACP_SAFE_BYTES: &str = concat!(
+        r#"{"max_output_tokens":2048,"model":"gpt-test","provider":"openai","#,
+        r#""stream":true,"tool_choice":{"function":{"name":"read_file"},"#,
+        r#""priority":[3,1,2],"type":"function"}}"#,
+    );
+    const PRE_ACP_FINGERPRINT: &str =
+        "sha256:3df51c015beb70b6de203e5e536a905410fb75578a2f464e48eb38ddb8460c29";
+
+    fn nested_request(tool_choice: JsonValue) -> JsonValue {
+        json!({
+            "model": "gpt-test",
+            "provider": "openai",
+            "stream": true,
+            "max_output_tokens": 2048,
+            "tool_choice": tool_choice,
+            "prompt": "SECRET_PROMPT",
+            "messages": [{"role": "user", "content": "SECRET_MSG"}],
+        })
+    }
+
+    #[test]
+    fn canonical_fingerprint_matches_pre_acp_nested_bytes_and_digest() {
+        let request = nested_request(json!({
+            "type": "function",
+            "function": {"name": "read_file"},
+            "priority": [3, 1, 2],
+        }));
+
+        let mut safe = serde_json::Map::new();
+        for key in SAFE_REQUEST_KEYS {
+            if let Some(value) = request.get(*key) {
+                safe.insert((*key).to_string(), value.clone());
+            }
+        }
+        assert_eq!(
+            crate::json_canonical::to_canonical_string(&JsonValue::Object(safe))
+                .expect("canonical safe projection"),
+            PRE_ACP_SAFE_BYTES,
+            "candidate bytes must equal the pre-ACP oracle"
+        );
+        assert_eq!(
+            canonical_provider_request_fingerprint(&request),
+            PRE_ACP_FINGERPRINT
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_pre_acp_fingerprint_replays_scoped_step_and_rejects_array_reorder() {
+        let path = temporary_db_path();
+        let source = "pub fn run(context: map) -> map { context; }";
+        let reordered = json!({
+            "_provider_step_key": "business:0",
+            "tool_choice": {
+                "priority": [3, 1, 2],
+                "function": {"name": "read_file"},
+                "type": "function",
+            },
+            "max_output_tokens": 2048,
+            "stream": true,
+            "provider": "openai",
+            "model": "gpt-test",
+            "prompt": "SECRET_PROMPT",
+            "messages": [{"content": "SECRET_MSG", "role": "user"}],
+        });
+        assert_eq!(
+            canonical_provider_request_fingerprint(&reordered),
+            PRE_ACP_FINGERPRINT,
+            "reordered object keys must reproduce the historical digest"
+        );
+
+        // Seed one completed scoped step through a real SQLite-backed gateway.
+        // The block returns only plain data plus a Weak proof of the live
+        // service, so the store, service, run handle, and first provider are
+        // all dropped before the reopen below.
+        let (run_id, live_envelope, live_model_events, live_service) = {
+            let state = AgentGatewayState::with_agent_source_and_sqlite(
+                AgentGatewayConfig::default(),
+                source,
+                &path,
+            )
+            .expect("sqlite gateway");
+            let admitted = state
+                .service()
+                .admit(AdmitRunRequest {
+                    input: json!({"message": "hello"}),
+                    platform: "durable_provider_tests".to_string(),
+                    ..AdmitRunRequest::default()
+                })
+                .await
+                .expect("admit");
+            let inner = ScriptedProvider::new();
+            inner.push_ok(text_ok("recorded pre-acp response"));
+            let cancel = admitted_cancel(&state, &admitted.run_id);
+            let mut request = nested_request(json!({
+                "type": "function",
+                "function": {"name": "read_file"},
+                "priority": [3, 1, 2],
+            }));
+            request["_provider_step_key"] = json!("business:0");
+
+            let live_envelope =
+                host_for(&state, &admitted.run_id, inner.clone()).call(&request, &cancel);
+            assert_eq!(live_envelope["ok"], json!(true), "{live_envelope}");
+            assert_eq!(inner.call_count(), 1);
+
+            // The completed scoped record itself carries the literal pre-ACP
+            // digest, so the replay below compares against a persisted
+            // historical fingerprint rather than a candidate-generated
+            // substitute.
+            let requested = events_named(&state, &admitted.run_id, "model.requested");
+            assert_eq!(requested.len(), 1, "{requested:?}");
+            assert_eq!(requested[0]["data"]["step_key"], json!("business:0"));
+            assert_eq!(
+                requested[0]["data"]["request_fingerprint"],
+                json!(PRE_ACP_FINGERPRINT)
+            );
+            let completed = events_named(&state, &admitted.run_id, "model.completed");
+            assert_eq!(completed.len(), 1, "{completed:?}");
+
+            let live_service = Arc::downgrade(&state.service());
+            let live_model_events = model_events(&state, &admitted.run_id);
+            (
+                admitted.run_id,
+                live_envelope,
+                live_model_events,
+                live_service,
+            )
+        };
+        assert!(
+            live_service.upgrade().is_none(),
+            "the original live gateway service must be fully dropped before reopen"
+        );
+
+        // Reopening the same temporary backend is the production restore path:
+        // `open_gateway_store` runs `GatewayPersistence::load()`, which rebuilds
+        // the in-memory store from the persisted rows. The fingerprint and
+        // completed response below can therefore only come from SQLite.
+        let reopened = AgentGatewayState::with_agent_source_and_sqlite(
+            AgentGatewayConfig::default(),
+            source,
+            &path,
+        )
+        .expect("reopen");
+        assert!(reopened.persistence().is_some());
+        let restored_model_events = model_events(&reopened, &run_id);
+        assert_eq!(
+            restored_model_events, live_model_events,
+            "model.requested/model.completed must be restored exactly from persisted records"
+        );
+        let restored_requested = events_named(&reopened, &run_id, "model.requested");
+        assert_eq!(restored_requested.len(), 1, "{restored_requested:?}");
+        assert_eq!(
+            restored_requested[0]["data"]["step_key"],
+            json!("business:0")
+        );
+        assert_eq!(
+            restored_requested[0]["data"]["request_fingerprint"],
+            json!(PRE_ACP_FINGERPRINT)
+        );
+        let resumed_inner = ScriptedProvider::new();
+        let resumed = host_for(&reopened, &run_id, resumed_inner.clone());
+
+        // The reordered object keys are semantically identical, so the
+        // canonical digest matches the restored historical fingerprint and the
+        // completed turn replays without any native provider call.
+        let replay = resumed.call(&reordered, &RunCancellation::new());
+        assert_eq!(replay["ok"], json!(true), "{replay}");
+        assert_eq!(
+            replay, live_envelope,
+            "the exact completed response must replay from persisted records"
+        );
+        assert_eq!(
+            replay["response"]["text"],
+            json!("recorded pre-acp response")
+        );
+        assert_eq!(resumed_inner.call_count(), 0);
+        assert_eq!(events_named(&reopened, &run_id, "model.requested").len(), 1);
+
+        // Array order is part of the fingerprint. The same scope/key with a
+        // reordered `priority` array must fail the persisted digest comparison
+        // before any provider call; a key-only replay would incorrectly
+        // succeed.
+        let mut array_reordered = reordered.clone();
+        array_reordered["tool_choice"]["priority"] = json!([1, 3, 2]);
+        let rejected = resumed.call(&array_reordered, &RunCancellation::new());
+        assert_eq!(
+            rejected["error"]["code"],
+            json!("corrupt_provider_step"),
+            "{rejected}"
+        );
+        assert_eq!(resumed_inner.call_count(), 0);
+        assert_eq!(events_named(&reopened, &run_id, "model.requested").len(), 1);
+
+        drop(reopened);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn nested_object_order_is_irrelevant_but_array_order_changes_the_fingerprint() {
+        let reordered = nested_request(json!({
+            "priority": [3, 1, 2],
+            "function": {"name": "read_file"},
+            "type": "function",
+        }));
+        assert_eq!(
+            canonical_provider_request_fingerprint(&reordered),
+            PRE_ACP_FINGERPRINT,
+            "reordered nested object keys must replay the same fingerprint"
+        );
+
+        let array_reordered = nested_request(json!({
+            "type": "function",
+            "function": {"name": "read_file"},
+            "priority": [1, 3, 2],
+        }));
+        assert_ne!(
+            canonical_provider_request_fingerprint(&array_reordered),
+            PRE_ACP_FINGERPRINT,
+            "array order must stay part of the fingerprint"
+        );
+    }
+
+    #[test]
+    fn durable_tool_arguments_use_canonical_json_text() {
+        let call = json!({
+            "id": "call-1",
+            "name": "read_file",
+            "arguments": {"z": 1, "a": {"y": 2, "b": 3}}
+        });
+        let block = tool_call_block(&call);
+        assert_eq!(
+            block.arguments_json.as_deref(),
+            Some(r#"{"a":{"b":3,"y":2},"z":1}"#),
+            "tool_call arguments persisted without arguments_json must be canonical"
+        );
+
+        let stored = serde_json::Map::from_iter([
+            ("id".to_string(), json!("call-1")),
+            ("name".to_string(), json!("read_file")),
+            (
+                "arguments".to_string(),
+                json!({"z": 1, "a": {"y": 2, "b": 3}}),
+            ),
+        ]);
+        let (encoded, parsed) =
+            parse_strict_tool_arguments(&stored).expect("strict tool arguments");
+        assert_eq!(encoded.as_deref(), Some(r#"{"a":{"b":3,"y":2},"z":1}"#));
+        assert!(parsed.is_none());
     }
 
     #[tokio::test]

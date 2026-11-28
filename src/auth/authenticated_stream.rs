@@ -385,7 +385,11 @@ impl SanitizedAccessSseStream {
         if !matches!(cleaned, JsonValue::Object(_) | JsonValue::Array(_)) {
             return Err(static_malformed("sse data is not a json object or array"));
         }
-        let serialized = cleaned.to_string();
+        // Redaction preserves insertion order; the pre-ACP serde map emitted
+        // recursively sorted keys. Apply that projection after redaction so
+        // the public record bytes match the historical stream exactly.
+        let serialized = crate::json_canonical::to_canonical_string(&cleaned)
+            .map_err(|_| static_malformed("sse data is not strict json"))?;
         if serialized.len() > MAX_SSE_OUTPUT_BYTES {
             return Err(static_malformed("sse record exceeds output limit"));
         }
@@ -1231,6 +1235,44 @@ mod sanitized_sse_tests {
             serde_json::from_str::<serde_json::Value>(&public).unwrap()["type"],
             "response.metadata"
         );
+    }
+
+    #[test]
+    fn sanitized_sse_records_match_literal_pre_acp_bytes_and_framing_order() {
+        let chunk = b"data: {\"z\":1,\"text\":\"hi\",\"access_token\":\"SYNTHETIC_SECRET\",\"nested\":{\"b\":2,\"a\":1}}\n\n\
+data: DONE\n\n\
+data: {\"b\":[{\"y\":2,\"x\":1}],\"a\":true}\n\n"
+            .to_vec();
+        let (_store, access) = issue_access("literal-order");
+        let (transport, state) = make_transport(
+            200,
+            mime("text/event-stream"),
+            vec![Injected::Chunk(chunk), Injected::Eof],
+        );
+        let clock = Arc::new(ScriptedClock::new(1_900_000_000_000));
+        let cancel = Arc::new(ScriptedCancel::new());
+        let host = make_host(transport, &clock, &cancel);
+        let mut stream = start_stream(&host, access, &cancel, vec!["DONE".to_string()]);
+
+        assert_eq!(
+            json_text(expect_record(stream.read_record())),
+            r#"{"nested":{"a":1,"b":2},"text":"hi","z":1}"#,
+            "redacted SSE records must serialize with recursively sorted keys"
+        );
+        assert_eq!(
+            expect_record(stream.read_record()),
+            SanitizedSseRecord::Literal(0),
+            "the caller literal must keep its exact record position"
+        );
+        assert_eq!(
+            json_text(expect_record(stream.read_record())),
+            r#"{"a":true,"b":[{"x":1,"y":2}]}"#,
+            "later framed records must keep the same canonical bytes and order"
+        );
+        expect_end(stream.read_record());
+        let state = locked(&state);
+        assert_eq!(state.starts, 1);
+        assert_eq!(state.eofs, 1);
     }
 
     #[test]

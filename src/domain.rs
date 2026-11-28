@@ -330,8 +330,15 @@ pub(crate) fn input_text(input: &Value) -> String {
     match input {
         Value::String(text) => text.clone(),
         Value::Null => String::new(),
-        other => other.to_string(),
+        other => canonical_value_text(other),
     }
+}
+
+/// Renders one JSON value parsed by this module as the recursively sorted text
+/// the pre-ACP `serde_json` map projection produced. Only values this module
+/// parsed are passed here; caller-supplied JSON text strings stay opaque.
+fn canonical_value_text(value: &Value) -> String {
+    crate::json_canonical::to_canonical_string(value).unwrap_or_else(|_| value.to_string())
 }
 
 /// Redacts free-text log messages by truncating at a char boundary, so
@@ -424,28 +431,27 @@ pub fn decode_message_blocks(value: &Value) -> Vec<LlmContentBlock> {
             } else if let Some(text) = map.get("text") {
                 let rendered = match text {
                     Value::String(value) => value.clone(),
-                    other => other.to_string(),
+                    other => canonical_value_text(other),
                 };
                 vec![text_block(&rendered)]
             } else {
-                vec![text_block(&value.to_string())]
+                vec![text_block(&canonical_value_text(value))]
             }
         }
         Value::Null => Vec::new(),
-        other => vec![text_block(&other.to_string())],
+        other => vec![text_block(&canonical_value_text(other))],
     }
 }
 
 fn decode_one_block(value: &Value) -> LlmContentBlock {
-    let mut block =
-        serde_json::from_value(value.clone()).unwrap_or_else(|_| text_block(&value.to_string()));
+    let mut block = serde_json::from_value(value.clone())
+        .unwrap_or_else(|_| text_block(&canonical_value_text(value)));
     if block.truncated == Some(false) {
         block.truncated = None;
     }
     if block.arguments_json.is_none() {
         if let Some(arguments) = block.arguments.take() {
-            block.arguments_json =
-                Some(serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string()));
+            block.arguments_json = Some(canonical_value_text(&arguments));
         }
     } else {
         block.arguments = None;
@@ -492,8 +498,7 @@ fn bound_content_block(block: &LlmContentBlock) -> LlmContentBlock {
     }
     if bounded.arguments_json.is_none() {
         if let Some(arguments) = bounded.arguments.take() {
-            bounded.arguments_json =
-                Some(serde_json::to_string(&arguments).unwrap_or_else(|_| arguments.to_string()));
+            bounded.arguments_json = Some(canonical_value_text(&arguments));
         }
     } else {
         bounded.arguments = None;
@@ -539,4 +544,93 @@ fn bound_structured_json(value: Value, retain_error_code: bool) -> (Value, bool)
         redacted.insert("code".to_string(), code);
     }
     (Value::Object(redacted), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Parsed object values synthesized into text must carry the recursively
+    /// sorted bytes the pre-ACP `BTreeMap` serializer produced.
+    const SYNTHESIZED_ARGUMENTS: &str = r#"{"a":{"b":3,"y":2},"z":1}"#;
+
+    /// A provider/user-supplied `arguments_json` string is opaque input, not a
+    /// value this module parsed and re-encoded. Its bytes must survive exactly,
+    /// even when the key order is not canonical.
+    const VERBATIM_ARGUMENTS: &str = r#"{"z":1,"a":{"y":2,"b":3}}"#;
+
+    #[test]
+    fn structured_input_text_matches_literal_pre_acp_bytes() {
+        assert_eq!(
+            input_text(&json!({
+                "z": 1,
+                "a": {"y": 2, "b": 3},
+                "items": [{"q": 4, "p": 5}]
+            })),
+            r#"{"a":{"b":3,"y":2},"items":[{"p":5,"q":4}],"z":1}"#
+        );
+        assert_eq!(input_text(&json!("verbatim text")), "verbatim text");
+        assert_eq!(input_text(&Value::Null), "");
+    }
+
+    #[test]
+    fn history_arguments_json_sorts_parsed_objects_but_keeps_supplied_text_verbatim() {
+        let synthesized = decode_message_blocks(&json!([{
+            "type": "tool_call",
+            "tool_call_id": "c1",
+            "name": "read_file",
+            "arguments": {"z": 1, "a": {"y": 2, "b": 3}}
+        }]));
+        assert_eq!(
+            synthesized[0].arguments_json.as_deref(),
+            Some(SYNTHESIZED_ARGUMENTS),
+            "object-only history blocks must synthesize pre-ACP sorted text"
+        );
+
+        let supplied = decode_message_blocks(&json!([{
+            "type": "tool_call",
+            "tool_call_id": "c1",
+            "name": "read_file",
+            "arguments_json": VERBATIM_ARGUMENTS,
+            "arguments": {"z": 1, "a": 2}
+        }]));
+        assert_eq!(
+            supplied[0].arguments_json.as_deref(),
+            Some(VERBATIM_ARGUMENTS),
+            "a preexisting arguments_json string is opaque and must stay byte-identical"
+        );
+        assert!(
+            supplied[0].arguments.is_none(),
+            "the supplied text wins without a synthesized duplicate"
+        );
+
+        let encoded = encode_message_content(&[LlmContentBlock {
+            block_type: "tool_call".to_string(),
+            arguments: Some(json!({"z": 1, "a": {"y": 2, "b": 3}})),
+            ..LlmContentBlock::default()
+        }]);
+        assert_eq!(
+            encoded[0]["arguments_json"],
+            json!(SYNTHESIZED_ARGUMENTS),
+            "encode_message_content must also synthesize pre-ACP sorted text"
+        );
+    }
+
+    #[test]
+    fn legacy_history_text_shapes_match_literal_pre_acp_bytes() {
+        let text_field = decode_message_blocks(&json!({"text": {"z": 1, "a": 2}}));
+        assert_eq!(
+            text_field[0].text.as_deref(),
+            Some(r#"{"a":2,"z":1}"#),
+            "structured legacy text must be rendered with sorted keys"
+        );
+
+        let opaque_object = decode_message_blocks(&json!({"z": 1, "a": 2}));
+        assert_eq!(
+            opaque_object[0].text.as_deref(),
+            Some(r#"{"a":2,"z":1}"#),
+            "a non-block object fallback must be rendered with sorted keys"
+        );
+    }
 }

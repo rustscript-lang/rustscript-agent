@@ -810,7 +810,10 @@ impl CanonicalToolResultJson {
         // immutable receipt and typed durable facade have the same envelope.
         let result =
             crate::service::canonical_tool_result(value).map_err(|e| e.code().to_string())?;
-        let canonical = serde_json::to_value(result).map_err(|e| e.to_string())?;
+        let typed = serde_json::to_value(result).map_err(|e| e.to_string())?;
+        // Match the native pinned result's historical byte order even when
+        // an SDK enables insertion-ordered JSON maps.
+        let canonical = crate::json_canonical::canonicalize_json_keys(&typed);
         let measured = BoundedJsonCounter::measure(&canonical, limit)?;
         let json = serde_json::to_string(&canonical).map_err(|e| e.to_string())?;
         debug_assert_eq!(json.len() as u64, measured);

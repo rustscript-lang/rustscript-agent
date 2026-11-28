@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 use crate::config::{AgentGatewayConfig, RateLimitConfig};
 use crate::domain::{fnv1a64, input_text, timestamp, vm_value_to_json};
+use crate::json_canonical::canonicalize_json_keys;
 use crate::runtime::delivery::DiscardingSink;
 use crate::runtime::rss_runner::execute_rss_source;
 use crate::service::{AdmitError, SubscriberGuard, failed_payload};
@@ -1091,23 +1092,9 @@ async fn create_run_handler(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
-    let request_hash = idempotency_key.as_ref().map(|_| {
-        let canonical = serde_json::to_string(&json!({
-            "input": request.input.clone(),
-            "session_id": request.session_id.clone(),
-            "model": request.model.clone(),
-            "provider": request.provider.clone(),
-            "parent_run_id": request.parent_run_id.clone(),
-            "instructions": request.instructions.clone(),
-            "workspace": request.workspace.clone(),
-            "conversation_history": request.conversation_history.clone(),
-            "graph_id": request.graph_id.clone(),
-            "workspace_branch": request.workspace_branch.clone(),
-            "extra": request.extra.clone(),
-        }))
-        .unwrap_or_default();
-        format!("fnv64:{:016x}", fnv1a64(canonical.as_bytes()))
-    });
+    let request_hash = idempotency_key
+        .as_ref()
+        .map(|_| create_run_request_hash(&request));
     let input = request.input.clone().unwrap_or(Value::Null);
     let text = input_text(&input);
     let agent_input = if request.conversation_history.is_none() && request.extra.is_empty() {
@@ -1715,10 +1702,45 @@ fn job_payload(view: &JobView, now: u64) -> Value {
     })
 }
 
-/// FNV-1a 64-bit hash of the canonical idempotency payload. The `fnv64:`
-/// label matches the algorithm exactly, so persisted hashes stay
-/// unambiguous regardless of the platform's `DefaultHasher`. Shared with the
-/// Telegram adapter through `crate::domain::fnv1a64`.
+/// Builds the idempotency payload for one create-run request.
+///
+/// This is the exact semantic request shape persisted in `idempotency_hash`
+/// records; object key order is normalized by [`canonicalize_json_keys`]
+/// before hashing.
+fn create_run_idempotency_payload(request: &CreateRunRequest) -> Value {
+    json!({
+        "input": request.input.clone(),
+        "session_id": request.session_id.clone(),
+        "model": request.model.clone(),
+        "provider": request.provider.clone(),
+        "parent_run_id": request.parent_run_id.clone(),
+        "instructions": request.instructions.clone(),
+        "workspace": request.workspace.clone(),
+        "conversation_history": request.conversation_history.clone(),
+        "graph_id": request.graph_id.clone(),
+        "workspace_branch": request.workspace_branch.clone(),
+        "extra": request.extra.clone(),
+    })
+}
+
+/// Recursively canonicalizes object keys while preserving array order and
+/// scalar values.
+///
+/// Before `serde_json`'s `preserve_order` feature was enabled by an unrelated
+/// dependency, its map was a sorted `BTreeMap`, so serializing this payload
+/// produced recursively sorted keys. Persisted `fnv64:` idempotency hashes
+/// record that historical byte stream; sorting every object here keeps those
+/// records replayable and makes nested key order irrelevant. The projection is
+/// shared with the provider loop boundaries through
+/// [`crate::json_canonical`].
+fn create_run_request_hash(request: &CreateRunRequest) -> String {
+    let canonical = serde_json::to_string(&canonicalize_json_keys(
+        &create_run_idempotency_payload(request),
+    ))
+    .unwrap_or_default();
+    format!("fnv64:{:016x}", fnv1a64(canonical.as_bytes()))
+}
+
 fn event_stream(
     history: Vec<GatewayEvent>,
     receiver: Option<broadcast::Receiver<GatewayEvent>>,
@@ -1931,5 +1953,92 @@ mod rate_limiter_tests {
             limiter.check("ip:a", 2.0),
             RateLimitOutcome::Denied { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod idempotency_hash_tests {
+    use super::*;
+
+    /// Recursively sorted serialization of the reference request below. This
+    /// is the exact byte stream the pre-`preserve_order` build hashed when it
+    /// persisted idempotency records.
+    const EXPECTED_CANONICAL: &str = concat!(
+        r#"{"conversation_history":[{"content":"hi","role":"user"}],"#,
+        r#""extra":{"alpha":[1,2,3],"zeta":{"a":1,"b":2}},"#,
+        r#""graph_id":null,"#,
+        r#""input":{"a":{"alpha":"x","beta":true},"#,
+        r#""items":[{"a":1,"z":2},{"b":"keep-order"}],"z":1},"#,
+        r#""instructions":"do the thing","model":"model-a","#,
+        r#""parent_run_id":null,"provider":"provider-b","#,
+        r#""session_id":"session-1","workspace":"workspace","#,
+        r#""workspace_branch":"main"}"#,
+    );
+    const EXPECTED_HASH: &str = "fnv64:97a96f99a70d933d";
+
+    fn request_with_input(input: Value) -> CreateRunRequest {
+        CreateRunRequest {
+            input: Some(input),
+            session_id: Some("session-1".to_owned()),
+            model: Some("model-a".to_owned()),
+            provider: Some("provider-b".to_owned()),
+            parent_run_id: None,
+            instructions: Some("do the thing".to_owned()),
+            workspace: Some("workspace".to_owned()),
+            conversation_history: Some(json!([{"role": "user", "content": "hi"}])),
+            graph_id: None,
+            workspace_branch: Some("main".to_owned()),
+            extra: HashMap::from([
+                ("zeta".to_owned(), json!({"b": 2, "a": 1})),
+                ("alpha".to_owned(), json!([1, 2, 3])),
+            ]),
+        }
+    }
+
+    #[test]
+    fn canonical_request_hash_matches_pre_preserve_order_bytes() {
+        let request = request_with_input(json!({
+            "z": 1,
+            "a": {"beta": true, "alpha": "x"},
+            "items": [{"z": 2, "a": 1}, {"b": "keep-order"}],
+        }));
+
+        let canonical = canonicalize_json_keys(&create_run_idempotency_payload(&request));
+        assert_eq!(
+            serde_json::to_string(&canonical).expect("serialize canonical payload"),
+            EXPECTED_CANONICAL,
+            "the hashed bytes must equal the historical recursively sorted form"
+        );
+        assert_eq!(create_run_request_hash(&request), EXPECTED_HASH);
+    }
+
+    #[test]
+    fn nested_object_key_order_does_not_change_the_request_hash() {
+        let first: Value = serde_json::from_str(
+            r#"{"z":1,"a":{"beta":true,"alpha":"x"},"items":[{"z":2,"a":1}]}"#,
+        )
+        .expect("first payload");
+        let second: Value = serde_json::from_str(
+            r#"{"items":[{"a":1,"z":2}],"a":{"alpha":"x","beta":true},"z":1}"#,
+        )
+        .expect("second payload");
+
+        assert_eq!(
+            create_run_request_hash(&request_with_input(first)),
+            create_run_request_hash(&request_with_input(second)),
+            "object key order at any depth must not change idempotency identity"
+        );
+    }
+
+    #[test]
+    fn array_order_still_changes_the_request_hash() {
+        let first = request_with_input(json!({"items": [1, 2]}));
+        let second = request_with_input(json!({"items": [2, 1]}));
+
+        assert_ne!(
+            create_run_request_hash(&first),
+            create_run_request_hash(&second),
+            "canonicalization must not reorder arrays"
+        );
     }
 }

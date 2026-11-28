@@ -1,0 +1,40 @@
+// Public fixture driving the production OpenAI Chat body builders through the
+// restricted runner. No auth, transport, or provider loop is involved.
+use agent;
+use self::llm::openai_chat as chat;
+use self::llm::tool_descriptor;
+use self::llm::types;
+
+/// Public buffered body for the canonical request map.
+pub fn request_body(args: array) -> string {
+    let request: map = args[0];
+    let model: string = types::request_string(request, "model");
+    chat::chat_build_public_body(request, model)
+}
+
+/// Streaming public body for the canonical request map.
+pub fn stream_body(args: array) -> string {
+    let request: map = args[0];
+    let model: string = types::request_string(request, "model");
+    chat::chat_build_public_stream_body(request, model)
+}
+
+/// Exposes the host's `agent::json_text` projection so the provider suite can
+/// pin the exact bytes the standalone MCP argument identity uses when a
+/// structured call carries no provider-supplied `arguments_json`.
+pub fn json_text(args: array) -> string {
+    let encoded = agent::json_text(args[0]);
+    encoded.text
+}
+
+/// Body built from native tool descriptors, so the real `schema_json`
+/// projection and splice path are exercised.
+pub fn native_descriptor_body(args: array) -> string {
+    let mut request: map = args[0];
+    let model: string = types::request_string(request, "model");
+    let tools: array = types::request_array(request, "tools");
+    let descriptor: map = types::array_entry(tools, 0);
+    let tool = tool_descriptor::from_native(descriptor);
+    request["tools"] = [tool];
+    chat::chat_build_public_body(request, model)
+}

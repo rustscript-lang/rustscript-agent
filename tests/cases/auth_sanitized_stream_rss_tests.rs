@@ -432,6 +432,90 @@ fn guest_stream_orders_literal_json_then_terminal_eof() {
 }
 
 #[test]
+fn guest_stream_records_match_literal_pre_acp_bytes_and_framing() {
+    let chunk = concat!(
+        "data: {\"z\":1,\"text\":\"hi\",\"access_token\":\"SYNTHETIC_SECRET\",\"nested\":{\"b\":2,\"a\":1}}\n\n",
+        "data: DONE\n\n",
+        "data: {\"b\":[{\"y\":2,\"x\":1}],\"a\":true}\n\n",
+    );
+    let (transport, state) = event_stream(
+        200,
+        vec![Injected::Chunk(chunk.as_bytes().to_vec()), Injected::Eof],
+    );
+    let home = PrivateHome::new();
+    let cancellation = RunCancellation::with_timeout(Duration::from_secs(30));
+    let (host, catalog) = native_host(&home, cancellation, transport);
+    let mut vm = fixture_vm(&host, catalog.as_ref());
+    let policy = bind_policy(&host, &mut vm);
+
+    let opened = invoke(
+        &mut vm,
+        "stream_open_result",
+        &start_args(&policy, markers(&["DONE"])),
+    )
+    .expect("open typed stream");
+    assert_eq!(field(&opened, "ok"), &Value::Bool(true), "{opened:?}");
+    let stream = option_field(&opened, "stream")
+        .expect("open stream")
+        .clone();
+
+    let first = invoke(
+        &mut vm,
+        "stream_read_one_result",
+        std::slice::from_ref(&stream),
+    )
+    .expect("read first record");
+    assert_eq!(field(&first, "kind"), &Value::string("json"), "{first:?}");
+    assert_eq!(
+        field(&first, "json"),
+        &Value::string(r#"{"nested":{"a":1,"b":2},"text":"hi","z":1}"#),
+        "the host must forward the sanitized record's literal canonical bytes"
+    );
+    assert!(!format!("{first:?}").contains(RESPONSE_SECRET));
+
+    let second = invoke(
+        &mut vm,
+        "stream_read_one_result",
+        std::slice::from_ref(&stream),
+    )
+    .expect("read literal record");
+    assert_eq!(
+        field(&second, "kind"),
+        &Value::string("literal"),
+        "{second:?}"
+    );
+    assert_eq!(field(&second, "literal_index"), &Value::Int(0));
+
+    let third = invoke(
+        &mut vm,
+        "stream_read_one_result",
+        std::slice::from_ref(&stream),
+    )
+    .expect("read third record");
+    assert_eq!(field(&third, "kind"), &Value::string("json"), "{third:?}");
+    assert_eq!(
+        field(&third, "json"),
+        &Value::string(r#"{"a":true,"b":[{"x":1,"y":2}]}"#),
+        "framing order and canonical bytes must survive the host bridge"
+    );
+
+    let fourth = invoke(
+        &mut vm,
+        "stream_read_one_result",
+        std::slice::from_ref(&stream),
+    )
+    .expect("read eof");
+    assert_eq!(field(&fourth, "kind"), &Value::string("eof"));
+    assert_eq!(
+        invoke(&mut vm, "stream_close", &[stream]).expect("explicit close"),
+        Value::Null
+    );
+    let state = locked(&state);
+    assert_eq!(state.starts, 1);
+    assert_eq!(state.eofs, 1);
+}
+
+#[test]
 fn guest_stream_terminal_eof_survives_owner_cancellation() {
     let (transport, state) = event_stream(200, vec![Injected::Eof]);
     let home = PrivateHome::new();
