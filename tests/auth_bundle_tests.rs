@@ -389,10 +389,13 @@ pub fn run(home: resource<auth.host_home>, command: map) -> AuthEntryResult {
             move |child| AuthHost::new(home, child)
         })
         .expect("only json::encode is admitted for ordinary public data");
-    assert_eq!(
-        field(&value, "status"),
-        &Value::string(r#"{"count":2,"label":"public"}"#)
-    );
+    let status = match field(&value, "status") {
+        Value::String(status) => {
+            serde_json::from_str::<serde_json::Value>(status).expect("serialized public data")
+        }
+        other => panic!("expected serialized public data, got {other:?}"),
+    };
+    assert_eq!(status, serde_json::json!({ "count": 2, "label": "public" }));
     let denied = bundle_error(
         AuthEntryRunner::from_bundle(
             "bad_builtin.rss",
