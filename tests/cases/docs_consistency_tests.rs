@@ -54,13 +54,13 @@ fn env_names_in(text: &str) -> Vec<String> {
 }
 
 /// Extracts the canonical environment-variable section of
-/// `docs/configuration.md`: from the `## Environment variables (gateway
-/// binary)` heading up to the next `## ` heading.
+/// `docs/configuration.md`: from the `## Environment variables` heading
+/// up to the next `## ` heading.
 fn canonical_env_section() -> String {
     let configuration = read_relative("docs/configuration.md");
     let start = configuration
-        .find("## Environment variables (gateway binary)")
-        .unwrap_or_else(|| panic!("configuration.md must keep the canonical env table heading"));
+        .find("## Environment variables\n")
+        .unwrap_or_else(|| panic!("configuration.md must keep the canonical env section heading"));
     let rest = &configuration[start..];
     let end = rest[1..]
         .find("\n## ")
@@ -178,6 +178,7 @@ fn every_agent_gateway_config_field_is_documented() {
 fn readme_links_the_canonical_docs() {
     let readme = read_relative("README.md");
     for target in [
+        "docs/acp-mode.md",
         "docs/api.md",
         "docs/architecture.md",
         "docs/configuration.md",
@@ -192,10 +193,122 @@ fn readme_links_the_canonical_docs() {
     }
 }
 
+fn acp_section<'a>(guide: &'a str, heading: &str) -> &'a str {
+    guide
+        .split_once(&format!("\n## {heading}\n"))
+        .unwrap_or_else(|| panic!("ACP guide is missing the {heading:?} section"))
+        .1
+        .split("\n## ")
+        .next()
+        .unwrap()
+}
+
+#[test]
+fn acp_guide_documents_the_tool_provider_contract() {
+    let guide = read_relative("docs/acp-mode.md");
+    let overview = guide.split("\n## ").next().unwrap();
+    let setup = acp_section(&guide, "Compatibility and session setup");
+    let profiles = acp_section(&guide, "Tool access and lifecycle");
+    let require = |passage: &str, anchors: &[&str]| {
+        let passage = passage.split_whitespace().collect::<Vec<_>>().join(" ");
+        for anchor in anchors {
+            assert!(passage.contains(anchor), "ACP guide is missing {anchor:?}");
+        }
+    };
+
+    require(
+        overview,
+        &[
+            "ACP proxy and MCP tool provider",
+            "harness owns",
+            "LLM API",
+            "credentials",
+            "model selection",
+            "reasoning loop",
+            "usage charges",
+            "No RustScript Agent provider login",
+        ],
+    );
+    let versions = setup.trim_start().split("\n\n").next().unwrap();
+    let (supported, excluded) = versions
+        .split_once("ACP v2")
+        .expect("ACP guide must address ACP v2");
+    require(supported, &["supports", "ACP v1", "local stdio"]);
+    require(excluded, &["out of scope"]);
+    require(
+        setup,
+        &[
+            "`cwd`",
+            "absolute path",
+            "existing local directory",
+            "tool workspace",
+        ],
+    );
+
+    let (read_only, coding) = profiles
+        .split_once("**Coding")
+        .expect("ACP guide must describe coding mode");
+    require(
+        read_only,
+        &[
+            "`--read-only`",
+            "`read_file`",
+            "`search_files`",
+            "rejects writes and process calls",
+        ],
+    );
+    require(
+        coding,
+        &[
+            "(default)",
+            "local user's privileges",
+            "not an OS sandbox",
+            "only applies to injected RustScript tools",
+        ],
+    );
+}
+
+#[test]
+fn acp_guide_has_sourced_harness_launch_examples() {
+    let guide = read_relative("docs/acp-mode.md");
+    let launch = acp_section(&guide, "Launch from an editor");
+    for (args, source) in [
+        ("gemini --acp", "https://geminicli.com/docs/cli/acp-mode/"),
+        (
+            "claude-agent-acp",
+            "https://github.com/agentclientprotocol/claude-agent-acp",
+        ),
+    ] {
+        let command = format!("rustscript-agent acp proxy --read-only -- {args}");
+        assert!(
+            launch.lines().any(|line| line == command),
+            "ACP guide is missing the {args} launch command"
+        );
+        assert!(
+            launch.contains(&format!("]({source})")),
+            "ACP guide is missing the upstream source for {args}"
+        );
+    }
+    let (_, json) = launch
+        .split_once("\n```json\n")
+        .expect("ACP guide must have a JSON editor example");
+    let (json, _) = json
+        .split_once("\n```\n")
+        .expect("editor example must close its code fence");
+    let editor_config: serde_json::Value =
+        serde_json::from_str(json).expect("editor example must be valid JSON");
+    assert_eq!(editor_config["command"], "rustscript-agent");
+    assert_eq!(
+        editor_config["args"],
+        serde_json::json!(["acp", "proxy", "--read-only", "--", "gemini", "--acp"])
+    );
+}
+
 #[test]
 fn relative_markdown_links_resolve() {
     let files = [
         "README.md",
+        "docs/acp-mode.md",
         "docs/api.md",
         "docs/architecture.md",
         "docs/configuration.md",
