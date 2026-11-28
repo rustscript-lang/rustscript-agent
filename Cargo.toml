@@ -17,6 +17,12 @@ name = "rustscript-agent-gateway"
 path = "src/bin/rustscript-agent-gateway.rs"
 
 [dependencies]
+# Stable ACP v1 process/stdin-stdout proxy boundary. Direct features are limited
+# to process and stdio: draft v2, unstable MCP-over-ACP, HTTP/auth surfaces, and
+# rmcp client features stay off. Every released v5 SDK unconditionally enables
+# the schema's `unstable_proxy_chains` because Proxy/Conductor is its stable
+# proxy surface; no v5 feature selection can disable that internal prerequisite.
+agent-client-protocol = { version = "5.6.1", default-features = false, features = ["process", "stdio"] }
 axum = "0.8"
 bytes = "1"
 futures-util = "0.3"
@@ -24,6 +30,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 parking_lot = "0.12"
+rmcp = { version = "3.11.0", default-features = false, features = ["server", "macros", "transport-io"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustscript-vm = { package = "pd-vm", git = "https://github.com/rustscript-lang/rustscript.git", rev = "11c9ee908a29365bd02573311f56e9308eb7dbe6", default-features = false, features = ["runtime", "http-client", "sqlite", "cranelift-jit"] }
 pd-host-function = { git = "https://github.com/rustscript-lang/rustscript.git", rev = "11c9ee908a29365bd02573311f56e9308eb7dbe6" }

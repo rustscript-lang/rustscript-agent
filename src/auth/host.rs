@@ -2079,7 +2079,7 @@ fn transport_call_shared(
                 _ => return Err(error("response_handle_unsupported")),
             }
         }
-        let body = serde_json::to_string(&response.body_without_secret_fields)
+        let body = crate::json_canonical::to_canonical_string(&response.body_without_secret_fields)
             .map_err(|_| error("malformed_response"))?;
         if body.len() > 64 * 1024 {
             return Err(error("response_too_large"));

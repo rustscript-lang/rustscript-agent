@@ -66,6 +66,14 @@ const PARSE_JSON_OBJECT: &str = "agent::parse_json_object";
 const PREVIEW_ARGUMENTS: &str = "agent::preview_arguments";
 const PARSE_JSON_OBJECT_MAX_BYTES: usize = 64 * 1024;
 const JSON_TEXT: &str = "agent::json_text";
+/// Canonicalizes one JSON document's object key order without changing array
+/// order or scalar values.
+///
+/// The provider adapters used to inherit recursively sorted keys from
+/// `serde_json`'s `BTreeMap`. After `preserve_order` reached the dependency
+/// graph, guest-encoded bodies kept insertion order, so the adapter asks the
+/// host for the historical projection instead of depending on map layout.
+const CANONICAL_JSON_TEXT: &str = "agent::canonical_json_text";
 /// Bound applied to one serialized open payload leaving the guest.
 const JSON_TEXT_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Bound applied to one open payload entering a host adapter (tool metadata,
@@ -117,6 +125,7 @@ const AGENT_HOST_FUNCTIONS: &[fn() -> HostFunctionDescriptor] = &[
     parse_json_object_descriptor,
     preview_arguments_descriptor,
     json_text_descriptor,
+    canonical_json_text_descriptor,
     state_read_descriptor,
     state_write_descriptor,
 ];
@@ -592,6 +601,15 @@ fn json_text_descriptor() -> HostFunctionDescriptor {
         vec![HostParamSchema::value("value", HostTypeSchema::Unknown)],
         super::host_types::AgentJsonText::host_type_schema(),
         json_text_adapter,
+    )
+}
+
+fn canonical_json_text_descriptor() -> HostFunctionDescriptor {
+    stack_desc(
+        CANONICAL_JSON_TEXT,
+        vec![HostParamSchema::value("text", HostTypeSchema::String)],
+        HostTypeSchema::String,
+        canonical_json_text_adapter,
     )
 }
 
@@ -4400,7 +4418,7 @@ fn provider_envelope(vm: &mut Vm, envelope: JsonValue) -> VmResult<CallOutcome> 
                 else {
                     continue;
                 };
-                match serde_json::to_string(arguments) {
+                match crate::json_canonical::to_canonical_string(arguments) {
                     Ok(text) => {
                         call.insert("arguments_json".to_string(), JsonValue::String(text));
                     }
@@ -4411,7 +4429,7 @@ fn provider_envelope(vm: &mut Vm, envelope: JsonValue) -> VmResult<CallOutcome> 
             }
         }
     }
-    let text = serde_json::to_string(&body).map_err(|_| {
+    let text = crate::json_canonical::to_canonical_string(&body).map_err(|_| {
         VmError::HostError("provider envelope body is not serializable".to_string())
     })?;
     // The provider body owns this bound: the guest decodes whatever the host
@@ -4422,10 +4440,10 @@ fn provider_envelope(vm: &mut Vm, envelope: JsonValue) -> VmResult<CallOutcome> 
             "provider_body_too_large",
             "provider envelope body exceeds the 4 MiB bound",
         );
-        let refusal = serde_json::to_string(refusal.get("error").unwrap_or(&JsonValue::Null))
-            .map_err(|_| {
-                VmError::HostError("provider refusal body is not serializable".to_string())
-            })?;
+        let refusal = crate::json_canonical::to_canonical_string(
+            refusal.get("error").unwrap_or(&JsonValue::Null),
+        )
+        .map_err(|_| VmError::HostError("provider refusal body is not serializable".to_string()))?;
         (false, refusal)
     } else {
         (ok, text)
@@ -4479,7 +4497,7 @@ fn refresh_envelope(vm: &mut Vm, answer: &JsonValue) -> VmResult<CallOutcome> {
     let ok = answer.get("ok") == Some(&JsonValue::Bool(true));
     let messages = answer.get("messages").filter(|value| value.is_array());
     let messages_json = if ok && storage_available {
-        messages.map(JsonValue::to_string)
+        messages.and_then(|messages| crate::json_canonical::to_canonical_string(messages).ok())
     } else {
         Some(String::new())
     };
@@ -4617,7 +4635,8 @@ fn parse_json_object_adapter(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcom
 fn parsed_json_object_value(parsed: JsonValue) -> Value {
     let value = match parsed.get("value") {
         Some(JsonValue::Object(object)) => {
-            serde_json::to_string(object).unwrap_or_else(|_| "{}".to_string())
+            crate::json_canonical::to_canonical_string(&JsonValue::Object(object.clone()))
+                .unwrap_or_else(|_| "{}".to_string())
         }
         _ => String::new(),
     };
@@ -4849,12 +4868,21 @@ fn malformed_json_object() -> JsonValue {
 /// Refuses anything the JSON boundary cannot represent (bytes, callables, NaN)
 /// and anything past the payload bound. The caller gets a typed envelope, not a
 /// VM error, because every consumer reports these as `malformed_payload`.
+///
+/// This is also the standalone MCP argument identity: `rss/tools/dispatch.rss`
+/// calls it when a structured call carries no provider-supplied
+/// `arguments_json`. The pre-ACP adapter serialized through the same
+/// `serde_json` encoder while its map was a sorted `BTreeMap`, so these
+/// canonical bytes are the historical ones. MCP wire serialization is not
+/// involved. `tests/provider_json_canonical_tests.rs::json_text_matches_literal_pre_acp_mcp_argument_bytes`
+/// pins these exact bytes through this adapter.
 fn json_text_adapter(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
     let text = match args.first() {
         Some(value) => match vm_value_to_json(value) {
             value if value_has_unrepresentable(&value) => Err("value is not JSON representable"),
             JsonValue::Null => Ok("null".to_string()),
-            other => serde_json::to_string(&other).map_err(|_| "value is not JSON representable"),
+            other => crate::json_canonical::to_canonical_string(&other)
+                .map_err(|_| "value is not JSON representable"),
         },
         None => Err("value is missing"),
     };
@@ -4886,6 +4914,28 @@ fn json_text_adapter(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
         &super::host_types::AgentJsonText::host_type_schema(),
         &envelope,
     )
+}
+
+/// Canonicalizes one JSON document already encoded as text.
+///
+/// Non-JSON text (a form body, a raw provider payload) is returned unchanged:
+/// the adapter only owns the projection that `serde_json` used to apply to
+/// object keys, never the caller's encoding. Text past the open-payload bound
+/// is also passed through so the downstream transport keeps reporting its own
+/// size refusal.
+fn canonical_json_text_adapter(_vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
+    let text = match args.first() {
+        Some(Value::String(value)) => value.as_str(),
+        _ => "",
+    };
+    let canonical = if text.len() > JSON_TEXT_MAX_BYTES {
+        None
+    } else {
+        crate::json_canonical::canonicalize_json_text(text)
+    };
+    return_json(JsonValue::String(
+        canonical.unwrap_or_else(|| text.to_string()),
+    ))
 }
 
 /// `vm_value_to_json` renders bytes as an empty array; a payload the guest
@@ -5444,7 +5494,7 @@ fn pinned_tool_result_with_limit(value: &JsonValue, max_bytes: usize) -> JsonVal
             "artifacts": canonical_value.get("artifacts").filter(|artifacts| artifacts.as_array().is_some_and(|items| items.iter().all(JsonValue::is_string))).cloned().unwrap_or_else(|| json!([])),
         });
     }
-    let canonical = match serde_json::to_string(&canonical_value) {
+    let canonical = match crate::json_canonical::to_canonical_string(&canonical_value) {
         Ok(encoded) if encoded.len() <= max_bytes => encoded,
         Ok(_) => {
             return pinned_outcome(

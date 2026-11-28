@@ -123,7 +123,12 @@ pub fn chat_build_public_body(request: map, model: string) -> string {
         body_text,
         types::request_array(request, "messages")
     );
-    chat_splice_tool_schemas(with_user_parts, types::request_array(request, "tools"))
+    // The generated Chat objects and user-parts array historically came from
+    // `serde_json`'s sorted map, so the whole generated body gets that
+    // projection here. Tool `schema_json` is opaque caller bytes: splice it
+    // only after canonicalization so its key order and escaping stay exact.
+    let canonical: string = agent::canonical_json_text(with_user_parts);
+    chat_splice_tool_schemas(canonical, types::request_array(request, "tools"))
 }
 
 /// Public streaming body: identical to the buffered builder except the wire
@@ -136,7 +141,8 @@ pub fn chat_build_public_stream_body(request: map, model: string) -> string {
         body_text,
         types::request_array(request, "messages")
     );
-    chat_splice_tool_schemas(with_user_parts, types::request_array(request, "tools"))
+    let canonical: string = agent::canonical_json_text(with_user_parts);
+    chat_splice_tool_schemas(canonical, types::request_array(request, "tools"))
 }
 
 fn chat_build_wire(request: map, model: string, stream: bool) -> WireRequest {
@@ -272,7 +278,7 @@ fn chat_tool_result_output(part: map) -> string {
             message: types::request_string(error, "message"),
             content: content
         };
-        json::encode(failure)
+        agent::canonical_json_text(json::encode(failure))
     } else if content == "" && field_is_map(part, "result") => {
         chat_tool_success(part)
     } else => {
