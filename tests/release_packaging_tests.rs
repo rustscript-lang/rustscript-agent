@@ -522,6 +522,100 @@ fn package_contains_exact_unique_inventory_modes_and_source_bytes() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn packaged_runner_exposes_acp_and_mcp_help() {
+    let scratch = Scratch::new("cli-help");
+    let runner = Path::new(env!("CARGO_BIN_EXE_rustscript-agent"));
+    let gateway = Path::new(env!("CARGO_BIN_EXE_rustscript-agent-gateway"));
+    let output_dir = scratch.0.join("out");
+    let extract_dir = scratch.0.join("extract");
+    let empty_cwd = scratch.0.join("empty");
+    for directory in [&output_dir, &extract_dir, &empty_cwd] {
+        fs::create_dir(directory).unwrap();
+    }
+
+    let output = run_packager("v0.1.0", runner.parent().unwrap(), &output_dir);
+    assert!(
+        output.status.success(),
+        "packager failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let root = "rustscript-agent-v0.1.0-x86_64-unknown-linux-gnu";
+    let output = Command::new("tar")
+        .arg("-xzf")
+        .arg(output_dir.join(format!("{root}.tar.gz")))
+        .arg("-C")
+        .arg(&extract_dir)
+        .output()
+        .expect("extract release archive");
+    assert!(
+        output.status.success(),
+        "extraction failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let bin = extract_dir.join(root).join("bin");
+    let names = fs::read_dir(&bin)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        names,
+        BTreeSet::from(["rustscript-agent".into(), "rustscript-agent-gateway".into()])
+    );
+    for source in [runner, gateway] {
+        let extracted = bin.join(source.file_name().unwrap());
+        let output = Command::new("cmp")
+            .arg(source)
+            .arg(&extracted)
+            .output()
+            .expect("compare built and extracted binary bytes");
+        assert!(
+            output.status.success(),
+            "{} differs from its build input: {}{}",
+            extracted.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let acp_usage = "rustscript-agent acp proxy ";
+    let mcp_usage = "rustscript-agent tools serve --stdio ";
+    for (args, usages) in [
+        (&["--help"][..], &[acp_usage, mcp_usage][..]),
+        (&["acp", "proxy", "--help"][..], &[acp_usage][..]),
+        (&["tools", "serve", "--help"][..], &[mcp_usage][..]),
+    ] {
+        let output = Command::new(bin.join("rustscript-agent"))
+            .args(args)
+            .current_dir(&empty_cwd)
+            .env_clear()
+            .envs(
+                ["TMPDIR", "TMP", "TEMP"]
+                    .into_iter()
+                    .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+            )
+            .output()
+            .expect("run extracted rustscript-agent help");
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "help {args:?} returned {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("help stdout is UTF-8");
+        for usage in usages {
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(usage)),
+                "help {args:?} missing usage {usage:?}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn verifier_rejects_duplicate_raw_member_names() {
     let scratch = Scratch::new("duplicate-raw");
     let binary_dir = fake_binaries(&scratch.0);

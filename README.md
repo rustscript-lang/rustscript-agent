@@ -1,6 +1,6 @@
 # rustscript-agent
 
-`rustscript-agent` is a standalone agent runtime with **agent policy in RustScript and authority/durability in Rust**. RSS programs own the model loop, provider adaptation, tool routing, approval policy, and compaction decisions; the Rust host owns admission, capabilities, durable state, effect commits, and transport.
+`rustscript-agent` is a standalone agent runtime with **agent policy in RustScript and authority/durability in Rust**. In the bundled runtime, RSS programs own the model loop, provider adaptation, tool routing, approval policy, and compaction decisions; the Rust host owns admission, capabilities, durable state, effect commits, and transport.
 
 ## Core properties
 
@@ -32,6 +32,13 @@ HTTP / Telegram
   -> Rust capability/effect boundary
   -> durable messages, events, receipts, and publications
 ```
+
+### Use an external harness from an ACP editor
+
+In [ACP mode](docs/acp-mode.md), RustScript Agent is an ACP v1 stdio proxy and
+MCP tool provider. Configure your editor to launch the proxy in front of a
+compatible harness. The harness owns the model, provider login, and usage charges;
+RustScript supplies tools scoped to the ACP session's working directory.
 
 ## Documentation
 

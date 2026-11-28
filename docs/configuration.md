@@ -1,25 +1,27 @@
 # rustscript-agent configuration reference
 
 This document is the canonical configuration reference for this revision of
-`rustscript-agent`. It lists **only** configuration that exists in this
-revision: every environment variable the binaries read, every native
+`rustscript-agent`. It lists **only** inputs that exist in this
+revision: environment variables read by binaries or test code, every native
 `AgentGatewayConfig` field, and the capability-policy defaults the gateway
 passes through to the `pd-vm` core. Reserved-but-unimplemented configuration
 is called out explicitly in [Reserved configuration](#reserved-configuration)
 and must not be treated as real.
 
 A drift guard (`tests/cases/docs_consistency_tests.rs`) compares this document
-against `src/` in both directions: a variable that the binaries read but this
-document misses, or a variable this document advertises that no binary reads,
+against `src/` in both directions: a variable accounted for in source but
+missing here, or one documented here without a corresponding source entry,
 fails the test suite.
 
 ## Configuration sources
 
 | Source | Owns | Read by |
 | --- | --- | --- |
-| Gateway environment variables (`RUSTSCRIPT_AGENT_*`, except the separately listed home override) | gateway process settings | `rustscript-agent-gateway` binary (`src/bin/rustscript-agent-gateway.rs`) |
+| [Gateway environment variables](#environment-variables-gateway-binary) | gateway process settings | `rustscript-agent-gateway` binary (`src/bin/rustscript-agent-gateway.rs`) |
+| [MCP tool server environment](#mcp-tool-server-environment) | stderr tracing and internal readiness/diagnostic inputs | `rustscript-agent tools serve` |
 | Agent home (`RUSTSCRIPT_AGENT_HOME`) | library config/auth path resolver, always-attached gateway provider operator auth home, and optional gateway workspace host (only when explicitly set) | library path resolver and gateway home wiring |
-| CLI arguments (`--script`, `--allow-host`) | one run | `rustscript-agent` binary (`src/bin/rustscript-agent.rs`) |
+| Runner CLI arguments (`--script`, `--allow-host`) | one script run | `rustscript-agent` binary (`src/bin/rustscript-agent.rs`) |
+| [ACP and MCP CLI arguments](acp-mode.md) | harness launch and RustScript tool profile or workspace | `rustscript-agent acp proxy` and `rustscript-agent tools serve` |
 | Native `AgentGatewayConfig` fields | embedding code | library API; the gateway binary maps a fixed subset from environment variables |
 
 RSS programs never read ambient configuration: all bounds reach the VM
@@ -48,7 +50,12 @@ YAML field path), never the full Display prose.
 A loader sample of both documents (an empty-credential config/auth pair decoded
 by the bounded loaders) ships under [docs/examples/](examples/).
 
-## Environment variables (gateway binary)
+## Environment variables
+
+### Environment variables (gateway binary)
+
+The gateway reads the agent-home override, managed-workspace settings,
+plugin-control settings, and the gateway variables listed in the table below.
 
 ### Agent home (library bootstrap and gateway workspace host)
 
@@ -191,6 +198,8 @@ RUSTSCRIPT_AGENT_STATE_DB=/var/lib/rustscript-agent/state.db \
 cargo run --release --bin rustscript-agent-gateway
 ```
 
+### Test scratch inputs
+
 `RUSTSCRIPT_AGENT_TEST_TMP` is an **internal test input, not a production
 setting**: it is read only by `#[cfg(test)]` code and test fixtures in this
 repository to select a writable scratch directory, no binary reads it, and it
@@ -203,10 +212,69 @@ setting**. The workspace Telegram unit fixture requires this input to select
 isolated test scratch storage. It is confined to `#[cfg(test)]` code and does
 not configure a packaged gateway.
 
+### MCP tool server environment
+
+`RUSTSCRIPT_AGENT_TOOLS_TRACE` enables tool-server tracing on stderr when
+present (even if empty). When unset, the tracing threshold is `WARN`. Raw
+MCP payload logging stays disabled. This variable has no gateway alias.
+
+The tool server also reads two internal test inputs in default builds:
+`RUSTSCRIPT_AGENT_TEST_READY_MARKER` enables a readiness marker on stderr, and
+`RUSTSCRIPT_AGENT_TEST_READY_FILE` requests a file-based readiness signal.
+Leave both unset in normal use.
+
+`RUSTSCRIPT_AGENT_TEST_DIAGNOSTIC_FLOOD` exercises the tool server's stderr
+diagnostic path in test or `workspace-io-fault` builds only.
+
+### Shared capability test hooks
+
+The process and execution-gate inputs below belong to the shared capability
+code, not to gateway or MCP configuration. They are available only in test or
+`workspace-io-fault` builds on platforms that compile the corresponding code
+paths. They are not deployment settings:
+
+- Process launch: `RUSTSCRIPT_AGENT_TEST_SPAWN_PARK_FILE`,
+  `RUSTSCRIPT_AGENT_TEST_SPAWN_RELEASE_FILE`,
+  `RUSTSCRIPT_AGENT_TEST_SPAWN_BEFORE_RECORD_PARK_FILE`,
+  `RUSTSCRIPT_AGENT_TEST_SPAWN_BEFORE_RECORD_RELEASE_FILE`,
+  `RUSTSCRIPT_AGENT_TEST_SPAWN_BEFORE_RELEASE_PARK_FILE`, and
+  `RUSTSCRIPT_AGENT_TEST_SPAWN_BEFORE_RELEASE_RELEASE_FILE`.
+- Execution gate: `RUSTSCRIPT_AGENT_TEST_GATE_FORCE_AMBIGUOUS`,
+  `RUSTSCRIPT_AGENT_TEST_GATE_RELEASE_FAILURE_MARKER`,
+  `RUSTSCRIPT_AGENT_TEST_GATE_AFTER_RELEASE_PARK_FILE`, and
+  `RUSTSCRIPT_AGENT_TEST_GATE_AFTER_RELEASE_RELEASE_FILE`.
+- Process cleanup: `RUSTSCRIPT_AGENT_TEST_OWNED_CLEANUP_PARK_FILE`,
+  `RUSTSCRIPT_AGENT_TEST_OWNED_CLEANUP_RELEASE_FILE`,
+  `RUSTSCRIPT_AGENT_TEST_RETAINED_ATTEMPT_MARKER`,
+  `RUSTSCRIPT_AGENT_TEST_RETAINED_DECISION_PARK_FILE`,
+  `RUSTSCRIPT_AGENT_TEST_RETAINED_DECISION_RELEASE_FILE`,
+  `RUSTSCRIPT_AGENT_TEST_SWEEP_MARKER`,
+  `RUSTSCRIPT_AGENT_TEST_SWEEP_REAP_PARK_FILE`, and
+  `RUSTSCRIPT_AGENT_TEST_SWEEP_REAP_RELEASE_FILE`.
+
+## ACP proxy and MCP tool server
+
+```text
+rustscript-agent acp proxy [--read-only] -- HARNESS [ARG ...]
+rustscript-agent tools serve --stdio --workspace ABSOLUTE_PATH [--read-only]
+```
+
+The proxy passes the harness executable and arguments directly, without a
+shell. The ACP client's session `cwd` determines the workspace for injected
+RustScript tools. `--workspace` is for direct MCP launches; the proxy fills it
+in automatically. The default coding profile permits writes and process
+execution. `--read-only` limits the RustScript MCP server to file reads and
+searches; it does not limit the harness or its other tools.
+
+ACP mode does not need a RustScript Agent provider login or the gateway's
+provider settings. Configure authentication, model selection, and permissions
+in the external harness. See [ACP mode](acp-mode.md) for editor launch examples,
+compatibility, and troubleshooting.
+
 ## CLI arguments (runner binary)
 
-`rustscript-agent` is the single-run runner: it compiles one script and
-drives its exported `run(context)` to completion with no gateway.
+In single-run mode, `rustscript-agent` compiles one script and drives its
+exported `run(context)` to completion with no gateway.
 
 | Argument | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -501,9 +569,9 @@ The following configuration does **not** exist in this revision. It is
 listed only to reserve the namespace and to make the roadmap explicit; no
 binary reads these names and setting them has no effect.
 
-- **A6 parallel tools / subagents (排除)** remains out of scope and defines
-  no configuration. Tool approval is implemented through the `approvals`
-  settings above and durable approval records; a general-purpose harness layer
-  beyond tool approval is not part of the current product.
+- **A6 parallel tools / subagents (排除)** remains out of scope for the bundled
+  gateway run loop and defines no configuration. The gateway uses the
+  `approvals` settings above and durable approval records; an external ACP
+  harness uses its own permission policy.
 - A job **scheduler** is not implemented: job CRUD/pause/resume/latest-output
   routes exist, but scheduled execution defines no configuration.
