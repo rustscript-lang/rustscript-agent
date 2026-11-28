@@ -7,6 +7,7 @@ use std::time::Duration;
 use rustscript_vm::Value;
 
 use crate::AgentPaths;
+use crate::acp::AcpProxyConfig;
 use crate::auth::host::{AuthHost, ConfigPathHost};
 use crate::mcp::ToolProfile;
 use crate::mcp::executor::McpToolExecutorConfig;
@@ -25,6 +26,7 @@ pub enum CliInvocation {
     Auth(AuthCommandInput),
     ConfigPath(AuthCommandInput),
     ToolsServe(ToolsServeOptions),
+    AcpProxy(AcpProxyConfig),
 }
 
 /// Parsed `tools serve --stdio` invocation.
@@ -237,7 +239,7 @@ fn unsafe_report_control(value: &str) -> bool {
 }
 
 pub fn cli_usage() -> &'static str {
-    "Usage:\n  rustscript-agent --script PATH --allow-host HOST [--allow-host HOST ...]\n  rustscript-agent run --script PATH --allow-host HOST [--allow-host HOST ...]\n  rustscript-agent auth login PROVIDER\n  rustscript-agent auth status [PROVIDER]\n  rustscript-agent auth logout ID\n  rustscript-agent config path\n  rustscript-agent config check\n  rustscript-agent tools serve --stdio --workspace PATH [--profile coding|read-only] [--read-only] [--max-tool-calls N] [--max-output-bytes N] [--call-timeout-ms N] [--server-lifetime-ms N] [--max-processes N] [--max-processes-per-owner N] [--process-cleanup-timeout-ms N]"
+    "Usage:\n  rustscript-agent --script PATH --allow-host HOST [--allow-host HOST ...]\n  rustscript-agent run --script PATH --allow-host HOST [--allow-host HOST ...]\n  rustscript-agent auth login PROVIDER\n  rustscript-agent auth status [PROVIDER]\n  rustscript-agent auth logout ID\n  rustscript-agent config path\n  rustscript-agent config check\n  rustscript-agent tools serve --stdio --workspace PATH [--profile coding|read-only] [--read-only] [--max-tool-calls N] [--max-output-bytes N] [--call-timeout-ms N] [--server-lifetime-ms N] [--max-processes N] [--max-processes-per-owner N] [--process-cleanup-timeout-ms N]\n  rustscript-agent acp proxy [--read-only] -- HARNESS [ARG ...]\n    --read-only selects the read-only profile for injected RustScript tools."
 }
 
 pub fn parse_cli_args(args: impl IntoIterator<Item = OsString>) -> Result<CliInvocation, CliError> {
@@ -251,6 +253,7 @@ pub fn parse_cli_args(args: impl IntoIterator<Item = OsString>) -> Result<CliInv
         Some("auth") => parse_auth(&args[1..]),
         Some("config") => parse_config(&args[1..]),
         Some("tools") => parse_tools(&args[1..]),
+        Some("acp") => parse_acp(&args[1..]),
         _ => parse_run(&args),
     }
 }
@@ -413,6 +416,54 @@ fn parse_tools_serve(args: &[OsString]) -> Result<CliInvocation, CliError> {
         max_processes_per_owner,
         process_cleanup_timeout,
     }))
+}
+
+fn parse_acp(args: &[OsString]) -> Result<CliInvocation, CliError> {
+    match args.first().and_then(|value| value.to_str()) {
+        Some("--help" | "-h") if args.len() == 1 => Ok(CliInvocation::Help),
+        Some("proxy") => parse_acp_proxy(&args[1..]),
+        _ => Err(CliError::InvalidArguments),
+    }
+}
+
+fn parse_acp_proxy(args: &[OsString]) -> Result<CliInvocation, CliError> {
+    let mut read_only = false;
+    let mut index = 0;
+    loop {
+        let argument = args.get(index).ok_or(CliError::InvalidArguments)?;
+        match argument.to_str() {
+            Some("--") => {
+                index += 1;
+                break;
+            }
+            Some("--help" | "-h") => return Ok(CliInvocation::Help),
+            Some("--read-only") => {
+                if read_only {
+                    return Err(CliError::InvalidArguments);
+                }
+                read_only = true;
+                index += 1;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+    }
+
+    let mut harness = args[index..].iter();
+    let command = harness.next().ok_or(CliError::InvalidArguments)?;
+    if command.is_empty() {
+        return Err(CliError::InvalidArguments);
+    }
+    let mut arguments = Vec::new();
+    for argument in harness {
+        let text = argument.to_str().ok_or(CliError::InvalidArguments)?;
+        arguments.push(text.to_owned());
+    }
+
+    // The shape is validated by the ACP configuration boundary so the public
+    // parser and any future internal caller share the same bounds.
+    let config = AcpProxyConfig::new(PathBuf::from(command), arguments, read_only)
+        .map_err(|_| CliError::InvalidArguments)?;
+    Ok(CliInvocation::AcpProxy(config))
 }
 
 fn validated_workspace(value: &OsString) -> Result<PathBuf, CliError> {

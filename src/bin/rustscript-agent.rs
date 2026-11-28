@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustscript_agent::acp::{AcpProxyConfig, ProxyDisposition, run_proxy};
 use rustscript_agent::auth::authorization_output::{
     NativeAuthorizationInstructionOutput, NativeAuthorizationInstructionWorker,
 };
@@ -105,6 +106,8 @@ async fn main() -> ExitCode {
         // MCP mode owns stdout exclusively: it must never pass through the
         // human-oriented `CliOutput` renderer or the legacy signal driver.
         CliInvocation::ToolsServe(options) => run_tool_server(options).await,
+        // ACP proxy mode likewise owns stdout as a protocol wire.
+        CliInvocation::AcpProxy(config) => run_acp_proxy(config).await,
         invocation => run_with_owned_signal(invocation).await,
     }
 }
@@ -153,6 +156,23 @@ async fn run_tool_server(options: ToolsServeOptions) -> ExitCode {
     rustscript_agent::mcp::server::write_exit_sweep_diagnostic(retained);
     let exit_code = if retained == 0 { exit_code } else { 1 };
     std::process::exit(exit_code);
+}
+
+async fn run_acp_proxy(config: AcpProxyConfig) -> ExitCode {
+    match run_proxy(config).await {
+        Ok(ProxyDisposition::ClientEof) => ExitCode::SUCCESS,
+        // A signal is an intentional cancellation of the proxied session.
+        Ok(ProxyDisposition::Signal) => ExitCode::from(130),
+        Err(error) => {
+            // `AcpProxyError` exposes only a fixed code. The SDK can retain a
+            // raw stderr tail for a failed harness; it is never printed here.
+            let mut stderr = io::stderr().lock();
+            let _ = stderr
+                .write_all(format!("{}\n", error.code()).as_bytes())
+                .and_then(|()| stderr.flush());
+            ExitCode::from(1)
+        }
+    }
 }
 
 async fn run_with_owned_signal(invocation: CliInvocation) -> ExitCode {
@@ -235,6 +255,8 @@ fn execute_invocation(invocation: CliInvocation, cancellation: RunCancellation) 
         // `tools serve` runs on the async tool-server path in `main`; reaching
         // this synchronous legacy driver means the mode was misrouted.
         CliInvocation::ToolsServe(_) => code_output("tools_serve_unavailable", 1),
+        // `acp proxy` runs on the async protocol path in `main`.
+        CliInvocation::AcpProxy(_) => code_output("acp_proxy_unavailable", 1),
     }
 }
 

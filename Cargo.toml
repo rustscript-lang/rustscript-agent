@@ -24,6 +24,7 @@ path = "src/bin/rustscript-agent-gateway.rs"
 # proxy surface; no v5 feature selection can disable that internal prerequisite.
 agent-client-protocol = { version = "5.6.1", default-features = false, features = ["process", "stdio"] }
 axum = "0.8"
+blocking = "1"
 bytes = "1"
 futures-util = "0.3"
 http-body-util = "0.1"
