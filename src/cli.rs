@@ -2,11 +2,14 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use rustscript_vm::Value;
 
 use crate::AgentPaths;
 use crate::auth::host::{AuthHost, ConfigPathHost};
+use crate::mcp::ToolProfile;
+use crate::mcp::executor::McpToolExecutorConfig;
 use crate::runtime::{AuthCommandInput, AuthEntryError, AuthEntryRunner, RunCancellation};
 
 const MAX_STATUS_BYTES: usize = 256 * 1024;
@@ -21,11 +24,62 @@ pub enum CliInvocation {
     },
     Auth(AuthCommandInput),
     ConfigPath(AuthCommandInput),
+    ToolsServe(ToolsServeOptions),
+}
+
+/// Parsed `tools serve --stdio` invocation.
+///
+/// Every bound is optional; an omitted bound keeps the standalone executor's
+/// own default. The workspace is validated for shape here (absolute, bounded,
+/// NUL-free) and for existence by the tool server before it starts serving.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolsServeOptions {
+    pub workspace: PathBuf,
+    pub profile: ToolProfile,
+    pub max_tool_calls: Option<u64>,
+    pub max_output_bytes: Option<usize>,
+    pub call_timeout: Option<Duration>,
+    pub server_lifetime: Option<Duration>,
+    pub max_processes: Option<usize>,
+    pub max_processes_per_owner: Option<usize>,
+    pub process_cleanup_timeout: Option<Duration>,
+}
+
+impl ToolsServeOptions {
+    /// Builds the executor configuration, leaving defaults in place for every
+    /// omitted bound.
+    pub fn executor_config(&self) -> McpToolExecutorConfig {
+        let mut config =
+            McpToolExecutorConfig::new(self.workspace.clone()).with_profile(self.profile);
+        if let Some(max_tool_calls) = self.max_tool_calls {
+            config = config.with_max_tool_calls(max_tool_calls);
+        }
+        if let Some(max_output_bytes) = self.max_output_bytes {
+            config = config.with_max_output_bytes(max_output_bytes);
+        }
+        if let Some(call_timeout) = self.call_timeout {
+            config = config.with_call_timeout(call_timeout);
+        }
+        if let Some(server_lifetime) = self.server_lifetime {
+            config = config.with_server_lifetime(server_lifetime);
+        }
+        if let Some(max_processes) = self.max_processes {
+            config = config.with_max_processes(max_processes);
+        }
+        if let Some(max_processes_per_owner) = self.max_processes_per_owner {
+            config = config.with_max_processes_per_owner(max_processes_per_owner);
+        }
+        if let Some(process_cleanup_timeout) = self.process_cleanup_timeout {
+            config = config.with_process_cleanup_timeout(process_cleanup_timeout);
+        }
+        config
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CliError {
     InvalidArguments,
+    InvalidWorkspace,
     InvalidHome,
     OutputInvalid,
     OutputTooLarge,
@@ -35,6 +89,7 @@ impl CliError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::InvalidArguments => "cli_arguments_invalid",
+            Self::InvalidWorkspace => "cli_workspace_invalid",
             Self::InvalidHome => "cli_home_invalid",
             Self::OutputInvalid => "cli_output_invalid",
             Self::OutputTooLarge => "cli_output_too_large",
@@ -182,7 +237,7 @@ fn unsafe_report_control(value: &str) -> bool {
 }
 
 pub fn cli_usage() -> &'static str {
-    "Usage:\n  rustscript-agent --script PATH --allow-host HOST [--allow-host HOST ...]\n  rustscript-agent run --script PATH --allow-host HOST [--allow-host HOST ...]\n  rustscript-agent auth login PROVIDER\n  rustscript-agent auth status [PROVIDER]\n  rustscript-agent auth logout ID\n  rustscript-agent config path\n  rustscript-agent config check"
+    "Usage:\n  rustscript-agent --script PATH --allow-host HOST [--allow-host HOST ...]\n  rustscript-agent run --script PATH --allow-host HOST [--allow-host HOST ...]\n  rustscript-agent auth login PROVIDER\n  rustscript-agent auth status [PROVIDER]\n  rustscript-agent auth logout ID\n  rustscript-agent config path\n  rustscript-agent config check\n  rustscript-agent tools serve --stdio --workspace PATH [--profile coding|read-only] [--read-only] [--max-tool-calls N] [--max-output-bytes N] [--call-timeout-ms N] [--server-lifetime-ms N] [--max-processes N] [--max-processes-per-owner N] [--process-cleanup-timeout-ms N]"
 }
 
 pub fn parse_cli_args(args: impl IntoIterator<Item = OsString>) -> Result<CliInvocation, CliError> {
@@ -195,6 +250,7 @@ pub fn parse_cli_args(args: impl IntoIterator<Item = OsString>) -> Result<CliInv
         Some("run") => parse_run(&args[1..]),
         Some("auth") => parse_auth(&args[1..]),
         Some("config") => parse_config(&args[1..]),
+        Some("tools") => parse_tools(&args[1..]),
         _ => parse_run(&args),
     }
 }
@@ -236,6 +292,159 @@ fn parse_run(args: &[OsString]) -> Result<CliInvocation, CliError> {
         script,
         allowed_hosts,
     })
+}
+
+fn parse_tools(args: &[OsString]) -> Result<CliInvocation, CliError> {
+    match args.first().and_then(|value| value.to_str()) {
+        Some("--help" | "-h") if args.len() == 1 => Ok(CliInvocation::Help),
+        Some("serve") => parse_tools_serve(&args[1..]),
+        _ => Err(CliError::InvalidArguments),
+    }
+}
+
+fn parse_tools_serve(args: &[OsString]) -> Result<CliInvocation, CliError> {
+    let mut stdio = false;
+    let mut workspace = None;
+    let mut profile = None;
+    let mut max_tool_calls = None;
+    let mut max_output_bytes = None;
+    let mut call_timeout = None;
+    let mut server_lifetime = None;
+    let mut max_processes = None;
+    let mut max_processes_per_owner = None;
+    let mut process_cleanup_timeout = None;
+
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].to_str().ok_or(CliError::InvalidArguments)?;
+        match flag {
+            "--help" | "-h" => return Ok(CliInvocation::Help),
+            "--stdio" => {
+                if stdio {
+                    return Err(CliError::InvalidArguments);
+                }
+                stdio = true;
+                index += 1;
+            }
+            "--workspace" => {
+                let value = args.get(index + 1).ok_or(CliError::InvalidArguments)?;
+                if workspace.is_some() {
+                    return Err(CliError::InvalidArguments);
+                }
+                workspace = Some(validated_workspace(value)?);
+                index += 2;
+            }
+            "--profile" => {
+                if profile.is_some() {
+                    return Err(CliError::InvalidArguments);
+                }
+                let value = args.get(index + 1).ok_or(CliError::InvalidArguments)?;
+                profile = Some(match value.to_str() {
+                    Some(ToolProfile::CODING) => ToolProfile::Coding,
+                    Some(ToolProfile::READ_ONLY) => ToolProfile::ReadOnly,
+                    _ => return Err(CliError::InvalidArguments),
+                });
+                index += 2;
+            }
+            "--read-only" => {
+                if profile.is_some() {
+                    return Err(CliError::InvalidArguments);
+                }
+                profile = Some(ToolProfile::ReadOnly);
+                index += 1;
+            }
+            "--max-tool-calls" => {
+                if max_tool_calls.is_some() {
+                    return Err(CliError::InvalidArguments);
+                }
+                max_tool_calls = Some(bounded_count(&mut index, args)?);
+            }
+            "--max-output-bytes" => {
+                if max_output_bytes.is_some() {
+                    return Err(CliError::InvalidArguments);
+                }
+                max_output_bytes = Some(bounded_size(&mut index, args)?);
+            }
+            "--call-timeout-ms" => {
+                if call_timeout.is_some() {
+                    return Err(CliError::InvalidArguments);
+                }
+                call_timeout = Some(milliseconds(&mut index, args)?);
+            }
+            "--server-lifetime-ms" => {
+                if server_lifetime.is_some() {
+                    return Err(CliError::InvalidArguments);
+                }
+                server_lifetime = Some(milliseconds(&mut index, args)?);
+            }
+            "--max-processes" => {
+                if max_processes.is_some() {
+                    return Err(CliError::InvalidArguments);
+                }
+                max_processes = Some(bounded_size(&mut index, args)?);
+            }
+            "--max-processes-per-owner" => {
+                if max_processes_per_owner.is_some() {
+                    return Err(CliError::InvalidArguments);
+                }
+                max_processes_per_owner = Some(bounded_size(&mut index, args)?);
+            }
+            "--process-cleanup-timeout-ms" => {
+                if process_cleanup_timeout.is_some() {
+                    return Err(CliError::InvalidArguments);
+                }
+                process_cleanup_timeout = Some(milliseconds(&mut index, args)?);
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+    }
+
+    if !stdio {
+        return Err(CliError::InvalidArguments);
+    }
+    Ok(CliInvocation::ToolsServe(ToolsServeOptions {
+        workspace: workspace.ok_or(CliError::InvalidArguments)?,
+        profile: profile.unwrap_or(ToolProfile::Coding),
+        max_tool_calls,
+        max_output_bytes,
+        call_timeout,
+        server_lifetime,
+        max_processes,
+        max_processes_per_owner,
+        process_cleanup_timeout,
+    }))
+}
+
+fn validated_workspace(value: &OsString) -> Result<PathBuf, CliError> {
+    if value.is_empty() {
+        return Err(CliError::InvalidWorkspace);
+    }
+    let path = PathBuf::from(value);
+    if path.to_string_lossy().contains('\0') || !path.is_absolute() {
+        return Err(CliError::InvalidWorkspace);
+    }
+    Ok(path)
+}
+
+fn bounded_count(index: &mut usize, args: &[OsString]) -> Result<u64, CliError> {
+    let value = args.get(*index + 1).ok_or(CliError::InvalidArguments)?;
+    let text = value.to_str().ok_or(CliError::InvalidArguments)?;
+    let parsed = text
+        .parse::<u64>()
+        .map_err(|_| CliError::InvalidArguments)?;
+    if parsed == 0 {
+        return Err(CliError::InvalidArguments);
+    }
+    *index += 2;
+    Ok(parsed)
+}
+
+fn bounded_size(index: &mut usize, args: &[OsString]) -> Result<usize, CliError> {
+    usize::try_from(bounded_count(index, args)?).map_err(|_| CliError::InvalidArguments)
+}
+
+fn milliseconds(index: &mut usize, args: &[OsString]) -> Result<Duration, CliError> {
+    Ok(Duration::from_millis(bounded_count(index, args)?))
 }
 
 fn parse_auth(args: &[OsString]) -> Result<CliInvocation, CliError> {

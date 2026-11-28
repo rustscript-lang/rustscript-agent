@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use super::hash::content_hash;
-use super::lifecycle::{CapabilityLifecycle, TokenOwnedResource};
+use super::lifecycle::{
+    CapabilityLifecycle, NativeArtifactIdentity, NativeEffectRecord, TokenOwnedResource,
+};
 use super::types::{CapabilityError, CapabilityOwner, CapabilityRisk, TokenClaims};
 
 /// Store-wide artifact ceilings.
@@ -55,6 +57,12 @@ struct ArtifactInner {
     objects: Mutex<HashMap<String, ArtifactRecord>>,
     total_bytes: Mutex<usize>,
     result_calls: Mutex<HashSet<String>>,
+    /// Test-only publication barrier that runs inside the per-call fence,
+    /// immediately before the object insertion.
+    before_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only seam between the irreversible object insertion and the
+    /// token-resource registration.
+    after_store: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// In-memory run-scoped artifact store.
@@ -84,8 +92,30 @@ impl ArtifactCapability {
                 objects: Mutex::new(HashMap::new()),
                 total_bytes: Mutex::new(0),
                 result_calls: Mutex::new(HashSet::new()),
+                before_publish: Mutex::new(None),
+                after_store: Mutex::new(None),
             }),
         })
+    }
+
+    /// Installs a production-neutral hook that runs inside the per-call
+    /// publication fence, immediately before the artifact insertion.
+    pub fn inject_before_publish(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .inner
+            .before_publish
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    /// Installs a production-neutral seam immediately after the irreversible
+    /// artifact insertion and before token-resource registration.
+    pub fn inject_after_store_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .inner
+            .after_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
     }
 
     /// Stores bytes under a new opaque id.
@@ -128,22 +158,22 @@ impl ArtifactCapability {
                 ));
             }
         }
-        match self.store_bytes(&claims, bytes, &bound) {
+        match self.store_bytes(
+            token,
+            &claims,
+            bytes,
+            &bound,
+            !self.inner.lifecycle.retains_published_tokens(),
+        ) {
             Ok(refer) => {
-                let guard = Arc::new(ResultArtifactGuard {
-                    inner: Arc::clone(&self.inner),
-                    id: refer.id.clone(),
-                    call_key: call_key.clone(),
-                    len: refer.len,
-                    released: AtomicBool::new(false),
-                });
-                if let Err(error) = self
+                if let Some(hook) = self
                     .inner
-                    .lifecycle
-                    .register_resource(token, Arc::clone(&guard) as Arc<dyn TokenOwnedResource>)
+                    .after_store
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
                 {
-                    guard.rollback_unpublished_side_effects();
-                    return Err(CapabilityError::from(error));
+                    hook();
                 }
                 Ok(refer)
             }
@@ -166,14 +196,16 @@ impl ArtifactCapability {
         risk: CapabilityRisk,
     ) -> Result<ArtifactRef, CapabilityError> {
         let claims = self.authorize(token, risk)?;
-        self.store_bytes(&claims, bytes, metadata)
+        self.store_bytes(token, &claims, bytes, metadata, false)
     }
 
     fn store_bytes(
         &self,
+        token: &str,
         claims: &TokenClaims,
         bytes: &[u8],
         metadata: &Value,
+        retract_on_interrupt: bool,
     ) -> Result<ArtifactRef, CapabilityError> {
         if bytes.len() > self.inner.limits.max_object_bytes {
             return Err(CapabilityError::new(
@@ -181,43 +213,117 @@ impl ArtifactCapability {
                 "artifact exceeds the per-object bound",
             ));
         }
-        let mut objects = self
-            .inner
-            .objects
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut total = self
-            .inner
-            .total_bytes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if objects.len() >= self.inner.limits.max_objects
-            || total.saturating_add(bytes.len()) > self.inner.limits.max_total_bytes
         {
-            return Err(CapabilityError::new(
-                "artifact_store_exhausted",
-                "artifact store quota is exhausted",
-            ));
+            let objects = self
+                .inner
+                .objects
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let total = self
+                .inner
+                .total_bytes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if objects.len() >= self.inner.limits.max_objects
+                || total.saturating_add(bytes.len()) > self.inner.limits.max_total_bytes
+            {
+                return Err(CapabilityError::new(
+                    "artifact_store_exhausted",
+                    "artifact store quota is exhausted",
+                ));
+            }
+        }
+        // The publication permit stays valid across registration, so an
+        // interrupt that races this insertion is judged against the same
+        // irreversible point. The store locks are reacquired only for the
+        // insertion itself and released before registration: a stop that marks
+        // the token Interrupted makes `register_resource` call the guard's
+        // `release()`, which needs those same locks.
+        let permit = self
+            .inner
+            .lifecycle
+            .enter_publication(token)
+            .map_err(CapabilityError::from)?;
+        if let Some(hook) = self
+            .inner
+            .before_publish
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            hook();
         }
         let id = uuid::Uuid::new_v4().to_string();
         let hash = content_hash(bytes);
-        objects.insert(
-            id.clone(),
-            ArtifactRecord {
-                owner_key: claims.owner.key(),
-                generation: claims.generation,
-                bytes: bytes.to_vec(),
+        let refer = {
+            let mut objects = self
+                .inner
+                .objects
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut total = self
+                .inner
+                .total_bytes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Recheck under the locks: a concurrent store may have consumed
+            // the quota while this publication was entering the fence.
+            if objects.len() >= self.inner.limits.max_objects
+                || total.saturating_add(bytes.len()) > self.inner.limits.max_total_bytes
+            {
+                return Err(CapabilityError::new(
+                    "artifact_store_exhausted",
+                    "artifact store quota is exhausted",
+                ));
+            }
+            objects.insert(
+                id.clone(),
+                ArtifactRecord {
+                    owner_key: claims.owner.key(),
+                    generation: claims.generation,
+                    bytes: bytes.to_vec(),
+                    hash: hash.clone(),
+                    metadata: metadata.clone(),
+                },
+            );
+            *total = total.saturating_add(bytes.len());
+            ArtifactRef {
+                id: id.clone(),
+                len: bytes.len(),
                 hash: hash.clone(),
                 metadata: metadata.clone(),
-            },
-        );
-        *total = total.saturating_add(bytes.len());
-        Ok(ArtifactRef {
-            id,
+            }
+        };
+        // Base behavior: a result artifact is a token-owned resource in the
+        // managed path, so an interrupt or a commit-storage failure retracts it
+        // and releases its quota charge. The MCP retention mode deliberately
+        // keeps a published artifact for its canonical settlement.
+        if retract_on_interrupt {
+            let guard = Arc::new(ResultArtifactGuard {
+                inner: Arc::clone(&self.inner),
+                id: id.clone(),
+                call_key: result_call_key(claims),
+                len: bytes.len(),
+                released: AtomicBool::new(false),
+            });
+            if let Err(error) = self
+                .inner
+                .lifecycle
+                .register_resource(token, Arc::clone(&guard) as Arc<dyn TokenOwnedResource>)
+            {
+                guard.rollback_unpublished_side_effects();
+                return Err(CapabilityError::from(error));
+            }
+        }
+        // Record the complete irreversible artifact identity inside the fence.
+        // A VM abort before the guest's `tool_commit` must return this stored
+        // object instead of a cancellation that drops the artifact.
+        permit.published_effect(NativeEffectRecord::artifact_store(NativeArtifactIdentity {
+            id: id.clone(),
             len: bytes.len(),
-            hash,
-            metadata: metadata.clone(),
-        })
+            hash: hash.clone(),
+        }));
+        Ok(refer)
     }
 
     /// Returns stored bytes for an owned artifact.
@@ -306,6 +412,9 @@ impl ArtifactCapability {
     }
 }
 
+/// Token-owned result artifact for the managed path. Retracts the object and
+/// releases its quota charge on interrupt or on a failed commit, exactly like
+/// `e9da5dc`; the MCP retention mode never installs it.
 struct ResultArtifactGuard {
     inner: Arc<ArtifactInner>,
     id: String,

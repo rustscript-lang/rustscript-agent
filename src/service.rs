@@ -45,8 +45,8 @@ use uuid::Uuid;
 use crate::capabilities::{
     ArtifactCapability, ArtifactLimits, CancellationFlag, CapabilityLifecycle, CapabilityOwner,
     DurableStarted, DurableToolLifecycle, FilesystemCapability, FilesystemLimits,
-    GuardianApprovalGate, LifecycleError, LifecycleLimits, ProcessCapability, ProcessLimits,
-    SystemClock, UuidIssuer,
+    GuardianApprovalGate, LifecycleError, LifecycleLimits, ProcessCapability, ProcessCleanupProof,
+    ProcessLimits, SystemClock, UuidIssuer,
 };
 use crate::config::{
     ADMISSION_IDEMPOTENCY_SCOPE, ADMISSION_RUN_COL_ID, ADMISSION_RUN_COL_INPUT_JSON,
@@ -98,6 +98,21 @@ pub enum CleanupOutcome {
     Clean,
     Timeout,
     Failed,
+}
+
+/// One close's outcome merged with the outcome already published beside its
+/// snapshot. A proven `Clean` and a retained `Failed` are never downgraded;
+/// `Timeout` upgrades as later evidence proves settlement or failure.
+fn merge_cleanup_outcomes(
+    previous: Option<CleanupOutcome>,
+    candidate: CleanupOutcome,
+) -> CleanupOutcome {
+    match previous {
+        None => candidate,
+        Some(CleanupOutcome::Clean) => CleanupOutcome::Clean,
+        Some(CleanupOutcome::Failed) => CleanupOutcome::Failed,
+        Some(CleanupOutcome::Timeout) => candidate,
+    }
 }
 
 /// Private tagged agent entry route. `File` keeps the original live-tree
@@ -292,7 +307,15 @@ pub struct RunHandle {
     occupancy: AtomicBool,
     /// One transport scheduling claim for a newly restored admission.
     restore_worker_started: Option<AtomicBool>,
-    cleanup_outcome: Mutex<Option<CleanupOutcome>>,
+    /// Test-only observation point at the exact moment a closed snapshot and
+    /// its outcome are published, so a concurrent observer can be proven
+    /// consistent rather than checked only after the release returns.
+    #[cfg(test)]
+    close_publish_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// First capability-recovery failure observed by a stop/halt path. It is
+    /// never silently discarded: the value is retained for diagnosis and the
+    /// typed cleanup outcome is downgraded to `Failed`.
+    capability_stop_error: Mutex<Option<String>>,
     /// Sealed tool program for this run. Never reconstructed from request JSON.
     pinned_tool: Option<crate::runtime::agent_host::PinnedToolProgram>,
     native_disposition: Option<NativeRuntimeDisposition>,
@@ -354,6 +377,16 @@ struct CapabilityHostState {
     filesystem: Option<Arc<FilesystemCapability>>,
     processes: Option<Arc<ProcessCapability>>,
     artifacts: Arc<ArtifactCapability>,
+    /// Typed result of the one process-table teardown. A repeated cleanup
+    /// reports this retained proof instead of inferring Clean from an emptied
+    /// table.
+    cleanup_proof: Mutex<Option<ProcessCleanupProof>>,
+    /// Recovery error retained by the one capability teardown. A failed
+    /// recovery is never reported as a silent clean close.
+    recovery_error: Mutex<Option<String>>,
+    /// Open execution tokens a successful-but-partial recovery left behind.
+    /// They stay owned for a retry, so this teardown must never report Clean.
+    open_tokens: Mutex<usize>,
 }
 
 /// Two-phase capability-host slot. The handle lock is never held across
@@ -363,12 +396,96 @@ enum CapabilityHostPhase {
     Empty,
     Initializing,
     Ready(Arc<CapabilityHostState>),
+    /// Teardown began and its typed proof is not yet published. A concurrent
+    /// release must report an unknown/pending outcome, never Clean.
+    Closing,
     Closed(Option<ClosedCapabilityHost>),
 }
 
 #[derive(Clone)]
 struct ClosedCapabilityHost {
     processes: Option<Arc<ProcessCapability>>,
+    /// Lifecycle retained with the open tokens so a later close retry can
+    /// settle them instead of reporting the same `Timeout` forever.
+    lifecycle: Option<Arc<CapabilityLifecycle>>,
+    /// Recovery failure retained by this close, if any.
+    recovery_error: Option<String>,
+    /// Proof recorded by the one capability-host teardown. `None` means the
+    /// teardown did not complete, so a repeated release can never claim Clean.
+    proof: Option<ProcessCleanupProof>,
+    /// Open tokens a partial recovery left owned for a retry.
+    open_tokens: usize,
+    /// Serializes the settlement retry with the snapshot write-back. Two
+    /// concurrent releases must not clone the same snapshot, retry against
+    /// different recovery states and overwrite each other's result.
+    retry: Arc<Mutex<()>>,
+    /// Caller-visible outcome published with this exact snapshot under the
+    /// same phase gate. A concurrent release reads both together instead of
+    /// observing refreshed state next to an older outcome cache.
+    outcome: CleanupOutcome,
+}
+
+impl ClosedCapabilityHost {
+    /// Terminal snapshot for a close that owned no capability host at all.
+    /// The process proof is a real `Clean` (nothing was ever owned), so the
+    /// accessor and the caller observe the same outcome instead of `None`.
+    fn without_host() -> Self {
+        Self {
+            processes: None,
+            lifecycle: None,
+            recovery_error: None,
+            proof: Some(ProcessCleanupProof::Clean),
+            open_tokens: 0,
+            retry: Arc::new(Mutex::new(())),
+            outcome: CleanupOutcome::Clean,
+        }
+    }
+
+    /// Retries the settlement a partial close left owned by this host. A
+    /// successful retry clears the retained-token outcome; a publisher that is
+    /// still in flight leaves it pending for the next close attempt.
+    fn retry_settlement(&mut self) {
+        if self.open_tokens == 0 {
+            return;
+        }
+        let Some(lifecycle) = self.lifecycle.as_ref() else {
+            return;
+        };
+        match lifecycle.recover_open_tokens() {
+            Ok(_) => {
+                // Re-read the live count: a concurrent owner may have settled
+                // one token while this retry was running.
+                self.open_tokens = lifecycle.open_token_count();
+            }
+            Err(error) => {
+                self.recovery_error = Some(error.message());
+            }
+        }
+    }
+
+    fn outcome(&mut self) -> CleanupOutcome {
+        self.retry_settlement();
+        if self.recovery_error.is_some() {
+            return CleanupOutcome::Failed;
+        }
+        if self.open_tokens != 0 {
+            return CleanupOutcome::Timeout;
+        }
+        match &self.proof {
+            Some(ProcessCleanupProof::Clean)
+                if self
+                    .processes
+                    .as_ref()
+                    .is_none_or(|processes| processes.table_len() == 0) =>
+            {
+                CleanupOutcome::Clean
+            }
+            Some(ProcessCleanupProof::Clean) => CleanupOutcome::Timeout,
+            Some(ProcessCleanupProof::TimedOut { .. }) => CleanupOutcome::Timeout,
+            Some(ProcessCleanupProof::Failed { .. }) => CleanupOutcome::Failed,
+            None => CleanupOutcome::Timeout,
+        }
+    }
 }
 
 /// Restores a retriable `Empty` phase if initialization panics or returns
@@ -415,40 +532,158 @@ impl CapabilityHostState {
 
     fn shutdown_with_grace(&self, grace: Duration) -> CleanupOutcome {
         if self.cleaned.swap(true, Ordering::SeqCst) {
-            return if self
-                .processes
-                .as_ref()
-                .is_none_or(|processes| processes.table_len() == 0)
-            {
-                CleanupOutcome::Clean
-            } else {
-                CleanupOutcome::Timeout
-            };
+            return self.retained_cleanup_outcome();
         }
         if let Some(observer) = &self.shutdown_entered {
             observer();
         }
+        let deadline = Instant::now()
+            .checked_add(grace)
+            .unwrap_or_else(Instant::now);
         if let Some(release) = &self.uncooperative {
-            let started = Instant::now();
-            while !release.load(Ordering::SeqCst) && started.elapsed() < grace {
+            while !release.load(Ordering::SeqCst) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
             if !release.load(Ordering::SeqCst) {
+                *self
+                    .cleanup_proof
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some(ProcessCleanupProof::TimedOut {
+                        retained: self
+                            .processes
+                            .as_ref()
+                            .map_or(0, |processes| processes.table_len()),
+                    });
                 return CleanupOutcome::Timeout;
             }
         }
-        if let Some(processes) = &self.processes {
-            processes.shutdown_all();
+        let proof = match &self.processes {
+            Some(processes) => processes.shutdown_all_within(deadline),
+            None => ProcessCleanupProof::Clean,
+        };
+        *self
+            .cleanup_proof
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(proof.clone());
+        // An unproven cleanup keeps its token and process ownership for a
+        // retry; only a clean proof may retire the open resources. A recovery
+        // failure is never discarded: it is retained on this host and the
+        // close is reported as failed.
+        let mut recovery_failed = false;
+        let mut retained_tokens = 0usize;
+        if proof.is_clean() {
+            match self.lifecycle.recover_open_tokens() {
+                Ok(_) => {
+                    // A successful return may still have skipped a call whose
+                    // publisher was in flight. Its token stays open for the
+                    // owner's retry, so this close is not clean.
+                    retained_tokens = self.lifecycle.open_token_count();
+                }
+                Err(error) => {
+                    recovery_failed = true;
+                    // Record the ownership the failed settlement left behind.
+                    // The closed host keeps this count so a later release can
+                    // retry the same tokens instead of skipping the retry.
+                    *self
+                        .open_tokens
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        self.lifecycle.open_token_count();
+                    *self
+                        .recovery_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.message());
+                    tracing::error!(
+                        error = %error.message(),
+                        "capability token recovery failed during cleanup"
+                    );
+                }
+            }
         }
-        let _ = self.lifecycle.recover_open_tokens();
-        if self
-            .processes
-            .as_ref()
-            .is_some_and(|processes| processes.table_len() > 0)
+        if recovery_failed {
+            return CleanupOutcome::Failed;
+        }
+        if retained_tokens != 0 {
+            *self
+                .open_tokens
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = retained_tokens;
+            return CleanupOutcome::Timeout;
+        }
+        match proof {
+            ProcessCleanupProof::Clean => CleanupOutcome::Clean,
+            ProcessCleanupProof::TimedOut { .. } => CleanupOutcome::Timeout,
+            ProcessCleanupProof::Failed { .. } => CleanupOutcome::Failed,
+        }
+    }
+
+    /// Recovery error retained by the one teardown, if any.
+    fn recovery_error(&self) -> Option<String> {
+        self.recovery_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Repeated cleanup observes the typed proof recorded by the one teardown.
+    /// It never upgrades an unproven/partial result to Clean.
+    fn retained_cleanup_outcome(&self) -> CleanupOutcome {
+        // A failed recovery is part of the teardown's typed result. It must
+        // stay failed for every later observer; only a proof that never saw a
+        // recovery failure may be evaluated below.
+        if self.recovery_error().is_some() {
+            return CleanupOutcome::Failed;
+        }
+        if *self
+            .open_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            != 0
         {
-            CleanupOutcome::Timeout
-        } else {
-            CleanupOutcome::Clean
+            return CleanupOutcome::Timeout;
+        }
+        let proof = self
+            .cleanup_proof
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match proof {
+            Some(ProcessCleanupProof::Clean) => {
+                if self
+                    .processes
+                    .as_ref()
+                    .is_some_and(|processes| processes.table_len() > 0)
+                {
+                    CleanupOutcome::Timeout
+                } else {
+                    CleanupOutcome::Clean
+                }
+            }
+            Some(ProcessCleanupProof::TimedOut { .. }) => CleanupOutcome::Timeout,
+            Some(ProcessCleanupProof::Failed { .. }) => CleanupOutcome::Failed,
+            None => CleanupOutcome::Timeout,
+        }
+    }
+
+    /// Snapshot of everything a closed host retains for a later close retry,
+    /// including the caller-visible outcome the same teardown produced.
+    fn close_snapshot(&self, outcome: CleanupOutcome) -> ClosedCapabilityHost {
+        ClosedCapabilityHost {
+            processes: self.processes.clone(),
+            lifecycle: Some(Arc::clone(&self.lifecycle)),
+            recovery_error: self.recovery_error(),
+            proof: self
+                .cleanup_proof
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            open_tokens: *self
+                .open_tokens
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            retry: Arc::new(Mutex::new(())),
+            outcome,
         }
     }
 
@@ -470,6 +705,7 @@ impl CapabilityHostState {
             processes: self.processes.clone(),
             artifacts: Some(Arc::clone(&self.artifacts)),
             control_hook: None,
+            commit_observer: None,
             pinned_tool: None,
             allow_stateless_pin: false,
         }
@@ -535,9 +771,26 @@ impl RunHandle {
         if let Some(processes) = processes {
             processes.cancel_all();
         }
-        if let Some(lifecycle) = lifecycle {
-            let _ = lifecycle.recover_open_tokens();
+        if let Some(lifecycle) = lifecycle
+            && let Err(error) = lifecycle.recover_open_tokens()
+        {
+            tracing::error!(
+                error = %error.message(),
+                "capability token recovery failed while stopping the run"
+            );
+            *self
+                .capability_stop_error
+                .lock()
+                .expect("capability stop error lock") = Some(error.message());
         }
+    }
+
+    /// First capability-recovery failure observed by a stop/halt path.
+    pub fn capability_stop_error(&self) -> Option<String> {
+        self.capability_stop_error
+            .lock()
+            .expect("capability stop error lock")
+            .clone()
     }
 
     fn capability_host_closed(&self) -> bool {
@@ -552,36 +805,128 @@ impl RunHandle {
         if let Some(authority) = &self.workspace_authority {
             authority.release();
         }
+        let mut retained_closed: Option<ClosedCapabilityHost> = None;
+        let mut concurrent_close = false;
         let state = {
             let mut phase = self.capability_host.lock().expect("capability host lock");
-            match std::mem::replace(&mut *phase, CapabilityHostPhase::Closed(None)) {
+            match std::mem::replace(&mut *phase, CapabilityHostPhase::Closing) {
                 CapabilityHostPhase::Ready(state) => {
-                    *phase = CapabilityHostPhase::Closed(Some(ClosedCapabilityHost {
-                        processes: state.processes.clone(),
-                    }));
                     self.capability_host_cv.notify_all();
                     Some(state)
                 }
                 CapabilityHostPhase::Closed(existing) => {
-                    *phase = CapabilityHostPhase::Closed(existing);
+                    // A snapshot without a host must still carry its Clean
+                    // outcome; never republish `Closed(None)`.
+                    retained_closed =
+                        Some(existing.unwrap_or_else(ClosedCapabilityHost::without_host));
+                    *phase = CapabilityHostPhase::Closed(retained_closed.clone());
+                    self.capability_host_cv.notify_all();
+                    None
+                }
+                CapabilityHostPhase::Closing => {
+                    concurrent_close = true;
+                    *phase = CapabilityHostPhase::Closing;
                     self.capability_host_cv.notify_all();
                     None
                 }
                 CapabilityHostPhase::Empty | CapabilityHostPhase::Initializing => {
+                    // There is no host to tear down, but the close is still a
+                    // terminal Clean observation. Publishing the snapshot is
+                    // what makes `cleanup_outcome()` agree with the returned
+                    // outcome and lets managed restore accept the run.
+                    retained_closed = Some(ClosedCapabilityHost::without_host());
+                    *phase = CapabilityHostPhase::Closed(retained_closed.clone());
                     self.capability_host_cv.notify_all();
                     None
                 }
             }
         };
-        let outcome = match state {
-            Some(state) => state.shutdown(),
-            None => CleanupOutcome::Clean,
-        };
-        let mut retained = self.cleanup_outcome.lock().expect("cleanup outcome lock");
-        if retained.is_none() || outcome != CleanupOutcome::Clean {
-            *retained = Some(outcome);
+        if concurrent_close {
+            return CleanupOutcome::Timeout;
         }
-        retained.unwrap_or(CleanupOutcome::Failed)
+        match state {
+            Some(state) => {
+                let outcome = state.shutdown();
+                let closed = state.close_snapshot(outcome);
+                // One gate publishes the refreshed snapshot together with the
+                // caller-visible outcome. A concurrent observer can no longer
+                // see a settled snapshot next to an older Timeout cache.
+                self.publish_close_snapshot(closed);
+                outcome
+            }
+            None => match retained_closed {
+                Some(closed) => {
+                    // The host is closed, but a token a partial recovery left
+                    // owned may have become settleable since. Retrying here is
+                    // what turns a repeated Timeout into eventual recovery.
+                    self.retry_closed_capability_host(closed)
+                }
+                None => CleanupOutcome::Clean,
+            },
+        }
+    }
+
+    /// Retries the settlement of a closed host under its exclusive retry gate
+    /// and publishes the refreshed snapshot together with its outcome. The
+    /// phase is re-read after the gate is acquired, so a concurrent release
+    /// that already replaced the snapshot cannot be overwritten by an older
+    /// clone. The merge never downgrades a proven `Clean` or a retained
+    /// `Failed`; only new evidence can upgrade `Timeout`.
+    fn retry_closed_capability_host(&self, closed: ClosedCapabilityHost) -> CleanupOutcome {
+        let gate = Arc::clone(&closed.retry);
+        let _retry = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut closed = {
+            let phase = self.capability_host.lock().expect("capability host lock");
+            match &*phase {
+                CapabilityHostPhase::Closed(Some(current))
+                    if Arc::ptr_eq(&current.retry, &gate) =>
+                {
+                    current.clone()
+                }
+                _ => closed,
+            }
+        };
+        let fresh = closed.outcome();
+        let merged = merge_cleanup_outcomes(Some(closed.outcome), fresh);
+        closed.outcome = merged;
+        self.publish_close_snapshot(closed);
+        merged
+    }
+
+    /// Publishes one closed snapshot and the outcome stored with it under the
+    /// same phase gate.
+    fn publish_close_snapshot(&self, closed: ClosedCapabilityHost) {
+        *self.capability_host.lock().expect("capability host lock") =
+            CapabilityHostPhase::Closed(Some(closed));
+        self.capability_host_cv.notify_all();
+        #[cfg(test)]
+        if let Some(observer) = self
+            .close_publish_observer
+            .lock()
+            .expect("close publication observer lock")
+            .clone()
+        {
+            observer();
+        }
+    }
+
+    /// Last caller-visible cleanup outcome, stored with the closed snapshot it
+    /// describes. `None` means no close has published a result yet.
+    fn cleanup_outcome(&self) -> Option<CleanupOutcome> {
+        match &*self.capability_host.lock().expect("capability host lock") {
+            CapabilityHostPhase::Closed(Some(closed)) => Some(closed.outcome),
+            _ => None,
+        }
+    }
+
+    /// Test-only: observe the exact publication of a closed snapshot and its
+    /// outcome.
+    #[cfg(test)]
+    fn set_close_publish_observer_for_test(&self, observer: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .close_publish_observer
+            .lock()
+            .expect("close publication observer lock") = Some(observer);
     }
 
     fn capability_host_retained(&self) -> bool {
@@ -4323,7 +4668,10 @@ impl AgentService {
     ) -> Result<Option<Arc<CapabilityHostState>>, RunContextError> {
         loop {
             let mut phase = handle.capability_host.lock().expect("capability host lock");
-            if matches!(*phase, CapabilityHostPhase::Closed(_)) {
+            if matches!(
+                *phase,
+                CapabilityHostPhase::Closed(_) | CapabilityHostPhase::Closing
+            ) {
                 return Ok(None);
             }
             if let CapabilityHostPhase::Ready(state) = &*phase {
@@ -4629,6 +4977,9 @@ impl AgentService {
             filesystem,
             processes,
             artifacts,
+            cleanup_proof: Mutex::new(None),
+            recovery_error: Mutex::new(None),
+            open_tokens: Mutex::new(0),
         })
     }
 
@@ -4663,6 +5014,7 @@ impl AgentService {
                 .map_or(0, |processes| processes.table_len()),
             CapabilityHostPhase::Empty
             | CapabilityHostPhase::Initializing
+            | CapabilityHostPhase::Closing
             | CapabilityHostPhase::Closed(None) => 0,
         }
     }
@@ -4686,6 +5038,7 @@ impl AgentService {
                 .map_or_else(Vec::new, |processes| processes.live_pids()),
             CapabilityHostPhase::Empty
             | CapabilityHostPhase::Initializing
+            | CapabilityHostPhase::Closing
             | CapabilityHostPhase::Closed(None) => Vec::new(),
         }
     }
@@ -5190,7 +5543,9 @@ impl AgentService {
             coding_system_prompt: Arc::from(prompt),
             occupancy: AtomicBool::new(false),
             restore_worker_started: None,
-            cleanup_outcome: Mutex::new(None),
+            #[cfg(test)]
+            close_publish_observer: Mutex::new(None),
+            capability_stop_error: Mutex::new(None),
             pinned_tool,
             native_disposition,
         });
@@ -5240,6 +5595,7 @@ impl AgentService {
             CapabilityHostPhase::Ready(state) => Some(state.artifacts.stored_ids()),
             CapabilityHostPhase::Empty
             | CapabilityHostPhase::Initializing
+            | CapabilityHostPhase::Closing
             | CapabilityHostPhase::Closed(_) => None,
         }
     }
@@ -7950,7 +8306,9 @@ impl AgentService {
                         coding_system_prompt: Arc::from(coding_system_prompt),
                         occupancy: AtomicBool::new(false),
                         restore_worker_started: is_restore.then(|| AtomicBool::new(false)),
-                        cleanup_outcome: Mutex::new(None),
+                        #[cfg(test)]
+                        close_publish_observer: Mutex::new(None),
+                        capability_stop_error: Mutex::new(None),
                         pinned_tool: Some(admitted_pin),
                         native_disposition: Some(native_disposition),
                     });
@@ -9245,6 +9603,7 @@ impl AgentService {
                 processes,
                 artifacts,
                 control_hook: None,
+                commit_observer: None,
                 pinned_tool: handle.pinned_tool.clone(),
                 allow_stateless_pin: matches!(
                     handle.native_disposition,
@@ -11206,7 +11565,7 @@ pub(crate) fn canonical_tool_result(result: &JsonValue) -> Result<ToolResult, Li
         let message = error
             .and_then(|value| value.get("message"))
             .and_then(JsonValue::as_str)
-            .unwrap_or("tool failed");
+            .unwrap_or("");
         let content = result
             .get("content")
             .and_then(JsonValue::as_str)
@@ -15451,5 +15810,1340 @@ mod picker_capacity_evidence {
         });
         drop(runtime);
         std::fs::remove_dir_all(&root).expect("remove capacity fixture");
+    }
+}
+
+/// Legacy service cleanup must consume the process-table reap proof instead of
+/// reporting Clean from an emptied table.
+#[cfg(test)]
+mod capability_cleanup_proof_tests {
+    use super::*;
+    use crate::capabilities::CancellationFlag;
+    use crate::capabilities::{
+        AllowAllApproval, ArtifactCapability, ArtifactLimits, CapabilityLifecycle, CapabilityOwner,
+        CapabilityRisk, DurableStarted, DurableToolLifecycle, LifecycleClock, LifecycleError,
+        LifecycleLimits, NeverCancelled, PrepareMetadata, PrepareOutcome, ProcessCapability,
+        ProcessLimits, ProcessTableLimits, SystemClock, TokenIssuer, UuidIssuer,
+    };
+    use serde_json::Value;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    struct NoopDurable;
+
+    impl DurableToolLifecycle for NoopDurable {
+        fn assert_active_run(&self, _run_id: &str) -> Result<(), LifecycleError> {
+            Ok(())
+        }
+
+        fn prepare_parent(
+            &self,
+            _run_id: &str,
+            _call_id: &str,
+            _tool_name: &str,
+        ) -> Result<(), LifecycleError> {
+            Ok(())
+        }
+
+        fn replay_result(
+            &self,
+            _run_id: &str,
+            _call_id: &str,
+            _tool_name: &str,
+        ) -> Result<Option<Value>, LifecycleError> {
+            Ok(None)
+        }
+
+        fn commit_started(&self, _record: &DurableStarted) -> Result<(), LifecycleError> {
+            Ok(())
+        }
+
+        fn commit_result(&self, _call_id: &str, result: &Value) -> Result<Value, LifecycleError> {
+            Ok(result.clone())
+        }
+
+        fn interrupt(&self, _call_id: &str) -> Result<(), LifecycleError> {
+            Ok(())
+        }
+    }
+
+    fn state(
+        root: &std::path::Path,
+        processes: Arc<ProcessCapability>,
+        lifecycle: Arc<CapabilityLifecycle>,
+        owner: CapabilityOwner,
+        grace: Duration,
+    ) -> CapabilityHostState {
+        CapabilityHostState {
+            cleaned: AtomicBool::new(false),
+            shutdown_entered: None,
+            cleanup_grace: grace,
+            uncooperative: None,
+            lifecycle,
+            capability_owner: owner,
+            filesystem: None,
+            processes: Some(processes),
+            artifacts: Arc::new(
+                ArtifactCapability::new(
+                    CapabilityLifecycle::builder()
+                        .owner(CapabilityOwner::new("service", "session", "run").expect("owner"))
+                        .registry_identity("registry")
+                        .workspace(root)
+                        .limits(LifecycleLimits {
+                            max_tool_calls: 1,
+                            max_output_bytes: 4096,
+                            max_summary_bytes: 128,
+                        })
+                        .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+                        .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+                        .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+                        .durable(Arc::new(NoopDurable) as Arc<dyn DurableToolLifecycle>)
+                        .approval(Arc::new(AllowAllApproval)
+                            as Arc<dyn crate::capabilities::ApprovalGate>)
+                        .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+                        .build()
+                        .expect("artifact lifecycle"),
+                    CapabilityOwner::new("service", "session", "run").expect("owner"),
+                    ArtifactLimits::default(),
+                )
+                .expect("artifacts"),
+            ),
+            cleanup_proof: Mutex::new(None),
+            recovery_error: Mutex::new(None),
+            open_tokens: Mutex::new(0),
+        }
+    }
+
+    fn retained_handle(state: CapabilityHostState) -> Arc<RunHandle> {
+        Arc::new(RunHandle {
+            cancel: crate::RunCancellation::with_timeout(Duration::from_secs(5)),
+            terminal_at: Mutex::new(None),
+            permit: Mutex::new(None),
+            started_at: Instant::now(),
+            terminal: AtomicBool::new(false),
+            cancel_reason: Mutex::new(None),
+            subscribers: Mutex::new(SubscriberState {
+                count: 0,
+                notified: false,
+            }),
+            disconnect_policy: crate::config::ClientDisconnectPolicy::KeepRunning,
+            tool_cancel: crate::runtime::cancellation::CancellationToken::new(),
+            capability_host: Mutex::new(CapabilityHostPhase::Ready(Arc::new(state))),
+            capability_host_cv: Condvar::new(),
+            workspace_authority: None,
+            legacy_workspace_root: None,
+            coding_system_prompt: Arc::from(""),
+            occupancy: AtomicBool::new(false),
+            restore_worker_started: None,
+            #[cfg(test)]
+            close_publish_observer: Mutex::new(None),
+            capability_stop_error: Mutex::new(None),
+            pinned_tool: None,
+            native_disposition: None,
+        })
+    }
+
+    fn empty_handle() -> Arc<RunHandle> {
+        Arc::new(RunHandle {
+            cancel: crate::RunCancellation::with_timeout(Duration::from_secs(5)),
+            terminal_at: Mutex::new(None),
+            permit: Mutex::new(None),
+            started_at: Instant::now(),
+            terminal: AtomicBool::new(false),
+            cancel_reason: Mutex::new(None),
+            subscribers: Mutex::new(SubscriberState {
+                count: 0,
+                notified: false,
+            }),
+            disconnect_policy: crate::config::ClientDisconnectPolicy::KeepRunning,
+            tool_cancel: crate::runtime::cancellation::CancellationToken::new(),
+            capability_host: Mutex::new(CapabilityHostPhase::Empty),
+            capability_host_cv: Condvar::new(),
+            workspace_authority: None,
+            legacy_workspace_root: None,
+            coding_system_prompt: Arc::from(""),
+            occupancy: AtomicBool::new(false),
+            restore_worker_started: None,
+            #[cfg(test)]
+            close_publish_observer: Mutex::new(None),
+            capability_stop_error: Mutex::new(None),
+            pinned_tool: None,
+            native_disposition: None,
+        })
+    }
+
+    #[test]
+    fn close_without_a_capability_host_publishes_and_reports_clean() {
+        let handle = empty_handle();
+        let outcome = handle.release_capability_host();
+        assert_eq!(
+            outcome,
+            CleanupOutcome::Clean,
+            "a close that owned no host is a proven clean teardown"
+        );
+        assert_eq!(
+            handle.cleanup_outcome(),
+            Some(CleanupOutcome::Clean),
+            "the accessor must agree with the returned outcome; a managed restore reads it"
+        );
+        assert_eq!(
+            closed_snapshot(&handle).outcome,
+            CleanupOutcome::Clean,
+            "the published snapshot carries the same outcome"
+        );
+    }
+
+    #[test]
+    fn canonical_result_does_not_reintroduce_a_default_failure_message() {
+        let result = canonical_tool_result(&json!({
+            "ok": false,
+            "content": "",
+            "data": {"status": "signaled", "signal": 9},
+            "error": {"code": "deadline_elapsed"},
+            "truncated": true,
+            "artifacts": []
+        }))
+        .expect("canonical compact result");
+        assert!(
+            result
+                .error
+                .as_ref()
+                .is_some_and(|error| error.message.is_empty()),
+            "an omitted message must stay omitted: {result:?}"
+        );
+        assert_eq!(
+            result.error.as_ref().map(|error| error.code.as_str()),
+            Some("deadline_elapsed")
+        );
+        let encoded = serde_json::to_value(&result).expect("serialize typed result");
+        assert_eq!(encoded["error"], json!({"code": "deadline_elapsed"}));
+    }
+
+    #[test]
+    fn recovery_failure_downgrades_the_close_and_is_retained() {
+        struct FailingCommitDurable;
+
+        impl DurableToolLifecycle for FailingCommitDurable {
+            fn assert_active_run(&self, _run_id: &str) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+
+            fn prepare_parent(
+                &self,
+                _run_id: &str,
+                _call_id: &str,
+                _tool_name: &str,
+            ) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+
+            fn replay_result(
+                &self,
+                _run_id: &str,
+                _call_id: &str,
+                _tool_name: &str,
+            ) -> Result<Option<Value>, LifecycleError> {
+                Ok(None)
+            }
+
+            fn commit_started(&self, _record: &DurableStarted) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+
+            fn commit_result(
+                &self,
+                _call_id: &str,
+                _result: &Value,
+            ) -> Result<Value, LifecycleError> {
+                Err(LifecycleError::ResultCommitFailed(
+                    "forced recovery failure".to_string(),
+                ))
+            }
+
+            fn interrupt(&self, _call_id: &str) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "service-recovery-error-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("fixture root");
+        let owner = CapabilityOwner::new("service", "session", "recovery").expect("owner");
+        let lifecycle = Arc::new(
+            CapabilityLifecycle::builder()
+                .owner(owner.clone())
+                .registry_identity("registry")
+                .workspace(&root)
+                .limits(LifecycleLimits {
+                    max_tool_calls: 8,
+                    max_output_bytes: 4096,
+                    max_summary_bytes: 128,
+                })
+                .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+                .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+                .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+                .durable(Arc::new(FailingCommitDurable) as Arc<dyn DurableToolLifecycle>)
+                .approval(Arc::new(AllowAllApproval) as Arc<dyn crate::capabilities::ApprovalGate>)
+                .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+                // Recovery only writes a receipt (and can observe the forced
+                // commit failure) in the settlement mode. The default managed
+                // policy interrupts a published token instead, as
+                // `e9da5dc` did and `0c6c8f2` restored.
+                .published_token_policy(
+                    crate::capabilities::PublishedTokenPolicy::RetainForSettlement,
+                )
+                .build()
+                .expect("lifecycle"),
+        );
+        let token = match lifecycle
+            .prepare(
+                &owner,
+                PrepareMetadata {
+                    run_id: owner.run().to_string(),
+                    call_id: "recovery-error".to_string(),
+                    tool_name: "fixture_tool".to_string(),
+                    argument_digest: "digest".to_string(),
+                    registry_identity: "registry".to_string(),
+                    risk_class: CapabilityRisk::Read,
+                    summary: "fixture".to_string(),
+                },
+            )
+            .expect("prepare")
+        {
+            PrepareOutcome::Execute {
+                execution_token, ..
+            } => execution_token,
+            other => panic!("expected execute, got {other:?}"),
+        };
+        let permit = lifecycle.enter_publication(&token).expect("publication");
+        permit.published_effect(crate::capabilities::NativeEffectRecord::artifact_store(
+            crate::capabilities::NativeArtifactIdentity {
+                id: "recovered-artifact".to_string(),
+                len: 3,
+                hash: "hash".to_string(),
+            },
+        ));
+        let artifacts = Arc::new(
+            ArtifactCapability::new(
+                lifecycle.as_ref().clone(),
+                owner.clone(),
+                ArtifactLimits::default(),
+            )
+            .expect("artifacts"),
+        );
+        let state = CapabilityHostState {
+            cleaned: AtomicBool::new(false),
+            shutdown_entered: None,
+            cleanup_grace: Duration::from_millis(100),
+            uncooperative: None,
+            lifecycle: Arc::clone(&lifecycle),
+            capability_owner: owner,
+            filesystem: None,
+            processes: None,
+            artifacts,
+            cleanup_proof: Mutex::new(None),
+            recovery_error: Mutex::new(None),
+            open_tokens: Mutex::new(0),
+        };
+        assert_eq!(
+            state.shutdown_with_grace(Duration::from_millis(100)),
+            CleanupOutcome::Failed,
+            "a failed recovery must never be reported as a silent clean close"
+        );
+        assert_eq!(
+            state.recovery_error().as_deref(),
+            Some("forced recovery failure"),
+            "the stop error must be retained instead of discarded"
+        );
+        assert_eq!(
+            lifecycle.open_token_count(),
+            1,
+            "the failed settlement must leave the token owned for a later retry"
+        );
+        // A repeated close observes the same retained teardown result. It must
+        // never upgrade a failed recovery to Clean.
+        assert_eq!(
+            state.shutdown_with_grace(Duration::from_millis(100)),
+            CleanupOutcome::Failed,
+            "a repeated close must keep the failed recovery outcome"
+        );
+        // The closed snapshot the service retains is the path a later release
+        // observes, so it must carry the same failure.
+        let mut closed = state.close_snapshot(state.retained_cleanup_outcome());
+        assert_eq!(
+            closed.outcome(),
+            CleanupOutcome::Failed,
+            "the retained closed snapshot must keep the failed recovery outcome"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_partial_recovery_with_an_open_token_is_never_reported_clean() {
+        let root = std::env::temp_dir().join(format!(
+            "service-open-token-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("fixture root");
+        let owner = CapabilityOwner::new("service", "session", "open-token").expect("owner");
+        let lifecycle = Arc::new(
+            CapabilityLifecycle::builder()
+                .owner(owner.clone())
+                .registry_identity("registry")
+                .workspace(&root)
+                .limits(LifecycleLimits {
+                    max_tool_calls: 8,
+                    max_output_bytes: 4096,
+                    max_summary_bytes: 128,
+                })
+                .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+                .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+                .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+                .durable(Arc::new(NoopDurable) as Arc<dyn DurableToolLifecycle>)
+                .approval(Arc::new(AllowAllApproval) as Arc<dyn crate::capabilities::ApprovalGate>)
+                .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+                .published_token_policy(
+                    crate::capabilities::PublishedTokenPolicy::RetainForSettlement,
+                )
+                .build()
+                .expect("lifecycle"),
+        );
+        let token = match lifecycle
+            .prepare(
+                &owner,
+                PrepareMetadata {
+                    run_id: owner.run().to_string(),
+                    call_id: "open-token".to_string(),
+                    tool_name: "fixture_tool".to_string(),
+                    argument_digest: "digest".to_string(),
+                    registry_identity: "registry".to_string(),
+                    risk_class: CapabilityRisk::Read,
+                    summary: "fixture".to_string(),
+                },
+            )
+            .expect("prepare")
+        {
+            PrepareOutcome::Execute {
+                execution_token, ..
+            } => execution_token,
+            other => panic!("expected execute, got {other:?}"),
+        };
+        // The retention mode leaves this live publisher for its own worker, so
+        // recovery returns success while the token stays open.
+        let permit = lifecycle.enter_publication(&token).expect("publication");
+        let state = CapabilityHostState {
+            cleaned: AtomicBool::new(false),
+            shutdown_entered: None,
+            cleanup_grace: Duration::from_millis(100),
+            uncooperative: None,
+            lifecycle: Arc::clone(&lifecycle),
+            capability_owner: owner.clone(),
+            filesystem: None,
+            processes: None,
+            artifacts: Arc::new(
+                ArtifactCapability::new(
+                    CapabilityLifecycle::builder()
+                        .owner(CapabilityOwner::new("service", "session", "run").expect("owner"))
+                        .registry_identity("registry")
+                        .workspace(&root)
+                        .limits(LifecycleLimits {
+                            max_tool_calls: 1,
+                            max_output_bytes: 4096,
+                            max_summary_bytes: 128,
+                        })
+                        .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+                        .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+                        .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+                        .durable(Arc::new(NoopDurable) as Arc<dyn DurableToolLifecycle>)
+                        .approval(Arc::new(AllowAllApproval)
+                            as Arc<dyn crate::capabilities::ApprovalGate>)
+                        .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+                        .build()
+                        .expect("artifact lifecycle"),
+                    CapabilityOwner::new("service", "session", "run").expect("owner"),
+                    ArtifactLimits::default(),
+                )
+                .expect("artifacts"),
+            ),
+            cleanup_proof: Mutex::new(None),
+            recovery_error: Mutex::new(None),
+            open_tokens: Mutex::new(0),
+        };
+        assert_eq!(
+            state.shutdown_with_grace(Duration::from_millis(100)),
+            CleanupOutcome::Timeout,
+            "a successful-but-partial recovery must never close as clean"
+        );
+        assert_eq!(
+            lifecycle.open_token_count(),
+            1,
+            "the unclaimed token must stay owned for the owner's retry"
+        );
+        assert_eq!(
+            state.shutdown_with_grace(Duration::from_millis(100)),
+            CleanupOutcome::Timeout,
+            "a repeated close must keep the retained-token outcome"
+        );
+        drop(permit);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_retained_token_settles_on_a_later_close_retry() {
+        let root = std::env::temp_dir().join(format!(
+            "service-retained-retry-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("fixture root");
+        let owner = CapabilityOwner::new("service", "session", "retry").expect("owner");
+        let lifecycle = Arc::new(
+            CapabilityLifecycle::builder()
+                .owner(owner.clone())
+                .registry_identity("registry")
+                .workspace(&root)
+                .limits(LifecycleLimits {
+                    max_tool_calls: 8,
+                    max_output_bytes: 4096,
+                    max_summary_bytes: 128,
+                })
+                .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+                .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+                .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+                .durable(Arc::new(NoopDurable) as Arc<dyn DurableToolLifecycle>)
+                .approval(Arc::new(AllowAllApproval) as Arc<dyn crate::capabilities::ApprovalGate>)
+                .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+                .published_token_policy(
+                    crate::capabilities::PublishedTokenPolicy::RetainForSettlement,
+                )
+                .build()
+                .expect("lifecycle"),
+        );
+        let token = match lifecycle
+            .prepare(
+                &owner,
+                PrepareMetadata {
+                    run_id: owner.run().to_string(),
+                    call_id: "retained-retry".to_string(),
+                    tool_name: "fixture_tool".to_string(),
+                    argument_digest: "digest".to_string(),
+                    registry_identity: "registry".to_string(),
+                    risk_class: CapabilityRisk::Read,
+                    summary: "fixture".to_string(),
+                },
+            )
+            .expect("prepare")
+        {
+            PrepareOutcome::Execute {
+                execution_token, ..
+            } => execution_token,
+            other => panic!("expected execute, got {other:?}"),
+        };
+        // The retention mode leaves this live publisher for its own worker, so
+        // the first close reports a partial recovery.
+        let permit = lifecycle.enter_publication(&token).expect("publication");
+        let state = CapabilityHostState {
+            cleaned: AtomicBool::new(false),
+            shutdown_entered: None,
+            cleanup_grace: Duration::from_millis(100),
+            uncooperative: None,
+            lifecycle: Arc::clone(&lifecycle),
+            capability_owner: owner.clone(),
+            filesystem: None,
+            processes: None,
+            artifacts: Arc::new(
+                ArtifactCapability::new(
+                    lifecycle.as_ref().clone(),
+                    owner,
+                    ArtifactLimits::default(),
+                )
+                .expect("artifacts"),
+            ),
+            cleanup_proof: Mutex::new(None),
+            recovery_error: Mutex::new(None),
+            open_tokens: Mutex::new(0),
+        };
+        let handle = retained_handle(state);
+        assert_eq!(
+            handle.release_capability_host(),
+            CleanupOutcome::Timeout,
+            "a live publisher must not be claimed by the first close"
+        );
+        let closed = closed_snapshot(&handle);
+        assert_eq!(closed.open_tokens, 1);
+        assert_eq!(
+            handle.release_capability_host(),
+            CleanupOutcome::Timeout,
+            "a repeated close must not invent a clean result while the publisher is live"
+        );
+        // The publisher retires without a receipt. The closed host still owns
+        // the lifecycle, so the next close retry settles the retained token
+        // instead of reporting the same timeout forever.
+        drop(permit);
+        assert_eq!(
+            handle.release_capability_host(),
+            CleanupOutcome::Clean,
+            "a closed host must retry settlement of a token retained by its first close"
+        );
+        assert_eq!(
+            handle.cleanup_outcome(),
+            Some(CleanupOutcome::Clean),
+            "a proven clean retry must replace the cached Timeout"
+        );
+        let closed = closed_snapshot(&handle);
+        assert_eq!(closed.open_tokens, 0);
+        assert_eq!(lifecycle.open_token_count(), 0);
+        assert_eq!(lifecycle.interrupted_token_count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn timeout_to_failed_is_published_with_the_closed_snapshot() {
+        struct FailingCommitDurable;
+
+        impl DurableToolLifecycle for FailingCommitDurable {
+            fn assert_active_run(&self, _run_id: &str) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+
+            fn prepare_parent(
+                &self,
+                _run_id: &str,
+                _call_id: &str,
+                _tool_name: &str,
+            ) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+
+            fn replay_result(
+                &self,
+                _run_id: &str,
+                _call_id: &str,
+                _tool_name: &str,
+            ) -> Result<Option<Value>, LifecycleError> {
+                Ok(None)
+            }
+
+            fn commit_started(&self, _record: &DurableStarted) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+
+            fn commit_result(
+                &self,
+                _call_id: &str,
+                _result: &Value,
+            ) -> Result<Value, LifecycleError> {
+                Err(LifecycleError::ResultCommitFailed(
+                    "forced recovery failure".to_string(),
+                ))
+            }
+
+            fn interrupt(&self, _call_id: &str) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "service-timeout-failed-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("fixture root");
+        let owner = CapabilityOwner::new("service", "session", "timeout-failed").expect("owner");
+        let lifecycle = Arc::new(
+            CapabilityLifecycle::builder()
+                .owner(owner.clone())
+                .registry_identity("registry")
+                .workspace(&root)
+                .limits(LifecycleLimits {
+                    max_tool_calls: 8,
+                    max_output_bytes: 4096,
+                    max_summary_bytes: 128,
+                })
+                .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+                .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+                .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+                .durable(Arc::new(FailingCommitDurable) as Arc<dyn DurableToolLifecycle>)
+                .approval(Arc::new(AllowAllApproval) as Arc<dyn crate::capabilities::ApprovalGate>)
+                .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+                .published_token_policy(
+                    crate::capabilities::PublishedTokenPolicy::RetainForSettlement,
+                )
+                .build()
+                .expect("lifecycle"),
+        );
+        let token = match lifecycle
+            .prepare(
+                &owner,
+                PrepareMetadata {
+                    run_id: owner.run().to_string(),
+                    call_id: "timeout-failed".to_string(),
+                    tool_name: "fixture_tool".to_string(),
+                    argument_digest: "digest".to_string(),
+                    registry_identity: "registry".to_string(),
+                    risk_class: CapabilityRisk::Read,
+                    summary: "fixture".to_string(),
+                },
+            )
+            .expect("prepare")
+        {
+            PrepareOutcome::Execute {
+                execution_token, ..
+            } => execution_token,
+            other => panic!("expected execute, got {other:?}"),
+        };
+        // The first close cannot claim a live publisher and reports Timeout.
+        let permit = lifecycle.enter_publication(&token).expect("publication");
+        let state = CapabilityHostState {
+            cleaned: AtomicBool::new(false),
+            shutdown_entered: None,
+            cleanup_grace: Duration::from_millis(100),
+            uncooperative: None,
+            lifecycle: Arc::clone(&lifecycle),
+            capability_owner: owner.clone(),
+            filesystem: None,
+            processes: None,
+            artifacts: Arc::new(
+                ArtifactCapability::new(
+                    lifecycle.as_ref().clone(),
+                    owner.clone(),
+                    ArtifactLimits::default(),
+                )
+                .expect("artifacts"),
+            ),
+            cleanup_proof: Mutex::new(None),
+            recovery_error: Mutex::new(None),
+            open_tokens: Mutex::new(0),
+        };
+        let handle = retained_handle(state);
+        assert_eq!(
+            handle.release_capability_host(),
+            CleanupOutcome::Timeout,
+            "a live publisher must leave a retained token"
+        );
+        assert_eq!(closed_snapshot(&handle).open_tokens, 1);
+        // The publisher publishes, then the next close retries settlement and
+        // hits a durable recovery error. Failed must replace the cached
+        // Timeout instead of hiding behind it.
+        permit.published_effect(crate::capabilities::NativeEffectRecord::artifact_store(
+            crate::capabilities::NativeArtifactIdentity {
+                id: "timeout-failed-artifact".to_string(),
+                len: 3,
+                hash: "hash".to_string(),
+            },
+        ));
+        assert_eq!(
+            handle.release_capability_host(),
+            CleanupOutcome::Failed,
+            "Timeout must not mask the stronger Failed outcome"
+        );
+        assert_eq!(
+            handle.cleanup_outcome(),
+            Some(CleanupOutcome::Failed),
+            "the closed snapshot and the caller-visible outcome must agree"
+        );
+        let closed = closed_snapshot(&handle);
+        assert_eq!(closed.open_tokens, 1);
+        assert_eq!(
+            closed.recovery_error.as_deref(),
+            Some("forced recovery failure")
+        );
+        assert_eq!(
+            handle.release_capability_host(),
+            CleanupOutcome::Failed,
+            "a retained recovery failure stays failed for later observers"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn closed_snapshot(handle: &RunHandle) -> ClosedCapabilityHost {
+        match &*handle.capability_host.lock().expect("capability host lock") {
+            CapabilityHostPhase::Closed(Some(closed)) => closed.clone(),
+            _ => panic!("expected a closed capability host"),
+        }
+    }
+
+    #[test]
+    fn concurrent_closed_host_retries_are_serialized_and_keep_the_clean_snapshot() {
+        let root = std::env::temp_dir().join(format!(
+            "service-retained-concurrent-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("fixture root");
+        let owner = CapabilityOwner::new("service", "session", "concurrent").expect("owner");
+        let lifecycle = Arc::new(
+            CapabilityLifecycle::builder()
+                .owner(owner.clone())
+                .registry_identity("registry")
+                .workspace(&root)
+                .limits(LifecycleLimits {
+                    max_tool_calls: 8,
+                    max_output_bytes: 4096,
+                    max_summary_bytes: 128,
+                })
+                .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+                .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+                .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+                .durable(Arc::new(NoopDurable) as Arc<dyn DurableToolLifecycle>)
+                .approval(Arc::new(AllowAllApproval) as Arc<dyn crate::capabilities::ApprovalGate>)
+                .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+                .published_token_policy(
+                    crate::capabilities::PublishedTokenPolicy::RetainForSettlement,
+                )
+                .build()
+                .expect("lifecycle"),
+        );
+        let token = match lifecycle
+            .prepare(
+                &owner,
+                PrepareMetadata {
+                    run_id: owner.run().to_string(),
+                    call_id: "retained-concurrent".to_string(),
+                    tool_name: "fixture_tool".to_string(),
+                    argument_digest: "digest".to_string(),
+                    registry_identity: "registry".to_string(),
+                    risk_class: CapabilityRisk::Read,
+                    summary: "fixture".to_string(),
+                },
+            )
+            .expect("prepare")
+        {
+            PrepareOutcome::Execute {
+                execution_token, ..
+            } => execution_token,
+            other => panic!("expected execute, got {other:?}"),
+        };
+        let permit = lifecycle.enter_publication(&token).expect("publication");
+        let state = CapabilityHostState {
+            cleaned: AtomicBool::new(false),
+            shutdown_entered: None,
+            cleanup_grace: Duration::from_millis(100),
+            uncooperative: None,
+            lifecycle: Arc::clone(&lifecycle),
+            capability_owner: owner.clone(),
+            filesystem: None,
+            processes: None,
+            artifacts: Arc::new(
+                ArtifactCapability::new(
+                    lifecycle.as_ref().clone(),
+                    owner,
+                    ArtifactLimits::default(),
+                )
+                .expect("artifacts"),
+            ),
+            cleanup_proof: Mutex::new(None),
+            recovery_error: Mutex::new(None),
+            open_tokens: Mutex::new(0),
+        };
+        let handle = retained_handle(state);
+        assert_eq!(
+            handle.release_capability_host(),
+            CleanupOutcome::Timeout,
+            "the live publisher must leave a retained token"
+        );
+        // Count how many recovery attempts are inside `recover_open_tokens` at
+        // once. A serialized retry never overlaps another; an unserialized one
+        // lets both clones retry and overwrite each other's snapshot.
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        lifecycle.inject_recovery_entry_observer_for_test({
+            let active = Arc::clone(&active);
+            let maximum = Arc::clone(&maximum);
+            Arc::new(move || {
+                let entered = active.fetch_add(1, Ordering::SeqCst) + 1;
+                maximum.fetch_max(entered, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(150));
+                active.fetch_sub(1, Ordering::SeqCst);
+            })
+        });
+        drop(permit);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let first = {
+            let handle = Arc::clone(&handle);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                handle.release_capability_host()
+            })
+        };
+        let second = {
+            let handle = Arc::clone(&handle);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                handle.release_capability_host()
+            })
+        };
+        barrier.wait();
+        let first = first.join().expect("first retry");
+        let second = second.join().expect("second retry");
+        assert_eq!(
+            maximum.load(Ordering::SeqCst),
+            1,
+            "two retained retries must not interleave into a lost snapshot update"
+        );
+        assert_eq!(first, CleanupOutcome::Clean);
+        assert_eq!(second, CleanupOutcome::Clean);
+        assert_eq!(
+            handle.cleanup_outcome(),
+            Some(CleanupOutcome::Clean),
+            "the settled clean outcome must survive both releases"
+        );
+        assert_eq!(closed_snapshot(&handle).open_tokens, 0);
+        assert_eq!(lifecycle.open_token_count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_observer_reads_the_outcome_with_the_published_snapshot() {
+        let root = std::env::temp_dir().join(format!(
+            "service-close-observer-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("fixture root");
+        let owner = CapabilityOwner::new("service", "session", "close-observer").expect("owner");
+        let lifecycle = Arc::new(
+            CapabilityLifecycle::builder()
+                .owner(owner.clone())
+                .registry_identity("registry")
+                .workspace(&root)
+                .limits(LifecycleLimits {
+                    max_tool_calls: 8,
+                    max_output_bytes: 4096,
+                    max_summary_bytes: 128,
+                })
+                .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+                .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+                .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+                .durable(Arc::new(NoopDurable) as Arc<dyn DurableToolLifecycle>)
+                .approval(Arc::new(AllowAllApproval) as Arc<dyn crate::capabilities::ApprovalGate>)
+                .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+                .published_token_policy(
+                    crate::capabilities::PublishedTokenPolicy::RetainForSettlement,
+                )
+                .build()
+                .expect("lifecycle"),
+        );
+        let token = match lifecycle
+            .prepare(
+                &owner,
+                PrepareMetadata {
+                    run_id: owner.run().to_string(),
+                    call_id: "close-observer".to_string(),
+                    tool_name: "fixture_tool".to_string(),
+                    argument_digest: "digest".to_string(),
+                    registry_identity: "registry".to_string(),
+                    risk_class: CapabilityRisk::Read,
+                    summary: "fixture".to_string(),
+                },
+            )
+            .expect("prepare")
+        {
+            PrepareOutcome::Execute {
+                execution_token, ..
+            } => execution_token,
+            other => panic!("expected execute, got {other:?}"),
+        };
+        let permit = lifecycle.enter_publication(&token).expect("publication");
+        let state = CapabilityHostState {
+            cleaned: AtomicBool::new(false),
+            shutdown_entered: None,
+            cleanup_grace: Duration::from_millis(100),
+            uncooperative: None,
+            lifecycle: Arc::clone(&lifecycle),
+            capability_owner: owner.clone(),
+            filesystem: None,
+            processes: None,
+            artifacts: Arc::new(
+                ArtifactCapability::new(
+                    lifecycle.as_ref().clone(),
+                    owner,
+                    ArtifactLimits::default(),
+                )
+                .expect("artifacts"),
+            ),
+            cleanup_proof: Mutex::new(None),
+            recovery_error: Mutex::new(None),
+            open_tokens: Mutex::new(0),
+        };
+        let handle = retained_handle(state);
+        assert_eq!(
+            handle.release_capability_host(),
+            CleanupOutcome::Timeout,
+            "the live publisher must leave a retained token"
+        );
+
+        // Park the retrying release at the exact snapshot publication seam.
+        // A concurrent observer then reads the pair while the release is still
+        // inside the publication, not after it returned.
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let released = Arc::new((Mutex::new(false), Condvar::new()));
+        handle.set_close_publish_observer_for_test({
+            let entered = Arc::clone(&entered);
+            let released = Arc::clone(&released);
+            Arc::new(move || {
+                *entered
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+                entered.1.notify_all();
+                let mut released_flag = released
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*released_flag {
+                    released_flag = released
+                        .1
+                        .wait(released_flag)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            })
+        });
+        // The publisher retires without an effect, so the next release retries
+        // settlement and proves the token settled.
+        drop(permit);
+        let retrying = {
+            let handle = Arc::clone(&handle);
+            thread::spawn(move || handle.release_capability_host())
+        };
+        let (entered_lock, entered_cv) = &*entered;
+        let mut entered_flag = entered_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !*entered_flag {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "close publication observer was never entered"
+            );
+            entered_flag = entered_cv
+                .wait_timeout(entered_flag, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+        drop(entered_flag);
+        let snapshot = closed_snapshot(&handle);
+        assert_eq!(snapshot.open_tokens, 0, "the refreshed snapshot is settled");
+        assert_eq!(
+            handle.cleanup_outcome(),
+            Some(CleanupOutcome::Clean),
+            "the outcome must be stored with the published snapshot, not cached after it"
+        );
+        *released
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        released.1.notify_all();
+        assert_eq!(
+            retrying.join().expect("retrying release"),
+            CleanupOutcome::Clean
+        );
+        assert_eq!(handle.cleanup_outcome(), Some(CleanupOutcome::Clean));
+        assert_eq!(closed_snapshot(&handle).open_tokens, 0);
+        assert_eq!(lifecycle.open_token_count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_recovery_records_retained_ownership_for_the_later_retry() {
+        struct FailOnceDurable {
+            attempts: AtomicUsize,
+        }
+
+        impl DurableToolLifecycle for FailOnceDurable {
+            fn assert_active_run(&self, _run_id: &str) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+
+            fn prepare_parent(
+                &self,
+                _run_id: &str,
+                _call_id: &str,
+                _tool_name: &str,
+            ) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+
+            fn replay_result(
+                &self,
+                _run_id: &str,
+                _call_id: &str,
+                _tool_name: &str,
+            ) -> Result<Option<Value>, LifecycleError> {
+                Ok(None)
+            }
+
+            fn commit_started(&self, _record: &DurableStarted) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+
+            fn commit_result(
+                &self,
+                _call_id: &str,
+                result: &Value,
+            ) -> Result<Value, LifecycleError> {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(LifecycleError::ResultCommitFailed(
+                        "forced recovery failure".to_string(),
+                    ))
+                } else {
+                    Ok(result.clone())
+                }
+            }
+
+            fn interrupt(&self, _call_id: &str) -> Result<(), LifecycleError> {
+                Ok(())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "service-retained-failure-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("fixture root");
+        let owner = CapabilityOwner::new("service", "session", "retained-failure").expect("owner");
+        let lifecycle = Arc::new(
+            CapabilityLifecycle::builder()
+                .owner(owner.clone())
+                .registry_identity("registry")
+                .workspace(&root)
+                .limits(LifecycleLimits {
+                    max_tool_calls: 8,
+                    max_output_bytes: 4096,
+                    max_summary_bytes: 128,
+                })
+                .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+                .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+                .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+                .durable(Arc::new(FailOnceDurable {
+                    attempts: AtomicUsize::new(0),
+                }) as Arc<dyn DurableToolLifecycle>)
+                .approval(Arc::new(AllowAllApproval) as Arc<dyn crate::capabilities::ApprovalGate>)
+                .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+                .published_token_policy(
+                    crate::capabilities::PublishedTokenPolicy::RetainForSettlement,
+                )
+                .build()
+                .expect("lifecycle"),
+        );
+        let token = match lifecycle
+            .prepare(
+                &owner,
+                PrepareMetadata {
+                    run_id: owner.run().to_string(),
+                    call_id: "retained-failure".to_string(),
+                    tool_name: "fixture_tool".to_string(),
+                    argument_digest: "digest".to_string(),
+                    registry_identity: "registry".to_string(),
+                    risk_class: CapabilityRisk::Read,
+                    summary: "fixture".to_string(),
+                },
+            )
+            .expect("prepare")
+        {
+            PrepareOutcome::Execute {
+                execution_token, ..
+            } => execution_token,
+            other => panic!("expected execute, got {other:?}"),
+        };
+        lifecycle
+            .enter_publication(&token)
+            .expect("publication")
+            .published_effect(crate::capabilities::NativeEffectRecord::artifact_store(
+                crate::capabilities::NativeArtifactIdentity {
+                    id: "retained-failure-artifact".to_string(),
+                    len: 3,
+                    hash: "hash".to_string(),
+                },
+            ));
+        let state = CapabilityHostState {
+            cleaned: AtomicBool::new(false),
+            shutdown_entered: None,
+            cleanup_grace: Duration::from_millis(100),
+            uncooperative: None,
+            lifecycle: Arc::clone(&lifecycle),
+            capability_owner: owner.clone(),
+            filesystem: None,
+            processes: None,
+            artifacts: Arc::new(
+                ArtifactCapability::new(
+                    lifecycle.as_ref().clone(),
+                    owner,
+                    ArtifactLimits::default(),
+                )
+                .expect("artifacts"),
+            ),
+            cleanup_proof: Mutex::new(None),
+            recovery_error: Mutex::new(None),
+            open_tokens: Mutex::new(0),
+        };
+        let handle = retained_handle(state);
+        assert_eq!(
+            handle.release_capability_host(),
+            CleanupOutcome::Failed,
+            "a failed recovery must never be reported as a silent clean close"
+        );
+        let closed = closed_snapshot(&handle);
+        assert_eq!(
+            closed.open_tokens, 1,
+            "the failed recovery must record the token it retained"
+        );
+        assert_eq!(
+            closed.recovery_error.as_deref(),
+            Some("forced recovery failure"),
+            "the stop error must be retained instead of discarded"
+        );
+        assert_eq!(lifecycle.open_token_count(), 1);
+        // The later release retries the recorded ownership and settles it, but
+        // the close still reports the retained failure from 1618b58.
+        assert_eq!(
+            handle.release_capability_host(),
+            CleanupOutcome::Failed,
+            "a repeated close must keep the failed recovery outcome"
+        );
+        assert_eq!(
+            lifecycle.open_token_count(),
+            0,
+            "the retry must settle the ownership recorded by the failed close"
+        );
+        let closed = closed_snapshot(&handle);
+        assert_eq!(closed.open_tokens, 0);
+        assert_eq!(
+            closed.recovery_error.as_deref(),
+            Some("forced recovery failure"),
+            "the retained error string must survive the successful retry"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn withheld_process_reap_proof_is_never_reported_clean() {
+        let root = std::env::temp_dir().join(format!(
+            "service-cleanup-proof-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("fixture root");
+        let owner = CapabilityOwner::new("service", "session", "run").expect("owner");
+        let lifecycle = Arc::new(
+            CapabilityLifecycle::builder()
+                .owner(owner.clone())
+                .registry_identity("registry")
+                .workspace(&root)
+                .limits(LifecycleLimits {
+                    max_tool_calls: 8,
+                    max_output_bytes: 4096,
+                    max_summary_bytes: 128,
+                })
+                .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
+                .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
+                .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
+                .durable(Arc::new(NoopDurable) as Arc<dyn DurableToolLifecycle>)
+                .approval(Arc::new(AllowAllApproval) as Arc<dyn crate::capabilities::ApprovalGate>)
+                .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
+                .build()
+                .expect("lifecycle"),
+        );
+        let processes = Arc::new(
+            ProcessCapability::new_with_table_limits(
+                lifecycle.as_ref().clone(),
+                owner.clone(),
+                ProcessLimits::default(),
+                ProcessTableLimits::new(2, 2, Duration::from_millis(150)).expect("table limits"),
+            )
+            .expect("processes"),
+        );
+        let token = match lifecycle
+            .prepare(
+                &owner,
+                PrepareMetadata {
+                    run_id: owner.run().to_string(),
+                    call_id: "service-cleanup".to_string(),
+                    tool_name: "fixture_tool".to_string(),
+                    argument_digest: "digest".to_string(),
+                    registry_identity: "registry".to_string(),
+                    risk_class: CapabilityRisk::Execute,
+                    summary: "fixture".to_string(),
+                },
+            )
+            .expect("prepare")
+        {
+            PrepareOutcome::Execute {
+                execution_token, ..
+            } => execution_token,
+            other => panic!("expected execute, got {other:?}"),
+        };
+        processes
+            .spawn(
+                &token,
+                &["/bin/sleep".to_string(), "30".to_string()],
+                "",
+                &[],
+                ProcessLimits {
+                    timeout_ms: 10_000,
+                    close_after_initial: false,
+                    ..ProcessLimits::default()
+                },
+            )
+            .expect("spawn live child");
+        processes.withhold_cleanup_proof_for_test();
+
+        let first_cleanup = state(
+            &root,
+            Arc::clone(&processes),
+            Arc::clone(&lifecycle),
+            owner.clone(),
+            Duration::from_millis(150),
+        );
+        let started = Instant::now();
+        assert_eq!(
+            first_cleanup.shutdown_with_grace(Duration::from_millis(150)),
+            CleanupOutcome::Timeout,
+            "an unproven reap must never be reported clean"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1_200),
+            "legacy cleanup must stay tied to the configured cutoff: {elapsed:?}"
+        );
+        assert_eq!(
+            processes.table_len(),
+            1,
+            "a timed-out cleanup must retain process ownership"
+        );
+        assert_eq!(
+            first_cleanup.shutdown_with_grace(Duration::from_millis(150)),
+            CleanupOutcome::Timeout,
+            "a repeated cleanup must keep the typed timeout"
+        );
+
+        processes.allow_cleanup_proof_for_test();
+        let retry = state(
+            &root,
+            Arc::clone(&processes),
+            lifecycle,
+            owner,
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            retry.shutdown_with_grace(Duration::from_secs(1)),
+            CleanupOutcome::Clean
+        );
+        assert_eq!(
+            processes.table_len(),
+            0,
+            "a proved reap may retire the table"
+        );
+        drop(retry);
+        drop(first_cleanup);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

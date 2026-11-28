@@ -9,8 +9,6 @@
 //! Listing streams `readdir` with a skip cursor, page limit, and one-entry
 //! lookahead. Non-Unix targets fail closed.
 
-use std::path::Path;
-
 use super::types::CapabilityError;
 use super::vm_io::ConfinedFsRoot;
 
@@ -45,20 +43,6 @@ pub(crate) struct ListPage {
 }
 
 impl FrozenDir {
-    /// Opens and retains `path` as a directory descriptor. The path is not
-    /// reopened for later reads.
-    pub(crate) fn open(path: &Path) -> Result<Self, CapabilityError> {
-        #[cfg(unix)]
-        {
-            unix::open_root(path)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            Err(unsupported())
-        }
-    }
-
     /// Duplicates the already-retained directory descriptor without reopening
     /// its display path.
     pub(crate) fn adopt(root: &ConfinedFsRoot) -> Result<Self, CapabilityError> {
@@ -194,9 +178,8 @@ mod unix {
         mem::MaybeUninit,
         os::{
             fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-            unix::{ffi::OsStrExt, fs::FileExt},
+            unix::fs::FileExt,
         },
-        path::Path,
     };
 
     use super::{
@@ -204,23 +187,6 @@ mod unix {
         validate_dir_path, validate_file_path,
     };
     use crate::capabilities::types::CapabilityError;
-
-    pub(super) fn open_root(path: &Path) -> Result<FrozenDir, CapabilityError> {
-        let c_path = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| path_denied("workspace path contains a NUL byte"))?;
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-        if fd < 0 {
-            return Err(map_io("fs::root", io::Error::last_os_error()));
-        }
-        Ok(FrozenDir {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        })
-    }
 
     pub(super) fn read_range(
         root: &FrozenDir,

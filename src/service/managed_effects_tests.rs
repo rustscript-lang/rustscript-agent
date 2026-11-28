@@ -2562,7 +2562,8 @@ async fn guard_contract_471_r467_1_stateless_absent_or_mismatched_proof_refuses_
             coding_system_prompt: std::sync::Arc::from(""),
             occupancy: std::sync::atomic::AtomicBool::new(false),
             restore_worker_started: None,
-            cleanup_outcome: std::sync::Mutex::new(None),
+            close_publish_observer: std::sync::Mutex::new(None),
+            capability_stop_error: std::sync::Mutex::new(None),
             pinned_tool: pinned,
             native_disposition: disposition,
         }
@@ -5082,7 +5083,7 @@ pub fn run(context: map) -> map {
             assert_eq!(
                 service
                     .handle(run_id)
-                    .and_then(|handle| { *handle.cleanup_outcome.lock().unwrap() }),
+                    .and_then(|handle| { handle.cleanup_outcome() }),
                 Some(crate::CleanupOutcome::Clean),
                 "run {run_id} must retain a Clean capability-host cleanup outcome"
             );
@@ -5374,7 +5375,7 @@ pub fn run(context: map) -> map {
         let cleanup_facts = failing_run_id.as_ref().map(|run_id| LeafCleanupFacts {
             cleanup_outcome: service
                 .handle(run_id)
-                .and_then(|handle| *handle.cleanup_outcome.lock().unwrap()),
+                .and_then(|handle| handle.cleanup_outcome()),
             host_closed: service.capability_host_closed(run_id),
             host_retained: service.capability_host_retained(run_id),
             process_owners: service.process_owner_count(run_id),
@@ -5894,7 +5895,7 @@ pub fn run(context: map) -> map {
         let cleanup_facts = (
             service
                 .handle(&run.run_id)
-                .and_then(|handle| *handle.cleanup_outcome.lock().unwrap()),
+                .and_then(|handle| handle.cleanup_outcome()),
             service.capability_host_closed(&run.run_id),
             service.capability_host_retained(&run.run_id),
             service.process_owner_count(&run.run_id),
@@ -6684,7 +6685,8 @@ async fn guard_contract_519_mismatched_memory_proof_refuses_receipt() {
         coding_system_prompt: std::sync::Arc::from(""),
         occupancy: std::sync::atomic::AtomicBool::new(false),
         restore_worker_started: None,
-        cleanup_outcome: std::sync::Mutex::new(None),
+        close_publish_observer: std::sync::Mutex::new(None),
+        capability_stop_error: std::sync::Mutex::new(None),
         pinned_tool: Some(pin_zero),
         native_disposition: Some(proof_one),
     };
@@ -6832,7 +6834,8 @@ async fn guard_contract_521_seal_after_eviction_leaves_no_orphan_proof() {
         coding_system_prompt: std::sync::Arc::from(""),
         occupancy: std::sync::atomic::AtomicBool::new(false),
         restore_worker_started: None,
-        cleanup_outcome: std::sync::Mutex::new(None),
+        close_publish_observer: std::sync::Mutex::new(None),
+        capability_stop_error: std::sync::Mutex::new(None),
         pinned_tool: Some(real_pin.clone()),
         native_disposition: Some(real_disposition.clone()),
     };
@@ -6890,7 +6893,8 @@ async fn guard_contract_521_seal_after_eviction_leaves_no_orphan_proof() {
         coding_system_prompt: std::sync::Arc::from(""),
         occupancy: std::sync::atomic::AtomicBool::new(false),
         restore_worker_started: None,
-        cleanup_outcome: std::sync::Mutex::new(None),
+        close_publish_observer: std::sync::Mutex::new(None),
+        capability_stop_error: std::sync::Mutex::new(None),
         pinned_tool: Some(real_pin),
         native_disposition: Some(real_disposition),
     };

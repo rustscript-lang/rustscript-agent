@@ -8,16 +8,20 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::capabilities::vm_io::confined_fs::ConfinedPublication;
 use crate::capabilities::vm_io::{
     ConfinedFileType, ConfinedFsError, ConfinedFsErrorKind, ConfinedFsLimits, ConfinedFsRoot,
-    ConfinedMetadata, ConfinedPublicationState, MAX_COMPONENT_BYTES, MAX_ENUM_ENTRIES,
-    MAX_READ_BYTES, MAX_WRITE_BYTES,
+    ConfinedMetadata, ConfinedObservedIdentity, ConfinedPublicationState, MAX_COMPONENT_BYTES,
+    MAX_ENUM_ENTRIES, MAX_READ_BYTES, MAX_WRITE_BYTES,
 };
 
 use super::{
     confined_io::FrozenDir,
     hash::content_hash,
-    lifecycle::CapabilityLifecycle,
+    lifecycle::{
+        CapabilityLifecycle, NativeEffectRecord, NativeIndeterminateEvidence,
+        NativeObservedFileType, NativeObservedIdentity, NativeWriteOutcome,
+    },
     types::{CapabilityError, CapabilityOwner, CapabilityRisk, TokenClaims},
 };
 
@@ -83,6 +87,8 @@ pub struct FsWrite {
 
 type BeforeWriteHook = Arc<dyn Fn(&str, &[u8]) -> Result<(), CapabilityError> + Send + Sync>;
 type AfterPublishHook = Arc<dyn Fn(&str, &[u8]) -> bool + Send + Sync>;
+type BeforePublishHook = Arc<dyn Fn() + Send + Sync>;
+type DuringStagingHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Confined filesystem capability bound to one lifecycle owner.
 #[derive(Clone)]
@@ -96,6 +102,8 @@ pub struct FilesystemCapability {
     managed: Option<std::sync::Weak<crate::effects::broker::ManagedCallContext>>,
     cas_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     before_write: Arc<Mutex<Option<BeforeWriteHook>>>,
+    before_publish: Arc<Mutex<Option<BeforePublishHook>>>,
+    during_staging: Arc<Mutex<Option<DuringStagingHook>>>,
     after_publish: Arc<Mutex<Option<AfterPublishHook>>>,
 }
 
@@ -126,7 +134,10 @@ impl FilesystemCapability {
             },
         )
         .map_err(map_fs_error)?;
-        let frozen = FrozenDir::open(lifecycle.workspace())?;
+        // Adopt the one retained root descriptor. Opening the workspace path a
+        // second time here would leave a reachable construction-time race
+        // where a replaced path could give reads and writes different trees.
+        let frozen = FrozenDir::adopt(&root)?;
         Ok(Self {
             lifecycle,
             owner,
@@ -137,6 +148,8 @@ impl FilesystemCapability {
             managed: None,
             cas_locks: Arc::new(Mutex::new(HashMap::new())),
             before_write: Arc::new(Mutex::new(None)),
+            before_publish: Arc::new(Mutex::new(None)),
+            during_staging: Arc::new(Mutex::new(None)),
             after_publish: Arc::new(Mutex::new(None)),
         })
     }
@@ -181,6 +194,51 @@ impl FilesystemCapability {
             managed: None,
             cas_locks: Arc::new(Mutex::new(HashMap::new())),
             before_write: Arc::new(Mutex::new(None)),
+            before_publish: Arc::new(Mutex::new(None)),
+            during_staging: Arc::new(Mutex::new(None)),
+            after_publish: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Constructs a filesystem capability from one already-admitted retained
+    /// workspace root. The root descriptor is adopted, never reopened from a
+    /// path string, so a sibling capability built from the same root cannot
+    /// observe a different directory identity.
+    pub(crate) fn new_with_root(
+        lifecycle: CapabilityLifecycle,
+        owner: CapabilityOwner,
+        limits: FilesystemLimits,
+        root: &Arc<ConfinedFsRoot>,
+    ) -> Result<Self, CapabilityError> {
+        if limits.max_read_bytes == 0 || limits.max_write_bytes == 0 || limits.max_list_entries == 0
+        {
+            return Err(CapabilityError::new(
+                "invalid_configuration",
+                "filesystem limits must be positive",
+            ));
+        }
+        let root = root
+            .adopt(ConfinedFsLimits {
+                max_read_bytes: MAX_READ_BYTES,
+                max_write_bytes: limits.max_write_bytes.min(MAX_WRITE_BYTES),
+                max_entries: MAX_ENUM_ENTRIES,
+                max_entry_name_bytes: MAX_COMPONENT_BYTES,
+                max_temp_attempts: 32,
+            })
+            .map_err(map_fs_error)?;
+        let frozen = FrozenDir::adopt(&root)?;
+        Ok(Self {
+            lifecycle,
+            owner,
+            limits,
+            root: Arc::new(root),
+            frozen: Arc::new(frozen),
+            workspace: None,
+            managed: None,
+            cas_locks: Arc::new(Mutex::new(HashMap::new())),
+            before_write: Arc::new(Mutex::new(None)),
+            before_publish: Arc::new(Mutex::new(None)),
+            during_staging: Arc::new(Mutex::new(None)),
             after_publish: Arc::new(Mutex::new(None)),
         })
     }
@@ -208,6 +266,31 @@ impl FilesystemCapability {
     pub fn inject_before_write(&self, hook: BeforeWriteHook) {
         *self
             .before_write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    /// Installs a production-neutral hook that runs inside the per-call
+    /// publication fence, immediately before the atomic rename.
+    ///
+    /// The hook is the deterministic test seam for the publication boundary:
+    /// a cancellation requested while it blocks is classified as losing to an
+    /// already-started publication, and the rename that follows still settles.
+    pub fn inject_before_publish(&self, hook: BeforePublishHook) {
+        *self
+            .before_publish
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    /// Installs a production-neutral staging hook for tests.
+    ///
+    /// The hook runs once the confined temporary content is written and
+    /// flushed, before synchronization and the publication boundary. It is
+    /// tool-name-agnostic and never changes production behavior.
+    pub fn inject_during_staging(&self, hook: DuringStagingHook) {
+        *self
+            .during_staging
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
     }
@@ -406,20 +489,90 @@ impl FilesystemCapability {
         if expected_hash != "*" {
             self.validate_expected_hash(path, expected_hash)?;
         }
+        // The per-call publication fence is entered inside the confined write,
+        // after staging and every fallible pre-publication check, immediately
+        // before the destination entry is created. A cancellation that arrives
+        // while the temporary is still being prepared therefore refuses the
+        // rename instead of being recorded against an effect that never
+        // existed.
+        let permit_slot: Arc<Mutex<Option<crate::capabilities::PublicationPermit>>> =
+            Arc::new(Mutex::new(None));
+        let refusal: Arc<Mutex<Option<CapabilityError>>> = Arc::new(Mutex::new(None));
+        let before_publish_hook = self
+            .before_publish
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        #[allow(clippy::result_large_err)]
+        let boundary = {
+            let lifecycle = self.lifecycle.clone();
+            let token = token.to_string();
+            let slot = Arc::clone(&permit_slot);
+            let refusal = Arc::clone(&refusal);
+            Some(Box::new(move || match lifecycle.enter_publication(&token) {
+                Ok(permit) => {
+                    if let Some(hook) = &before_publish_hook {
+                        hook();
+                    }
+                    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(permit);
+                    Ok(())
+                }
+                Err(error) => {
+                    *refusal
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(CapabilityError::from(error));
+                    Err(publication_refused_error())
+                }
+            })
+                as Box<dyn FnMut() -> Result<(), ConfinedFsError> + Send>)
+        };
         let publication = if let Some(managed) = &self.managed {
             let call = managed.upgrade().ok_or_else(|| {
                 CapabilityError::new("managed_call_unavailable", "managed call unavailable")
             })?;
             call.accounted_write(token, path, bytes, || {
-                self.root.write_file(path, bytes).map_err(Box::new)
+                self.write_confined(path, bytes, boundary).map_err(Box::new)
             })?
         } else {
-            self.root.write_file(path, bytes).map_err(Box::new)
+            self.write_confined(path, bytes, boundary).map_err(Box::new)
         };
+        if let Some(refusal) = refusal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            return Err(refusal);
+        }
+        let permit = permit_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         match publication {
             Ok(publication) => {
                 if self.after_publish_forces_indeterminate(path, bytes) {
+                    if let Some(permit) = permit {
+                        permit.published_effect(NativeEffectRecord::atomic_write_indeterminate(
+                            Some(write_outcome(
+                                bytes,
+                                publication.is_durable(),
+                                publication.staging_cleaned(),
+                            )),
+                            NativeIndeterminateEvidence {
+                                destination: None,
+                                staging: None,
+                                temp_completed: true,
+                            },
+                        ));
+                    }
                     return Err(publication_indeterminate_error());
+                }
+                if let Some(permit) = permit {
+                    permit.published_effect(NativeEffectRecord::atomic_write(write_outcome(
+                        bytes,
+                        publication.is_durable(),
+                        publication.staging_cleaned(),
+                    )));
                 }
                 Ok(FsWrite {
                     hash: content_hash(bytes),
@@ -434,7 +587,26 @@ impl FilesystemCapability {
                     staging_cleaned,
                 } => {
                     if self.after_publish_forces_indeterminate(path, bytes) {
+                        if let Some(permit) = permit {
+                            permit.published_effect(
+                                NativeEffectRecord::atomic_write_indeterminate(
+                                    Some(write_outcome(bytes, durable, staging_cleaned)),
+                                    NativeIndeterminateEvidence {
+                                        destination: None,
+                                        staging: None,
+                                        temp_completed: true,
+                                    },
+                                ),
+                            );
+                        }
                         return Err(publication_indeterminate_error());
+                    }
+                    if let Some(permit) = permit {
+                        permit.published_effect(NativeEffectRecord::atomic_write(write_outcome(
+                            bytes,
+                            durable,
+                            staging_cleaned,
+                        )));
                     }
                     Ok(FsWrite {
                         hash: content_hash(bytes),
@@ -443,12 +615,71 @@ impl FilesystemCapability {
                         staging_cleaned,
                     })
                 }
-                ConfinedPublicationState::Indeterminate { .. } => {
+                ConfinedPublicationState::Indeterminate {
+                    destination,
+                    staging,
+                } => {
+                    // The rename succeeded but its post-rename readback could
+                    // not classify the destination. This is an explicit
+                    // failed/indeterminate outcome, never an unpublished
+                    // failure that a later cancellation could roll back.
+                    if let Some(permit) = permit {
+                        permit.published_effect(NativeEffectRecord::atomic_write_indeterminate(
+                            Some(write_outcome(bytes, false, false)),
+                            NativeIndeterminateEvidence {
+                                destination: destination.map(native_observed_identity),
+                                staging: staging.map(native_observed_identity),
+                                temp_completed: true,
+                            },
+                        ));
+                    }
                     Err(publication_indeterminate_error())
+                }
+                ConfinedPublicationState::RestoredAfterExchange {
+                    destination,
+                    staging,
+                } => {
+                    // A successful exchange was followed by a proven reverse
+                    // exchange that restored the destination directory. The
+                    // net effect did not publish, but the irreversible
+                    // exchange did cross the fence and is recorded as an
+                    // explicit failed outcome instead of a NotPublished path.
+                    if let Some(permit) = permit {
+                        permit.published_effect(NativeEffectRecord::atomic_write_restored(
+                            write_outcome(bytes, false, false),
+                            NativeIndeterminateEvidence {
+                                destination: destination.map(native_observed_identity),
+                                staging: staging.map(native_observed_identity),
+                                temp_completed: true,
+                            },
+                        ));
+                    }
+                    Err(publication_restored_error())
                 }
                 ConfinedPublicationState::NotPublished => Err(map_fs_error(*error)),
             },
         }
+    }
+
+    /// Runs one confined atomic write with the optional staging observation
+    /// point and publication boundary. Both hooks are production-neutral: only
+    /// a caller that installed a test barrier observes them.
+    #[allow(clippy::result_large_err)]
+    fn write_confined(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        before_publish: Option<Box<dyn FnMut() -> Result<(), ConfinedFsError> + Send>>,
+    ) -> Result<ConfinedPublication, ConfinedFsError> {
+        let staging = self
+            .during_staging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let during_staging =
+            staging.map(|hook| Box::new(move || hook()) as Box<dyn FnMut() + Send>);
+        self.root
+            .write_file_with_hooks(path, bytes, during_staging, before_publish)
     }
 
     fn validate_expected_hash(
@@ -582,6 +813,44 @@ fn publication_indeterminate_error() -> CapabilityError {
     )
 }
 
+fn publication_restored_error() -> CapabilityError {
+    CapabilityError::new(
+        "publication_restored",
+        "write publication was restored after an exchange",
+    )
+}
+
+/// Complete typed write identity recorded inside the publication fence.
+fn write_outcome(bytes: &[u8], durable: bool, staging_cleaned: bool) -> NativeWriteOutcome {
+    NativeWriteOutcome {
+        len: bytes.len(),
+        hash: content_hash(bytes),
+        durable,
+        staging_cleaned,
+    }
+}
+
+fn native_observed_identity(identity: ConfinedObservedIdentity) -> NativeObservedIdentity {
+    NativeObservedIdentity {
+        file_type: match identity.file_type() {
+            ConfinedFileType::File => NativeObservedFileType::File,
+            ConfinedFileType::Directory => NativeObservedFileType::Directory,
+            ConfinedFileType::Symlink => NativeObservedFileType::Symlink,
+            ConfinedFileType::Other => NativeObservedFileType::Other,
+        },
+        device: identity.device(),
+        inode: identity.inode(),
+    }
+}
+
+/// Sentinel returned by the confined writer when the capability's publication
+/// boundary refused the effect. The capability replaces it with the precise
+/// typed refusal (`cancelled`, `deadline_elapsed`, ...) it recorded before
+/// returning to the caller.
+fn publication_refused_error() -> ConfinedFsError {
+    ConfinedFsError::publication_refused()
+}
+
 fn bounded_identity(offset: u64, window_len: usize, file_len: u64) -> String {
     format!("range:{offset}:{window_len}:{file_len}")
 }
@@ -625,3 +894,7 @@ fn map_fs_error(error: ConfinedFsError) -> CapabilityError {
     };
     CapabilityError::new(code, error.message())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "filesystem_ledger_tests.rs"]
+mod filesystem_ledger_tests;

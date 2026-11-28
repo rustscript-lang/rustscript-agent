@@ -1,4 +1,8 @@
 //! Pipe and process-group helpers used by the vendored bounded-process backend.
+//!
+//! Process-group signalling lives in `bounded_process` itself: every numeric
+//! group signal must pass the shared ownership check, so there is deliberately
+//! no helper here that could bypass it.
 
 #[cfg(unix)]
 pub(super) fn set_pipe_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
@@ -24,18 +28,4 @@ pub(super) fn set_pipe_nonblocking(
         std::io::ErrorKind::Unsupported,
         "Windows child pipes require cancellable I/O rather than PIPE_NOWAIT",
     ))
-}
-
-#[cfg(unix)]
-pub(crate) fn terminate_process_group(process_id: u32) {
-    if let Ok(pid) = libc::pid_t::try_from(process_id) {
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn terminate_process_group(process_id: u32) {
-    let _ = process_id;
 }

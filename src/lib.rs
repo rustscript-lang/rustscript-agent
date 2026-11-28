@@ -19,6 +19,7 @@ pub mod events;
 pub mod gateway;
 #[cfg(any(test, feature = "config-fixture"))]
 mod host_opaque;
+pub mod mcp;
 pub mod metrics;
 pub mod plugins;
 pub mod prompt;
@@ -77,10 +78,10 @@ pub use registry::{
 };
 pub use runtime::cancellation::{CancellationReason, CancellationToken};
 pub use runtime::rss_runner::{
-    AgentConfig, AgentError, AgentRunner, MAX_AGENT_SOURCE_BYTES, RUN_EPOCH_CHECK_INTERVAL,
-    RUN_EPOCH_DEADLINE_TICKS, Result, RunCancellation, RunDeliveryError, RunError, RunEventSink,
-    RunnerPrepareFault, bundled_agent_main_path, bundled_tool_entries, bundled_tool_registry,
-    set_after_snapshot_hook,
+    AgentConfig, AgentError, AgentRunner, MAX_AGENT_SOURCE_BYTES, ProviderMode,
+    RUN_EPOCH_CHECK_INTERVAL, RUN_EPOCH_DEADLINE_TICKS, Result, RunCancellation, RunDeliveryError,
+    RunError, RunEventSink, RunnerPrepareFault, bundled_agent_main_path, bundled_tool_entries,
+    bundled_tool_registry, set_after_snapshot_hook,
 };
 pub use runtime::{
     AgentHostBridges, AgentProviderHost, ControlCheckHook, ScriptedProvider, agent_host_catalog,

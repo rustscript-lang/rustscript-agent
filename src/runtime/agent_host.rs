@@ -691,6 +691,8 @@ pub trait AgentProviderHost: Send + Sync {
 }
 
 pub type ControlCheckHook = Arc<dyn Fn(&RunCancellation) + Send + Sync>;
+/// Test-only observation point invoked after a successful durable tool commit.
+pub type CommitObserver = Arc<dyn Fn(&str) + Send + Sync>;
 pub type AuthHostFactory =
     Arc<dyn Fn(RunCancellation) -> std::result::Result<AuthHost, String> + Send + Sync>;
 
@@ -1756,6 +1758,10 @@ pub struct AgentHostBridges {
     /// Optional test hook invoked from `agent::control_check` before reading
     /// cancellation/deadline. Production callers leave this unset.
     pub control_hook: Option<ControlCheckHook>,
+    /// Optional test observation point invoked after a successful durable
+    /// `tool_commit` and before the guest receives the commit envelope.
+    /// Production callers leave this unset.
+    pub commit_observer: Option<CommitObserver>,
     /// Callable program retained for this run. Absent until admission pins one.
     pub pinned_tool: Option<PinnedToolProgram>,
     /// Set only by a Native host that is explicitly stateless. A missing pin
@@ -2241,6 +2247,7 @@ pub struct AgentHostState {
     pub artifacts: Option<Arc<ArtifactCapability>>,
     pub(crate) leases: Arc<Mutex<HashMap<String, ExecutionLease>>>,
     pub(crate) control_hook: Option<ControlCheckHook>,
+    pub(crate) commit_observer: Option<CommitObserver>,
     pub(crate) pinned_tool: Option<PinnedToolProgram>,
     pub(crate) allow_stateless_pin: bool,
     pub(crate) expected_call: Option<ExpectedCallGrant>,
@@ -2447,6 +2454,12 @@ impl AgentHostState {
             .map(|grant| grant.outcome.lock().unwrap_or_else(|p| p.into_inner()));
         if envelope.get("ok") == Some(&JsonValue::Bool(true))
             && envelope.get("kind") == Some(&JsonValue::String("execute".to_string()))
+            // A lifecycle that owns authoritative settlement (the standalone
+            // MCP executor) must not receive a host-state abort lease: a
+            // per-run drop would otherwise interrupt a published effect before
+            // its guard commits the canonical receipt. Managed/gateway
+            // lifecycles keep their existing RAII abort semantics.
+            && !lifecycle.defers_lease_abort()
             && let Some(token) = envelope.get("execution_token").and_then(JsonValue::as_str)
             && let Ok(lease) = lifecycle.lease(token)
         {
@@ -2752,6 +2765,7 @@ impl AgentHostState {
             processes: None,
             artifacts: None,
             control_hook: None,
+            commit_observer: None,
             pinned_tool: None,
             allow_stateless_pin: false,
         };
@@ -3258,6 +3272,7 @@ impl AgentHostState {
             processes: self.processes.clone(),
             artifacts: self.artifacts.clone(),
             control_hook: self.control_hook.clone(),
+            commit_observer: None,
             pinned_tool: None,
             allow_stateless_pin: false,
         };
@@ -5227,6 +5242,14 @@ fn tool_commit_adapter(vm: &mut Vm, args: &[Value]) -> VmResult<CallOutcome> {
         Ok(result) => state.capability_commit_value(&token, &json_to_vm_value(&result)),
         Err(error) => error,
     };
+    // Test-only observation point: the durable commit already happened, but the
+    // guest has not yet received the commit envelope.
+    if envelope.get("ok") == Some(&JsonValue::Bool(true))
+        && envelope.get("kind").and_then(JsonValue::as_str) == Some("committed")
+        && let Some(observer) = &state.commit_observer
+    {
+        observer(&token);
+    }
     return_declared(
         vm,
         &super::host_types::AgentToolEnvelope::host_type_schema(),
@@ -6726,6 +6749,7 @@ pub fn b1_send(
             artifacts: None,
             leases: Arc::new(Mutex::new(HashMap::new())),
             control_hook: None,
+            commit_observer: None,
             pinned_tool: None,
             allow_stateless_pin: false,
             expected_call: None,
@@ -7556,6 +7580,7 @@ pub fn run() -> map {
             artifacts: None,
             leases: Arc::new(Mutex::new(HashMap::new())),
             control_hook: None,
+            commit_observer: None,
             pinned_tool: None,
             allow_stateless_pin: false,
             expected_call: None,
@@ -7713,6 +7738,7 @@ mod guardian_real_entry_tests {
             artifacts: None,
             leases: Arc::new(Mutex::new(HashMap::new())),
             control_hook: None,
+            commit_observer: None,
             pinned_tool: None,
             allow_stateless_pin: false,
             expected_call: None,

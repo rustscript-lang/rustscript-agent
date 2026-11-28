@@ -167,6 +167,10 @@ pub enum LifecycleError {
     StartedCommitFailed(String),
     ResultCommitFailed(String),
     ResultTooLarge,
+    /// A guest `tool_commit` was refused because a publisher still owns the
+    /// call. The token stays open; the owner settles the native receipt once
+    /// the publisher finishes.
+    CommitRetained,
     Interrupted,
     RegistryMismatch,
     InvalidMetadata(String),
@@ -191,6 +195,7 @@ impl LifecycleError {
             Self::StartedCommitFailed(_) => "started_commit_failed",
             Self::ResultCommitFailed(_) => "result_commit_failed",
             Self::ResultTooLarge => "result_too_large",
+            Self::CommitRetained => "commit_retained",
             Self::Interrupted => "interrupted",
             Self::RegistryMismatch => "registry_mismatch",
             Self::InvalidMetadata(_) => "invalid_metadata",
@@ -223,6 +228,9 @@ impl LifecycleError {
                 message.clone()
             }
             Self::ResultTooLarge => "tool result exceeds output budget".to_string(),
+            Self::CommitRetained => {
+                "guest commit retained until the in-flight publisher settles".to_string()
+            }
             Self::Interrupted => "execution was interrupted".to_string(),
             Self::RegistryMismatch => {
                 "registry identity does not match frozen snapshot".to_string()

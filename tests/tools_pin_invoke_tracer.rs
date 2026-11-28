@@ -426,6 +426,7 @@ fn pinned_read_file_bytes_stay_on_program_a_after_activation_of_b() {
         processes: None,
         artifacts: None,
         control_hook: None,
+        commit_observer: None,
         pinned_tool: Some(pinned.program_handle()),
         allow_stateless_pin: false,
     };
@@ -636,6 +637,7 @@ fn pinned_handle_rejects_other_owner_without_started_effect() {
         processes: None,
         artifacts: None,
         control_hook: None,
+        commit_observer: None,
         pinned_tool: Some(pinned.program_handle()),
         allow_stateless_pin: false,
     };
@@ -692,6 +694,7 @@ fn pinned_handle_rejects_other_owner_without_started_effect() {
         processes: None,
         artifacts: None,
         control_hook: None,
+        commit_observer: None,
         pinned_tool: Some(pinned.program_handle()),
         allow_stateless_pin: false,
     };
@@ -1235,6 +1238,7 @@ fn invoke_pinned_text(
         processes: None,
         artifacts: None,
         control_hook: None,
+        commit_observer: None,
         pinned_tool: Some(pinned.program_handle()),
         allow_stateless_pin: false,
     };
@@ -1904,6 +1908,7 @@ impl NativeCase {
             processes: None,
             artifacts: None,
             control_hook: None,
+            commit_observer: None,
             pinned_tool: Some(self.pinned.program_handle()),
             allow_stateless_pin: false,
         };
@@ -1987,6 +1992,7 @@ impl NativeCase {
             processes: None,
             artifacts: None,
             control_hook: None,
+            commit_observer: None,
             pinned_tool: Some(self.pinned.program_handle()),
             allow_stateless_pin: false,
         };
@@ -2475,6 +2481,7 @@ fn phase_a_native_guard_honors_elapsed_original_deadline() {
         processes: None,
         artifacts: None,
         control_hook: None,
+        commit_observer: None,
         pinned_tool: Some(pinned.program_handle()),
         allow_stateless_pin: false,
     };

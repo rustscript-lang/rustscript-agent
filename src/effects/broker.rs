@@ -5516,7 +5516,9 @@ impl ManagedCallContext {
             .swap(false, Ordering::SeqCst)
         {
             let process_owner = Arc::clone(&processes);
-            processes.set_after_os_spawn_hook(Arc::new(move || process_owner.shutdown_all()));
+            processes.set_after_os_spawn_hook(Arc::new(move || {
+                let _ = process_owner.shutdown_all();
+            }));
         }
         binding.check()?;
         #[cfg(test)]

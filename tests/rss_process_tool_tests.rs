@@ -1739,6 +1739,35 @@ fn overflow_tiny_threshold_matches_native() {
 }
 
 #[test]
+fn overlapping_output_cap_keeps_the_full_receipt_bound_at_512_bytes() {
+    let fixture = Fixture::new("cap-512");
+    let mut config = fixture.config();
+    config.max_stream_bytes = 256;
+    config.max_output_bytes = 512;
+    let run = rss_terminal(
+        &fixture,
+        &config,
+        json!({"argv": ["/usr/bin/printf", "%s", "x".repeat(4000)]}),
+    );
+    assert_canonical_envelope(&run.result);
+    let encoded = serde_json::to_vec(&run.result).expect("serialize 512-byte receipt");
+    assert!(
+        encoded.len() <= 512,
+        "the canonical receipt must fit the configured cap ({} bytes): {}",
+        encoded.len(),
+        run.result
+    );
+    assert_eq!(run.result["data"]["status"], json!("exited"));
+    assert_eq!(run.result["data"]["exit_code"], json!(0));
+    assert_eq!(
+        run.result["artifacts"].as_array().map(Vec::len),
+        Some(1),
+        "the overflow artifact identity must survive at 512 bytes: {}",
+        run.result
+    );
+}
+
+#[test]
 fn bounded_process_consumers_preserve_payload_canonical_result_and_quota_fallback() {
     for background in [false, true] {
         for sink in ["available", "quota", "unavailable"] {
@@ -2101,7 +2130,7 @@ fn repeated_close_kill_forged_stale_and_signal_exits_match_native() {
 }
 
 #[test]
-fn commit_failure_after_background_spawn_leaves_no_process_residue() {
+fn commit_failure_after_background_spawn_retains_owned_child_for_cleanup() {
     let fixture = Fixture::new("commit-residue");
     let config = fixture.config();
     let clock = Arc::new(SystemClock);
@@ -2160,9 +2189,14 @@ fn commit_failure_after_background_spawn_leaves_no_process_residue() {
         "commit must observe a live child from the process table"
     );
     for pid in &pids {
-        wait_until_dead(*pid);
+        assert!(
+            pid_alive(*pid),
+            "a published spawn must not be rolled back by a commit-storage failure"
+        );
     }
-    assert_eq!(processes.table_len(), 0);
+    // The published child stays owned by the run table and is reaped by the
+    // ordinary bounded cleanup rather than a retraction of the effect.
+    assert_eq!(processes.table_len(), 1);
     let replay = run_rss_exec(
         &fixture,
         &config,
@@ -2183,7 +2217,19 @@ fn commit_failure_after_background_spawn_leaves_no_process_residue() {
         },
     );
     assert_eq!(error_code(&replay.result), "unresolved_call");
+    spawn_pids_cleanup(&processes, &pids);
     assert_eq!(processes.table_len(), 0);
+}
+
+fn spawn_pids_cleanup(processes: &ProcessCapability, pids: &[u32]) {
+    let proof = processes.shutdown_all_within(Instant::now() + Duration::from_secs(2));
+    assert!(
+        proof.is_clean(),
+        "bounded cleanup must prove the retained child reaped: {proof:?}"
+    );
+    for pid in pids {
+        wait_until_dead(*pid);
+    }
 }
 
 #[test]
@@ -2200,7 +2246,7 @@ fn durable_replay_does_not_repeat_spawn_write_or_kill() {
             ..default_exec(
                 "terminal.rss",
                 "terminal",
-                json!({"argv": ["/bin/sleep", "8"], "background": true, "timeout_ms": 5000}),
+                json!({"argv": ["/bin/sleep", "8"], "background": true, "timeout_ms": 30000}),
             )
         },
     );
@@ -2220,7 +2266,7 @@ fn durable_replay_does_not_repeat_spawn_write_or_kill() {
             ..default_exec(
                 "terminal.rss",
                 "terminal",
-                json!({"argv": ["/bin/sleep", "8"], "background": true, "timeout_ms": 5000}),
+                json!({"argv": ["/bin/sleep", "8"], "background": true, "timeout_ms": 30000}),
             )
         },
     );
@@ -2309,13 +2355,11 @@ fn initial_stdin_epipe_from_fast_child_does_not_fail_terminal_spawn() {
         );
         assert_ne!(error_code(&rss.result), "process_failed");
         assert_ne!(error_code(&rss.result), "spawn_failed");
-        let pid = rss
-            .processes
-            .live_pids()
-            .first()
-            .copied()
-            .expect("table pid");
-        wait_until_dead(pid);
+        assert_eq!(
+            rss.processes.table_len(),
+            0,
+            "iteration {i}: a completed foreground record must retire after its final snapshot"
+        );
     }
 }
 
@@ -2858,4 +2902,64 @@ fn terminal_enospc_is_a_failed_canonical_result_without_retry() {
             "the ENOSPC child must not survive its foreground call"
         );
     }
+}
+
+/// The managed/agent path must keep the historical `e9da5dc` overflow
+/// envelope byte-for-byte. The expected string was produced by the same
+/// dispatch shape against `e9da5dc:rss/tools/terminal.rss` and must not drift
+/// with MCP receipt compaction.
+#[test]
+fn managed_overflow_envelope_is_byte_identical_to_base() {
+    let fixture = Fixture::new("managed-overflow-parity");
+    let mut config = fixture.config();
+    config.max_stream_bytes = 64;
+    config.max_output_bytes = 128;
+    let run = rss_terminal(
+        &fixture,
+        &config,
+        json!({"argv": ["/usr/bin/printf", "%s", "o".repeat(400)]}),
+    );
+    let encoded = String::from_utf8(serde_json::to_vec(&run.result).expect("serialize result"))
+        .expect("JSON is UTF-8");
+    assert_eq!(
+        encoded,
+        "{\"ok\":false,\"error\":{\"code\":\"output_truncated\",\"message\":\"bounded\"},\"truncated\":true,\"content\":\"\",\"artifacts\":[],\"data\":{}}",
+        "the managed overflow envelope must match the base bytes"
+    );
+}
+
+/// The process tool's own overflow helper must keep the same historical
+/// `e9da5dc` bytes as the terminal helper on the managed path.
+#[test]
+fn managed_process_overflow_envelope_is_byte_identical_to_base() {
+    let fixture = Fixture::new("managed-process-overflow-parity");
+    let mut spawn_config = fixture.config();
+    spawn_config.max_stream_bytes = 64;
+    let spawn = rss_terminal(
+        &fixture,
+        &spawn_config,
+        json!({
+            "argv": ["/usr/bin/printf", "%s", "o".repeat(400)],
+            "background": true
+        }),
+    );
+    let process_id = spawn.result["data"]["process_id"]
+        .as_str()
+        .expect("background process id")
+        .to_string();
+    let mut config = spawn_config;
+    config.max_output_bytes = 128;
+    let waited = rss_process(
+        &fixture,
+        &config,
+        &spawn,
+        json!({"action": "wait", "process_id": process_id, "timeout_ms": 2000}),
+    );
+    let encoded = String::from_utf8(serde_json::to_vec(&waited.result).expect("serialize result"))
+        .expect("JSON is UTF-8");
+    assert_eq!(
+        encoded,
+        "{\"ok\":false,\"error\":{\"code\":\"output_truncated\",\"message\":\"tool result exceeds the configured bound\"},\"truncated\":true,\"content\":\"\",\"artifacts\":[],\"data\":{}}",
+        "the managed process overflow envelope must match the base bytes"
+    );
 }

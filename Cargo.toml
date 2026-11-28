@@ -46,6 +46,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
@@ -80,3 +81,10 @@ required-features = ["config-fixture"]
 name = "provider_config_fixture_tests"
 path = "tests/provider_config_fixture_tests.rs"
 required-features = ["config-fixture"]
+
+# The retained-disposition wire test needs the real publisher seam to hold a
+# permit across the guest commit decision.
+[[test]]
+name = "mcp_tool_retained_tests"
+path = "tests/mcp_tool_retained_tests.rs"
+required-features = ["workspace-io-fault"]

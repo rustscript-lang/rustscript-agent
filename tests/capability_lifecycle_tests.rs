@@ -7,13 +7,14 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Instant;
 
 use rustscript_agent::capabilities::{
     ApprovalGate, CancellationFlag, CapabilityLifecycle, CapabilityOwner, CapabilityRisk,
     DurableStarted, DurableToolLifecycle, ExecutionLease, GuardianApprovalGate, LifecycleClock,
-    LifecycleError, LifecycleLimits, PrepareMetadata, PrepareOutcome, TokenIssuer,
+    LifecycleError, LifecycleLimits, NativeArtifactIdentity, NativeEffectRecord, PrepareMetadata,
+    PrepareOutcome, PublishedTokenPolicy, TokenIssuer,
 };
 use rustscript_agent::{AgentConfig, AgentHostBridges, AgentRunner};
 use rustscript_vm::Value as VmValue;
@@ -286,6 +287,14 @@ fn metadata(call_id: &str, name: &str) -> PrepareMetadata {
 }
 
 fn engine(log: Arc<SequenceLog>, durable: Arc<MemoryDurable>) -> CapabilityLifecycle {
+    engine_with_policy(log, durable, PublishedTokenPolicy::Abort)
+}
+
+fn engine_with_policy(
+    log: Arc<SequenceLog>,
+    durable: Arc<MemoryDurable>,
+    policy: PublishedTokenPolicy,
+) -> CapabilityLifecycle {
     CapabilityLifecycle::builder()
         .owner(owner())
         .registry_identity("registry-a")
@@ -301,6 +310,7 @@ fn engine(log: Arc<SequenceLog>, durable: Arc<MemoryDurable>) -> CapabilityLifec
         .durable(durable as Arc<dyn DurableToolLifecycle>)
         .approval(Arc::new(AllowAll) as Arc<dyn ApprovalGate>)
         .generation(1)
+        .published_token_policy(policy)
         .build()
         .expect("lifecycle")
 }
@@ -1393,4 +1403,374 @@ fn prepare_pair_cancelled_no_persist_no_token() {
         "no commit and no token on cancel"
     );
     assert!(durable.started_records().is_empty());
+}
+
+/// Blocks the durable interrupt after the recovery claim is taken, so the test
+/// can prove that publication, abort and a second recovery all observe it.
+struct GatedInterruptDurable {
+    inner: Arc<MemoryDurable>,
+    entered: Arc<Barrier>,
+    release: Arc<Barrier>,
+}
+
+impl GatedInterruptDurable {
+    fn new(inner: Arc<MemoryDurable>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            entered: Arc::new(Barrier::new(2)),
+            release: Arc::new(Barrier::new(2)),
+        })
+    }
+
+    fn wait_claimed(&self) {
+        self.entered.wait();
+    }
+
+    fn release(&self) {
+        self.release.wait();
+    }
+}
+
+impl DurableToolLifecycle for GatedInterruptDurable {
+    fn assert_active_run(&self, run_id: &str) -> Result<(), LifecycleError> {
+        self.inner.assert_active_run(run_id)
+    }
+
+    fn prepare_parent(
+        &self,
+        run_id: &str,
+        call_id: &str,
+        tool_name: &str,
+    ) -> Result<(), LifecycleError> {
+        self.inner.prepare_parent(run_id, call_id, tool_name)
+    }
+
+    fn replay_result(
+        &self,
+        run_id: &str,
+        call_id: &str,
+        tool_name: &str,
+    ) -> Result<Option<Value>, LifecycleError> {
+        self.inner.replay_result(run_id, call_id, tool_name)
+    }
+
+    fn commit_started(&self, record: &DurableStarted) -> Result<(), LifecycleError> {
+        self.inner.commit_started(record)
+    }
+
+    fn commit_result(&self, call_id: &str, result: &Value) -> Result<Value, LifecycleError> {
+        self.inner.commit_result(call_id, result)
+    }
+
+    fn interrupt(&self, call_id: &str) -> Result<(), LifecycleError> {
+        self.entered.wait();
+        self.release.wait();
+        self.inner.interrupt(call_id)
+    }
+}
+
+#[test]
+fn recovery_claim_excludes_publication_abort_and_a_second_recovery() {
+    let log = SequenceLog::new();
+    let durable = MemoryDurable::new(Arc::clone(&log));
+    let gated = GatedInterruptDurable::new(Arc::clone(&durable));
+    let lifecycle = CapabilityLifecycle::builder()
+        .owner(owner())
+        .registry_identity("registry-a")
+        .workspace("/tmp/workspace-a")
+        .limits(LifecycleLimits {
+            max_tool_calls: 8,
+            max_output_bytes: 4096,
+            max_summary_bytes: 256,
+        })
+        .deadline_ms(10_000)
+        .clock(Arc::clone(&ScriptedClock::new(1_000)) as Arc<dyn LifecycleClock>)
+        .tokens(LoggingIssuer::new(Arc::clone(&log)) as Arc<dyn TokenIssuer>)
+        .durable(Arc::clone(&gated) as Arc<dyn DurableToolLifecycle>)
+        .approval(Arc::new(AllowAll) as Arc<dyn ApprovalGate>)
+        .generation(1)
+        .build()
+        .expect("lifecycle");
+    let token = token_of(
+        lifecycle
+            .prepare(&owner(), metadata("call-claim", "fixture_only_tool"))
+            .expect("prepare"),
+    );
+    let recovery = {
+        let lifecycle = lifecycle.clone();
+        std::thread::spawn(move || lifecycle.recover_open_tokens())
+    };
+    gated.wait_claimed();
+
+    let refused = match lifecycle.enter_publication(&token) {
+        Ok(_) => panic!("publication must be refused while recovery owns the call"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(refused, LifecycleError::Interrupted),
+        "a recovery claim must look like an interrupted token: {refused:?}"
+    );
+
+    // The managed/default recovery ordering transitions the token before the
+    // gated durable write, so the abort lease can no longer find it open. It
+    // observes the interruption instead of retracting a call owned by
+    // recovery.
+    let lease_error = match lifecycle.lease(&token) {
+        Ok(_) => panic!("the base ordering already interrupted this token"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(lease_error, LifecycleError::Interrupted),
+        "the abort lease must observe the interruption: {lease_error:?}"
+    );
+    assert_eq!(
+        lifecycle.open_token_count(),
+        0,
+        "the transition already ran before the gated durable I/O"
+    );
+    assert_eq!(lifecycle.interrupted_token_count(), 1);
+
+    // A second recovery must skip the already claimed call instead of writing
+    // a second interrupt for it.
+    let second = lifecycle
+        .recover_open_tokens()
+        .expect("a competing recovery must not fail");
+    assert!(
+        second.is_empty(),
+        "a claimed call must be skipped by a second recovery: {second:?}"
+    );
+
+    gated.release();
+    let recovered = recovery
+        .join()
+        .expect("recovery thread")
+        .expect("recovery must finish");
+    assert_eq!(recovered, vec!["call-claim".to_string()]);
+    assert_eq!(lifecycle.open_token_count(), 0);
+    assert_eq!(lifecycle.interrupted_token_count(), 1);
+    assert_eq!(durable.interrupted(), vec!["call-claim".to_string()]);
+}
+
+#[test]
+fn managed_recovery_batches_every_token_before_the_first_durable_interrupt() {
+    struct FailFirstInterruptDurable {
+        inner: Arc<MemoryDurable>,
+        lifecycle: Mutex<Option<Arc<CapabilityLifecycle>>>,
+        observed_open: Mutex<Option<usize>>,
+        attempts: Mutex<usize>,
+    }
+
+    impl FailFirstInterruptDurable {
+        fn new(inner: Arc<MemoryDurable>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                lifecycle: Mutex::new(None),
+                observed_open: Mutex::new(None),
+                attempts: Mutex::new(0),
+            })
+        }
+
+        fn attempts(&self) -> usize {
+            *self.attempts.lock().expect("attempts")
+        }
+    }
+
+    impl DurableToolLifecycle for FailFirstInterruptDurable {
+        fn assert_active_run(&self, run_id: &str) -> Result<(), LifecycleError> {
+            self.inner.assert_active_run(run_id)
+        }
+
+        fn prepare_parent(
+            &self,
+            run_id: &str,
+            call_id: &str,
+            tool_name: &str,
+        ) -> Result<(), LifecycleError> {
+            self.inner.prepare_parent(run_id, call_id, tool_name)
+        }
+
+        fn replay_result(
+            &self,
+            run_id: &str,
+            call_id: &str,
+            tool_name: &str,
+        ) -> Result<Option<Value>, LifecycleError> {
+            self.inner.replay_result(run_id, call_id, tool_name)
+        }
+
+        fn commit_started(&self, record: &DurableStarted) -> Result<(), LifecycleError> {
+            self.inner.commit_started(record)
+        }
+
+        fn commit_result(&self, call_id: &str, result: &Value) -> Result<Value, LifecycleError> {
+            self.inner.commit_result(call_id, result)
+        }
+
+        fn interrupt(&self, call_id: &str) -> Result<(), LifecycleError> {
+            let mut attempts = self.attempts.lock().expect("attempts");
+            *attempts += 1;
+            if *attempts == 1 {
+                // Observe the token state at the first durable interrupt. The
+                // managed base batch must have transitioned every token here.
+                let lifecycle = self.lifecycle.lock().expect("lifecycle").clone();
+                *self.observed_open.lock().expect("observed") =
+                    lifecycle.map(|lifecycle| lifecycle.open_token_count());
+                return Err(LifecycleError::ResultCommitFailed(
+                    "injected interrupt failure".to_string(),
+                ));
+            }
+            drop(attempts);
+            self.inner.interrupt(call_id)
+        }
+    }
+
+    let log = SequenceLog::new();
+    let inner = MemoryDurable::new(Arc::clone(&log));
+    let durable = FailFirstInterruptDurable::new(Arc::clone(&inner));
+    let lifecycle = engine_with_durable(
+        Arc::clone(&log),
+        Arc::clone(&durable) as Arc<dyn DurableToolLifecycle>,
+    );
+    *durable.lifecycle.lock().expect("lifecycle") = Some(Arc::new(lifecycle.clone()));
+    let _first = token_of(
+        lifecycle
+            .prepare(&owner(), metadata("batch-call-a", "fixture_only_tool"))
+            .expect("first prepare"),
+    );
+    let _second = token_of(
+        lifecycle
+            .prepare(&owner(), metadata("batch-call-b", "fixture_only_tool"))
+            .expect("second prepare"),
+    );
+    let error = lifecycle
+        .recover_open_tokens()
+        .expect_err("the first durable interrupt must fail");
+    assert!(matches!(error, LifecycleError::ResultCommitFailed(_)));
+    assert_eq!(
+        lifecycle.open_token_count(),
+        0,
+        "the managed batch must transition every token before the first durable interrupt"
+    );
+    assert_eq!(lifecycle.interrupted_token_count(), 2);
+    assert_eq!(
+        *durable.observed_open.lock().expect("observed"),
+        Some(0),
+        "the durable interrupt must observe no remaining open token"
+    );
+    assert_eq!(
+        durable.attempts(),
+        1,
+        "base stops the interrupt loop at the first write failure"
+    );
+    assert!(
+        inner.interrupted().is_empty(),
+        "the failed first write must not record an interrupt"
+    );
+    let retried = lifecycle
+        .recover_open_tokens()
+        .expect("no open token remains to retry");
+    assert!(
+        retried.is_empty(),
+        "a later close must not retry a failed managed interrupt: {retried:?}"
+    );
+    assert_eq!(durable.attempts(), 1);
+}
+
+#[test]
+fn default_managed_abort_interrupts_a_published_token_like_base() {
+    let log = SequenceLog::new();
+    let durable = MemoryDurable::new(Arc::clone(&log));
+    let lifecycle = engine(Arc::clone(&log), Arc::clone(&durable));
+    let token = token_of(
+        lifecycle
+            .prepare(&owner(), metadata("call-abort", "fixture_only_tool"))
+            .expect("prepare"),
+    );
+    lifecycle
+        .enter_publication(&token)
+        .expect("publication permit")
+        .published_effect(NativeEffectRecord::artifact_store(NativeArtifactIdentity {
+            id: "artifact-id".to_string(),
+            len: 4,
+            hash: "hash".to_string(),
+        }));
+
+    drop(lifecycle.lease(&token).expect("abort lease"));
+    assert_eq!(
+        lifecycle.interrupted_token_count(),
+        1,
+        "the managed base mode must interrupt a published token on abort"
+    );
+    assert_eq!(lifecycle.open_token_count(), 0);
+    assert_eq!(durable.interrupted(), vec!["call-abort".to_string()]);
+}
+
+#[test]
+fn managed_recovery_interrupts_a_publishing_token_like_base() {
+    let log = SequenceLog::new();
+    let durable = MemoryDurable::new(Arc::clone(&log));
+    let lifecycle = engine(Arc::clone(&log), Arc::clone(&durable));
+    let token = token_of(
+        lifecycle
+            .prepare(&owner(), metadata("call-publishing", "fixture_only_tool"))
+            .expect("prepare"),
+    );
+    // The effect worker is inside the publication fence. Base recovery did not
+    // assume quiescence: it interrupted the token and released its resources.
+    let permit = lifecycle.enter_publication(&token).expect("publication");
+
+    let recovered = lifecycle
+        .recover_open_tokens()
+        .expect("managed recovery must interrupt a publishing token");
+    assert_eq!(
+        recovered,
+        vec!["call-publishing".to_string()],
+        "the managed base mode must not leave a publishing token for later"
+    );
+    assert_eq!(lifecycle.open_token_count(), 0);
+    assert_eq!(lifecycle.interrupted_token_count(), 1);
+    assert_eq!(durable.interrupted(), vec!["call-publishing".to_string()]);
+
+    // The worker's own exit path still runs after the interrupt and must not
+    // resurrect the call.
+    drop(permit);
+    assert_eq!(lifecycle.open_token_count(), 0);
+    assert_eq!(lifecycle.interrupted_token_count(), 1);
+}
+
+#[test]
+fn retention_mode_keeps_a_published_token_open_for_settlement() {
+    let log = SequenceLog::new();
+    let durable = MemoryDurable::new(Arc::clone(&log));
+    let lifecycle = engine_with_policy(
+        Arc::clone(&log),
+        Arc::clone(&durable),
+        PublishedTokenPolicy::RetainForSettlement,
+    );
+    let token = token_of(
+        lifecycle
+            .prepare(&owner(), metadata("call-retain", "fixture_only_tool"))
+            .expect("prepare"),
+    );
+    lifecycle
+        .enter_publication(&token)
+        .expect("publication permit")
+        .published_effect(NativeEffectRecord::artifact_store(NativeArtifactIdentity {
+            id: "artifact-id".to_string(),
+            len: 4,
+            hash: "hash".to_string(),
+        }));
+
+    drop(lifecycle.lease(&token).expect("abort lease"));
+    assert_eq!(
+        lifecycle.open_token_count(),
+        1,
+        "MCP retention mode must keep the published token open"
+    );
+    assert_eq!(lifecycle.interrupted_token_count(), 0);
+    let settlement = lifecycle
+        .settle_call_with_receipt("call-retain", Some(&json!({"ok": true, "content": "done"})))
+        .expect("settle retained token");
+    assert_eq!(settlement.committed, 1);
+    assert_eq!(lifecycle.open_token_count(), 0);
 }

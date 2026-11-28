@@ -16,12 +16,16 @@ use std::io::{Read, Write};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::confined_fs::ConfinedDirectory;
+#[cfg(target_os = "linux")]
+use super::exec_gate;
+
+use crate::capabilities::types::LifecycleError;
 
 #[cfg(windows)]
 use super::windows_process_tree::ProcessJob;
@@ -62,8 +66,2084 @@ pub const DEFAULT_OUTPUT_BYTES: usize = 1024 * 1024;
 const WAIT_SLICE: Duration = Duration::from_millis(5);
 /// Bound for joining workers and reaping a killed child after SIGKILL/Job.
 const CLEANUP_GRACE: Duration = Duration::from_millis(200);
+/// Absolute extension of the caller's sweep deadline during which a
+/// reservation that publishes late is still drained, signalled and reaped.
+/// The spawn fence is already latched, so the registry reaches quiescence at
+/// the latest when every pre-fence reservation has published or dropped.
+const LATE_PUBLISHER_GRACE: Duration = Duration::from_secs(1);
+/// Poll slice used by the sweep while it waits for a late publication.
+const LATE_PUBLISHER_POLL: Duration = Duration::from_millis(5);
 
 static NEXT_PROCESS_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+/// Serializes every numeric process-group signal, and the `waitid(WNOWAIT)`
+/// observation that decides whether the signal is safe, against every other
+/// reaper of the same root.
+///
+/// `signal_owned_group` observes a root without reaping it and then signals the
+/// numeric group `-pid`. If an ordinary `try_wait` reaped that same root in
+/// between, the kernel could already have recycled the pid and, with it, the
+/// group id, so the signal could hit an unrelated process. Both the exit sweep
+/// and the ordinary cleanup path therefore take this lock around the whole
+/// observation-plus-signal decision, and the sweep reaps the root inside the
+/// same critical section.
+static REAP_SERIAL: Mutex<()> = Mutex::new(());
+
+/// How long an ownership-checked group signal waits for the reap lock.
+///
+/// The lock is only ever held across two syscalls. A caller that cannot take it
+/// before its cleanup cutoff must not block past that cutoff: another reaper
+/// owns the decision and signals the group itself.
+fn reap_serial_before(cutoff: Instant) -> Option<MutexGuard<'static, ()>> {
+    loop {
+        match REAP_SERIAL.try_lock() {
+            Ok(guard) => return Some(guard),
+            // Poisoning is irrelevant: the lock protects ordering, not state.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= cutoff {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(1).min(cutoff.saturating_duration_since(now)));
+            }
+        }
+    }
+}
+
+/// Outcome of one ownership-checked group decision.
+///
+/// The four cases are disjoint on purpose: "the lock was not taken", "the
+/// observation was inconclusive" and "the observation proved the root
+/// released" must never collapse into one boolean. Only a proven `Signalled`
+/// or `Released` decision may be used as the tree-cleanup proof.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GroupDecision {
+    /// The reap lock was not acquired before the caller's cutoff. No
+    /// observation and no signal were performed.
+    NotDecided,
+    /// The non-reaping observation proved the exact root was still our
+    /// unreaped child, so the numeric process-group signal was delivered.
+    Signalled,
+    /// The observation proved `ECHILD`: no unreaped child with this exact
+    /// identity remains, so no numeric group signal was delivered.
+    Released,
+    /// The observation proved nothing (for example `EINTR`, or a pid that
+    /// cannot be represented). No numeric group signal may be delivered, and
+    /// the tree must stay pending for a later bounded attempt.
+    Inconclusive,
+}
+
+/// What one non-reaping `waitid(WNOWAIT)` observation proved about a root.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RootOwnership {
+    /// The unreaped child still exists (running or zombie), so its numeric pid
+    /// and process-group id are still reserved.
+    Unreaped,
+    /// `ECHILD`: no unreaped child with this exact identity remains.
+    Released,
+    /// Any other result (for example `EINTR`) proved nothing. No numeric group
+    /// operation may follow an unknown observation.
+    Unknown,
+}
+
+/// Test-only: the one pid whose next ownership observation must appear
+/// inconclusive.
+///
+/// Kept in-process next to the observation itself, so the forced result is
+/// one-shot, bound to the fixture's own root and can never affect another
+/// process. It is only compiled for in-crate tests.
+#[cfg(all(test, unix))]
+static INCONCLUSIVE_GROUP_OBSERVATION: Mutex<Option<u32>> = Mutex::new(None);
+
+/// Test-only: make the next `waitid(WNOWAIT)` observation of `pid` report
+/// `Unknown`, as an interrupted syscall would.
+#[cfg(all(test, unix))]
+fn force_inconclusive_group_observation_once_for_test(pid: u32) {
+    *INCONCLUSIVE_GROUP_OBSERVATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pid);
+}
+
+/// Test-only: consume the one-shot inconclusive observation for this exact
+/// pid, if it was armed.
+#[cfg(all(test, unix))]
+fn take_inconclusive_group_observation_for_test(pid: libc::pid_t) -> bool {
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    let mut armed = INCONCLUSIVE_GROUP_OBSERVATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if armed.as_ref() == Some(&pid) {
+        *armed = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// One non-reaping ownership observation, exact through a pidfd on Linux when
+/// one is available.
+#[cfg(unix)]
+fn observe_root_ownership(
+    pid: libc::pid_t,
+    pidfd: Option<std::os::unix::io::RawFd>,
+) -> RootOwnership {
+    #[cfg(all(test, unix))]
+    if take_inconclusive_group_observation_for_test(pid) {
+        // Forces the same state an interrupted `waitid` produces: nothing was
+        // proven, so no numeric group operation may follow.
+        return RootOwnership::Unknown;
+    }
+    #[cfg(target_os = "linux")]
+    let (idtype, id) = match pidfd {
+        Some(pidfd) => (libc::P_PIDFD, pidfd as libc::id_t),
+        None => (libc::P_PID, pid as libc::id_t),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (idtype, id) = {
+        let _ = pidfd;
+        (libc::P_PID, pid as libc::id_t)
+    };
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid out-pointer. WNOHANG|WNOWAIT neither blocks
+    // nor releases the child.
+    let result = unsafe {
+        libc::waitid(
+            idtype,
+            id,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == 0 {
+        return RootOwnership::Unreaped;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ECHILD) => RootOwnership::Released,
+        _ => RootOwnership::Unknown,
+    }
+}
+
+/// The single place a process-group signal is sent, with the reap lock already
+/// held.
+///
+/// The exit sweep and the ordinary process reaper both call this through
+/// [`signal_owned_group`]. `waitid(WNOWAIT)` proves ownership: only a pid that
+/// is still our unreaped child may name the group, because reaping the root
+/// frees the pid and the kernel may then reuse the number for an unrelated
+/// group. On Linux the observation uses the exact pidfd when one exists, so a
+/// recycled numeric pid can never satisfy it. `ECHILD` therefore skips the
+/// numeric signal; an unknown result (for example `EINTR`) also skips it
+/// because nothing was proven. The pidfd signal is exact and is always
+/// attempted, so a root released by another owner is still killed.
+#[cfg(unix)]
+fn signal_owned_group_locked(pid: u32, pidfd: Option<std::os::unix::io::RawFd>) -> GroupDecision {
+    signal_owned_group_locked_with(pid, pidfd, true)
+}
+
+/// [`signal_owned_group_locked`] for the atomic worker/retained attempts.
+///
+/// Those attempts hold the registry lock as well as the reap lock, so the
+/// test-only group observer is deferred until both locks have dropped. The
+/// ordinary sweep and reclaim paths keep the pre-existing immediate
+/// observation, whose blocking test depends on it.
+#[cfg(unix)]
+fn signal_owned_group_locked_quiet(
+    pid: u32,
+    pidfd: Option<std::os::unix::io::RawFd>,
+) -> GroupDecision {
+    signal_owned_group_locked_with(pid, pidfd, false)
+}
+
+#[cfg(unix)]
+fn signal_owned_group_locked_with(
+    pid: u32,
+    pidfd: Option<std::os::unix::io::RawFd>,
+    notify_observer: bool,
+) -> GroupDecision {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        // A pid that cannot be represented proves nothing about the tree.
+        // Never let cleanup treat this as a completed decision.
+        return GroupDecision::Inconclusive;
+    };
+    #[cfg(not(any(test, feature = "workspace-io-fault")))]
+    let _ = notify_observer;
+    let ownership = observe_root_ownership(raw, pidfd);
+    let owned = ownership == RootOwnership::Unreaped;
+    if owned {
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        if notify_observer {
+            note_group_signal_observed_for_test(pid);
+        }
+        // SAFETY: a negative pid names the process group created for this
+        // child; ESRCH is expected if the group is already empty. The WNOWAIT
+        // observation above proved this is still our unreaped child, and the
+        // reap lock keeps it unreaped until this signal has been delivered.
+        unsafe {
+            libc::kill(-raw, libc::SIGKILL);
+        }
+        // Without a pidfd the exact per-pid signal is the only fallback on
+        // platforms that do not have one.
+        #[cfg(not(target_os = "linux"))]
+        unsafe {
+            libc::kill(raw, libc::SIGKILL);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(pidfd) = pidfd {
+        // SAFETY: `pidfd` is an owned handle to this exact process; a recycled
+        // pid cannot be signalled through it.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd,
+                libc::SIGKILL,
+                std::ptr::null::<libc::c_void>(),
+                0,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pidfd;
+    match ownership {
+        RootOwnership::Unreaped => GroupDecision::Signalled,
+        RootOwnership::Released => GroupDecision::Released,
+        RootOwnership::Unknown => GroupDecision::Inconclusive,
+    }
+}
+
+/// [`signal_owned_group_locked`] under the reap lock.
+///
+/// Returns the decision so a caller can tell "not owned" and "could not
+/// observe" from a real signal or release.
+#[cfg(unix)]
+fn signal_owned_group(
+    pid: u32,
+    pidfd: Option<std::os::unix::io::RawFd>,
+    cutoff: Instant,
+) -> GroupDecision {
+    let Some(_serial) = reap_serial_before(cutoff) else {
+        return GroupDecision::NotDecided;
+    };
+    signal_owned_group_locked(pid, pidfd)
+}
+
+/// Result of one nonblocking, identity-checked reap observation.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReapObservation {
+    /// The exact child is gone: this call reaped it, or `ECHILD` proved that
+    /// no unreaped child with this identity remains.
+    Reaped,
+    /// The child still exists, or the wait proved nothing (`EINTR` and every
+    /// error other than `ECHILD`). Ownership must be kept.
+    Unproven,
+}
+
+/// One nonblocking reap observation, exact through a pidfd on Linux when one
+/// is available.
+///
+/// Only a real status result for this exact identity, or `ECHILD`, counts as
+/// proof. `EINTR` is retried a bounded number of times and is never proof by
+/// itself.
+#[cfg(unix)]
+fn wait_reaped_once(pid: u32, pidfd: Option<std::os::unix::io::RawFd>) -> ReapObservation {
+    #[cfg(target_os = "linux")]
+    if let Some(pidfd) = pidfd {
+        let mut attempts = 0u8;
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `info` is a valid out-pointer. WEXITED|WNOHANG reaps a
+            // terminal child through the exact pidfd without blocking.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PIDFD,
+                    pidfd as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG,
+                )
+            };
+            if result == 0 {
+                return if unsafe { info.si_pid() } > 0 {
+                    ReapObservation::Reaped
+                } else {
+                    ReapObservation::Unproven
+                };
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ECHILD) => return ReapObservation::Reaped,
+                Some(libc::EINTR) if attempts < 8 => attempts += 1,
+                _ => return ReapObservation::Unproven,
+            }
+        }
+    }
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return ReapObservation::Unproven;
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = pidfd;
+    let mut attempts = 0u8;
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `raw` was recorded as our child; WNOHANG never blocks.
+        let result = unsafe { libc::waitpid(raw, &mut status, libc::WNOHANG) };
+        if result == raw {
+            return ReapObservation::Reaped;
+        }
+        if result == 0 {
+            return ReapObservation::Unproven;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ECHILD) => return ReapObservation::Reaped,
+            Some(libc::EINTR) if attempts < 8 => attempts += 1,
+            _ => return ReapObservation::Unproven,
+        }
+    }
+}
+
+/// Test-only: invoked by `signal_owned_group` while the reap serialization
+/// lock is held, immediately before the numeric group signal.
+///
+/// Both the sweep and the ordinary reaper call it, so a test can count the
+/// numeric group signals a root really received and prove that a group id which
+/// was not proven ours was never signalled.
+#[cfg(any(test, feature = "workspace-io-fault"))]
+type SweepGroupObserver = Arc<dyn Fn(u32) + Send + Sync>;
+
+#[cfg(any(test, feature = "workspace-io-fault"))]
+static SWEEP_GROUP_OBSERVER: Mutex<Option<SweepGroupObserver>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "workspace-io-fault"))]
+fn note_group_signal_observed_for_test(pid: u32) {
+    let observer = SWEEP_GROUP_OBSERVER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(observer) = observer {
+        observer(pid);
+    }
+}
+
+/// Test-only: install the group-observation observer. `None` clears it.
+#[cfg(any(test, feature = "workspace-io-fault"))]
+#[doc(hidden)]
+pub fn set_sweep_group_observer_for_test(observer: Option<SweepGroupObserver>) {
+    *SWEEP_GROUP_OBSERVER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = observer;
+}
+
+/// Process-wide record of every OS child between the spawn syscall and the
+/// owning handle's drop.
+///
+/// The process table can legitimately show only a reservation while a worker
+/// owns a just-spawned child, and `process::exit` cannot wait for that worker
+/// to convert the reservation into a killable record. This registry is the
+/// independent guarantee: each pid (with a Linux pidfd, so a recycled pid can
+/// never be signalled) is recorded at the OS spawn, and the exit sweep can
+/// signal and reap it directly.
+///
+/// The registry is also the spawn fence. A worker reserves an in-flight slot
+/// before the syscall, records the pid immediately after it, and publishes the
+/// reservation once the child is fully owned. Every reservation carries one
+/// explicit state record under one lock, so the sweep, the publisher and the
+/// destructor always agree about who owns a child. The sweep latches `closing`,
+/// waits for every in-flight reservation to record or publish, drains the
+/// recorded children, and only then signals them. A spawn that starts after the
+/// latch never reaches the syscall, and a child that exists is always visible
+/// to the sweep before it exits.
+mod spawn_registry {
+    // `Registry` and its reservation map are platform-independent state; only
+    // the pidfd/entry helpers are Unix-gated. Keeping this import unconditional
+    // is what lets the Windows build use the same registry.
+    use std::collections::HashMap;
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    use std::io::Write;
+    use std::sync::{Condvar, OnceLock};
+    use std::time::{Duration, Instant};
+
+    #[cfg(all(test, unix))]
+    use super::AtomicUsize;
+    #[cfg(unix)]
+    use super::MutexGuard;
+    use super::{AtomicU64, Mutex, Ordering, thread};
+
+    #[cfg(target_os = "linux")]
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    /// Test-only: announce that the exit sweep reached the registry.
+    ///
+    /// The fault feature gates the hook; a production build never compiles a
+    /// file write into the sweep.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    pub(super) fn note_sweep_started_for_test() {
+        if let Some(path) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_SWEEP_MARKER") {
+            let _ = std::fs::write(path, b"started");
+        }
+    }
+
+    /// Test-only: park a worker between the successful OS spawn and the
+    /// recording of its pid.
+    ///
+    /// This is the narrowest ownership window: the child exists but the
+    /// registry cannot name it yet. The hook is inert unless the process was
+    /// started with the park-file environment variable.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    pub(crate) fn pause_between_spawn_and_record_for_test(pid: u32) {
+        let Some(park) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_SPAWN_BEFORE_RECORD_PARK_FILE")
+        else {
+            return;
+        };
+        // One-shot, like the post-record hook, so later spawns of the same
+        // process proceed normally.
+        if std::path::Path::new(&park).exists() {
+            return;
+        }
+        if std::fs::write(&park, pid.to_string()).is_err() {
+            return;
+        }
+        let Some(release) =
+            std::env::var_os("RUSTSCRIPT_AGENT_TEST_SPAWN_BEFORE_RECORD_RELEASE_FILE")
+        else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !std::path::Path::new(&release).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Test-only: park a worker after its pid is recorded and before the
+    /// pre-exec gate is released.
+    ///
+    /// This is the registration-to-release seam: the exit sweep can drain the
+    /// reservation and terminate the still-parked gate, after which the
+    /// worker's release write fails. The worker must not signal or reap a
+    /// reservation the sweep owns. Inert unless the process was started with
+    /// the park-file variable.
+    #[cfg(all(target_os = "linux", any(test, feature = "workspace-io-fault")))]
+    pub(crate) fn pause_between_record_and_release_for_test(pid: u32) {
+        let Some(park) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_SPAWN_BEFORE_RELEASE_PARK_FILE")
+        else {
+            return;
+        };
+        // One-shot, like the other spawn hooks, so later spawns proceed.
+        if std::path::Path::new(&park).exists() {
+            return;
+        }
+        if std::fs::write(&park, pid.to_string()).is_err() {
+            return;
+        }
+        let Some(release) =
+            std::env::var_os("RUSTSCRIPT_AGENT_TEST_SPAWN_BEFORE_RELEASE_RELEASE_FILE")
+        else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !std::path::Path::new(&release).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Test-only: park a worker after its pid is recorded and before it
+    /// publishes the reservation.
+    ///
+    /// This is the window in which the exit sweep can drain and reap the child
+    /// while the worker still holds an unpublished reservation. The hook is
+    /// inert unless the process was started with the park-file environment
+    /// variable.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    pub(crate) fn pause_between_spawn_and_publish_for_test(pid: u32) {
+        let Some(park) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_SPAWN_PARK_FILE") else {
+            return;
+        };
+        // One-shot: the first spawn parks, later spawns of the same process
+        // proceed. That lets a test park one reservation while still starting
+        // ordinary children that must be visible to the sweep.
+        if std::path::Path::new(&park).exists() {
+            return;
+        }
+        if std::fs::write(&park, pid.to_string()).is_err() {
+            return;
+        }
+        let Some(release) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_SPAWN_RELEASE_FILE") else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !std::path::Path::new(&release).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Test-only: park a worker after it observed that it still owned the
+    /// exact reservation, but before the atomic ownership-checked reap
+    /// decision.
+    ///
+    /// This reproduces the inverse ordering: the worker was eligible first,
+    /// and only then did the exit sweep claim the record. The atomic attempt
+    /// must revalidate and leave the sweep's still-unreaped child untouched.
+    /// Inert unless the process was started with the park-file variables.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    fn pause_between_eligibility_and_cleanup_for_test(pid: u32) {
+        let Some(park) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_OWNED_CLEANUP_PARK_FILE") else {
+            return;
+        };
+        // One-shot, like the other spawn hooks, so later spawns proceed.
+        if std::path::Path::new(&park).exists() {
+            return;
+        }
+        if std::fs::write(&park, pid.to_string()).is_err() {
+            return;
+        }
+        let Some(release) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_OWNED_CLEANUP_RELEASE_FILE")
+        else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !std::path::Path::new(&release).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Where one spawn reservation is in the ownership lifecycle.
+    ///
+    /// A reservation moves in one direction. The state is the single source of
+    /// truth for who owns the child, so "in flight", "recorded but not
+    /// published" and "sweepable" can never disagree the way separate counters
+    /// and sets did.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum ReservationState {
+        /// The fence admitted the spawn. The syscall may still be running, and
+        /// no pid is recorded yet.
+        InFlight,
+        /// The pid is recorded and sweep-visible; the worker has not published.
+        Recorded,
+        /// The worker published. Its registration owns the child.
+        Published,
+        /// The sweep drained this pid and owns the tombstone. A late publisher
+        /// must neither recreate the entry nor reopen a pidfd for a pid that
+        /// may already have been recycled.
+        Drained,
+        /// The final drain gave up on this reservation before it recorded a
+        /// pid. Only its publisher can still name the child, so the publisher
+        /// owns the cleanup.
+        Abandoned,
+    }
+
+    /// One reservation's complete ownership record.
+    struct Reservation {
+        state: ReservationState,
+        pid: Option<u32>,
+        #[cfg(target_os = "linux")]
+        pidfd: Option<OwnedFd>,
+    }
+
+    impl Reservation {
+        fn new() -> Self {
+            Self {
+                state: ReservationState::InFlight,
+                pid: None,
+                #[cfg(target_os = "linux")]
+                pidfd: None,
+            }
+        }
+
+        /// Records the just-spawned pid without changing an already abandoned
+        /// disposition.
+        fn record_pid(&mut self, pid: u32) {
+            self.pid = Some(pid);
+            #[cfg(target_os = "linux")]
+            {
+                // Keep the pidfd opened at the spawn; only retry a handle whose
+                // acquisition failed.
+                if self.pidfd.is_none() {
+                    self.pidfd = open_pidfd(pid);
+                }
+            }
+            if self.state == ReservationState::InFlight {
+                self.state = ReservationState::Recorded;
+            }
+        }
+
+        /// Turns this record into a drained tombstone and returns the exact
+        /// child the caller must signal and reap.
+        #[cfg(unix)]
+        fn take_entry(&mut self) -> Option<Entry> {
+            self.state = ReservationState::Drained;
+            let pid = self.pid.take()?;
+            Some(Entry {
+                pid,
+                #[cfg(target_os = "linux")]
+                pidfd: self.pidfd.take(),
+            })
+        }
+
+        fn has_live_pid(&self) -> bool {
+            self.pid.is_some()
+                && matches!(
+                    self.state,
+                    ReservationState::Recorded | ReservationState::Published
+                )
+        }
+    }
+
+    /// Why [`SpawnReservation::publish`] stopped owning the child.
+    enum PublishDisposition {
+        Published,
+        /// The record was already a drained tombstone.
+        AlreadyDrained,
+        /// The final drain abandoned the reservation; publish terminates the
+        /// child it can name.
+        CleanUpHere,
+    }
+
+    struct Registry {
+        /// One ownership record per reservation. A drained record stays as a
+        /// tombstone until its publisher observes it or its registration drops.
+        reservations: HashMap<u64, Reservation>,
+        /// Latched by the first exit sweep. No later spawn may cross the
+        /// syscall once this is set.
+        closing: bool,
+    }
+
+    impl Registry {
+        /// Takes every sweepable pid out of its record, leaving a tombstone.
+        #[cfg(unix)]
+        fn drain_recorded(&mut self) -> Vec<Entry> {
+            let mut entries = Vec::new();
+            for record in self.reservations.values_mut() {
+                if !matches!(
+                    record.state,
+                    ReservationState::Recorded | ReservationState::Published
+                ) {
+                    continue;
+                }
+                if let Some(entry) = record.take_entry() {
+                    entries.push(entry);
+                }
+            }
+            entries
+        }
+
+        /// True when no record still owns a live child or an unrecorded
+        /// reservation. Tombstones are dispositions, not owners.
+        #[cfg(unix)]
+        fn is_quiescent(&self) -> bool {
+            self.reservations.values().all(|record| {
+                matches!(
+                    record.state,
+                    ReservationState::Drained | ReservationState::Abandoned
+                )
+            })
+        }
+
+        /// The hard-cap drain: every recorded pid is drained, every reservation
+        /// that never recorded one is abandoned, and each reservation receives
+        /// exactly one disposition.
+        #[cfg(unix)]
+        fn drain_and_abandon(&mut self) -> (Vec<Entry>, usize) {
+            let entries = self.drain_recorded();
+            let mut abandoned = 0usize;
+            for record in self.reservations.values_mut() {
+                if record.state == ReservationState::InFlight {
+                    record.state = ReservationState::Abandoned;
+                    abandoned = abandoned.saturating_add(1);
+                }
+            }
+            (entries, abandoned)
+        }
+    }
+
+    #[cfg(unix)]
+    struct Entry {
+        pid: u32,
+        #[cfg(target_os = "linux")]
+        pidfd: Option<OwnedFd>,
+    }
+
+    pub(crate) struct SpawnRegistration {
+        id: u64,
+    }
+
+    /// What this worker did with a child whose gate release failed.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum FailedReleaseCleanup {
+        /// This worker owned the exact reservation and proved the reap.
+        Reaped,
+        /// This worker owned it but could not prove the reap; the record and
+        /// child were handed to the retained reaper and remain sweep-visible.
+        Retained,
+        /// Another owner already held the exact reservation. This worker must
+        /// not signal or reap it.
+        Transferred,
+    }
+
+    /// Whether these record fields still name the exact child this worker is
+    /// allowed to clean up.
+    #[cfg(unix)]
+    fn recorded_child_is_owned(
+        state: ReservationState,
+        recorded_pid: Option<u32>,
+        pid: u32,
+    ) -> bool {
+        state == ReservationState::Recorded && recorded_pid == Some(pid)
+    }
+
+    /// Whether these record fields still name the exact published child this
+    /// retained reclaimer is allowed to touch.
+    #[cfg(unix)]
+    fn published_child_is_owned(
+        state: ReservationState,
+        recorded_pid: Option<u32>,
+        pid: u32,
+    ) -> bool {
+        state == ReservationState::Published && recorded_pid == Some(pid)
+    }
+
+    /// The exact pidfd a registry record owns, if this platform has one.
+    #[cfg(all(unix, target_os = "linux"))]
+    fn record_pidfd(record: &Reservation) -> Option<std::os::unix::io::RawFd> {
+        record.pidfd.as_ref().map(std::os::fd::AsRawFd::as_raw_fd)
+    }
+
+    /// Non-Linux Unix has no pidfd; numeric fallbacks are gated here.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn record_pidfd(_record: &Reservation) -> Option<std::os::unix::io::RawFd> {
+        None
+    }
+
+    /// Result of one atomic ownership-checked reap attempt.
+    ///
+    /// The worker and the retained reclaimer share this protocol: take the
+    /// reap serialization lock first, then the registry lock, revalidate the
+    /// exact reservation, perform only nonblocking syscalls, and transition
+    /// the registry before either lock drops.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum OwnedReapAttempt {
+        /// This attempt owned the exact record, proved the child gone and
+        /// retired the record in the same critical section.
+        Reaped,
+        /// Another owner (normally the exit sweep) already claimed the exact
+        /// record. No numeric group signal and no reap were performed.
+        NotOwned,
+        /// The exact record was still owned, but the attempt could not prove
+        /// the reap. The record keeps ownership so it can be published into
+        /// the retained reclaimer or claimed by the sweep.
+        Unproven,
+    }
+
+    /// One atomic nonblocking reap attempt for a gate-failure worker.
+    ///
+    /// Lock order is fixed: `REAP_SERIAL` then the spawn registry. The exit
+    /// sweep may claim a record while holding only the registry lock, but no
+    /// path takes `REAP_SERIAL` while holding that lock: `drain_entries`
+    /// returns its batch before signalling, and `publish`, `clean_up_abandoned`
+    /// and `sweep_pid` all drop the registry guard before their cleanup.
+    /// Holding both locks therefore excludes a sweep claim from the exact
+    /// revalidation through the nonblocking signal, the wait and the
+    /// transition below.
+    ///
+    /// A proven reap removes the record before either lock drops, so a sweep
+    /// can never inherit a stale record. An unproven attempt leaves the record
+    /// `Recorded`. A lost record performs no numeric operation at all. No
+    /// wait, sleep, callback or test hook runs under either lock.
+    #[cfg(unix)]
+    fn attempt_recorded_reap(id: u64, pid: u32, cutoff: Instant) -> OwnedReapAttempt {
+        let (outcome, group_signalled) = {
+            let Some(pair) = acquire_reap_pair(cutoff) else {
+                return OwnedReapAttempt::Unproven;
+            };
+            let _serial = pair._serial;
+            let mut state = pair.state;
+            let Some(record) = state.reservations.get_mut(&id) else {
+                return OwnedReapAttempt::NotOwned;
+            };
+            if !recorded_child_is_owned(record.state, record.pid, pid) {
+                return OwnedReapAttempt::NotOwned;
+            }
+            let pidfd = record_pidfd(record);
+            let decision = super::signal_owned_group_locked_quiet(pid, pidfd);
+            let outcome = if decision == super::GroupDecision::Released
+                || (decision == super::GroupDecision::Signalled
+                    && super::wait_reaped_once(pid, pidfd) == super::ReapObservation::Reaped)
+            {
+                state.reservations.remove(&id);
+                OwnedReapAttempt::Reaped
+            } else {
+                OwnedReapAttempt::Unproven
+            };
+            (outcome, decision == super::GroupDecision::Signalled)
+        };
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        if group_signalled {
+            super::note_group_signal_observed_for_test(pid);
+        }
+        #[cfg(not(any(test, feature = "workspace-io-fault")))]
+        let _ = group_signalled;
+        outcome
+    }
+
+    /// A spawn that crossed the fence and may already own an OS child.
+    ///
+    /// The reservation becomes sweep-visible at [`Self::record_spawned`],
+    /// immediately after the syscall and before any callback or publication,
+    /// so a worker that never reaches [`Self::publish`] cannot hide a live
+    /// child from the exit sweep.
+    pub(crate) struct SpawnReservation {
+        id: u64,
+        published: bool,
+    }
+
+    static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
+    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    static WAKE: Condvar = Condvar::new();
+
+    fn registry() -> &'static Mutex<Registry> {
+        REGISTRY.get_or_init(|| {
+            Mutex::new(Registry {
+                reservations: HashMap::new(),
+                closing: false,
+            })
+        })
+    }
+
+    /// Number of times a reap-pair acquisition found the registry held and
+    /// released the reap lock instead of blocking under it.
+    #[cfg(all(test, unix))]
+    static REAP_PAIR_CONTENTIONS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The fixed `REAP_SERIAL` -> spawn registry lock pair, held together.
+    ///
+    /// The registry guard is intentionally declared first so it is released
+    /// first when the pair drops.
+    #[cfg(unix)]
+    struct ReapPair {
+        state: MutexGuard<'static, Registry>,
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    /// Acquires the reap serialization lock and then the registry, never
+    /// blocking on the registry while the reap lock is held.
+    ///
+    /// The registry may be held by a publisher or the exit sweep for longer
+    /// than this attempt's cutoff. Blocking on it under `REAP_SERIAL` would
+    /// stall every other group decision, so a contended registry drops the
+    /// reap lock first and the pair is retried under the original cutoff.
+    /// `None` means the cutoff expired without both locks; no record, signal
+    /// or reap was touched. Poisoning is irrelevant on either lock: both
+    /// protect ordering and records, not invariants that a panic can break.
+    #[cfg(unix)]
+    fn acquire_reap_pair(cutoff: Instant) -> Option<ReapPair> {
+        loop {
+            let serial = super::reap_serial_before(cutoff)?;
+            match registry().try_lock() {
+                Ok(state) => {
+                    return Some(ReapPair {
+                        state,
+                        _serial: serial,
+                    });
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Some(ReapPair {
+                        state: poisoned.into_inner(),
+                        _serial: serial,
+                    });
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    #[cfg(all(test, unix))]
+                    REAP_PAIR_CONTENTIONS.fetch_add(1, Ordering::SeqCst);
+                    // Drop the reap lock before any wait: a contender on the
+                    // registry must never block the shared group decision.
+                    drop(serial);
+                    let now = Instant::now();
+                    if now >= cutoff {
+                        return None;
+                    }
+                    thread::sleep(
+                        Duration::from_millis(1).min(cutoff.saturating_duration_since(now)),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Reserves one in-flight spawn slot, or returns `None` when the exit
+    /// sweep already closed the fence.
+    pub(crate) fn begin_spawn() -> Option<SpawnReservation> {
+        let mut state = registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closing {
+            return None;
+        }
+        let id = NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed);
+        state.reservations.insert(id, Reservation::new());
+        Some(SpawnReservation {
+            id,
+            published: false,
+        })
+    }
+
+    impl SpawnReservation {
+        /// Makes the just-spawned pid visible to the exit sweep.
+        ///
+        /// Runs immediately after `child.id()` and before any `on_spawned`
+        /// callback or publication, so the sweep can signal and reap the raw
+        /// child even while this worker is parked and never publishes.
+        ///
+        /// When the final drain already gave up on this reservation, the child
+        /// is terminated here instead: the reservation is `Abandoned`, and this
+        /// publisher is the only owner that can still name it.
+        #[cfg(unix)]
+        pub(crate) fn record_spawned(&mut self, pid: u32) -> bool {
+            let abandoned = {
+                let mut state = registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(record) = state.reservations.get_mut(&self.id) else {
+                    // The record was drained or released while this worker was
+                    // outside the registry. Never recreate an entry from a pid
+                    // this reservation no longer owns.
+                    return false;
+                };
+                record.record_pid(pid);
+                record.state == ReservationState::Abandoned
+            };
+            if abandoned {
+                self.clean_up_abandoned();
+                false
+            } else {
+                WAKE.notify_all();
+                true
+            }
+        }
+
+        #[cfg(not(unix))]
+        pub(crate) fn record_spawned(&mut self, _pid: u32) -> bool {
+            true
+        }
+
+        /// Removes this reservation's record after its child was reaped by
+        /// this same owner (a failed exec before publication).
+        ///
+        /// The child never published, so no other owner can still name it. A
+        /// tombstone left by a concurrent final drain is removed here too.
+        pub(crate) fn discard(mut self) {
+            registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .reservations
+                .remove(&self.id);
+            self.published = true;
+        }
+
+        /// A pure eligibility precheck, never authority for a numeric
+        /// operation.
+        ///
+        /// The atomic attempt below revalidates the same reservation under the
+        /// reap and registry locks, so a sweep claim between this snapshot and
+        /// that attempt wins without any numeric signal or reap.
+        #[cfg(unix)]
+        fn reservation_still_recorded(&self, pid: u32) -> bool {
+            registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .reservations
+                .get(&self.id)
+                .is_some_and(|record| recorded_child_is_owned(record.state, record.pid, pid))
+        }
+
+        /// Cleans up the child after its gate release failed.
+        ///
+        /// The eligibility snapshot above only decides whether an attempt
+        /// starts. The attempt itself is one atomic protocol under the reap and
+        /// registry locks: it revalidates the exact reservation id/state/pid,
+        /// performs only nonblocking syscalls, and retires a proven record
+        /// before either lock drops. A drained record transfers the child to
+        /// the exit sweep, and this worker must neither signal the numeric
+        /// group nor reap it. When an owned attempt cannot prove the reap, the
+        /// record is published into a registration and the child is handed to
+        /// the retained reaper, so the sweep can still name it.
+        #[cfg(unix)]
+        pub(crate) fn clean_up_failed_release(
+            mut self,
+            pid: u32,
+            child: super::Child,
+            cutoff: Instant,
+        ) -> FailedReleaseCleanup {
+            if !self.reservation_still_recorded(pid) {
+                // The drain took this exact record. Absence alone never proves
+                // a reap, but the tombstone is enough to know another owner is
+                // responsible. Do not recreate the entry.
+                self.discard();
+                return FailedReleaseCleanup::Transferred;
+            }
+            #[cfg(any(test, feature = "workspace-io-fault"))]
+            pause_between_eligibility_and_cleanup_for_test(pid);
+            match attempt_recorded_reap(self.id, pid, cutoff) {
+                OwnedReapAttempt::Reaped => {
+                    // The atomic attempt retired the record before either lock
+                    // dropped. This marker only suppresses Drop's registry
+                    // work for the already-removed reservation.
+                    self.published = true;
+                    FailedReleaseCleanup::Reaped
+                }
+                OwnedReapAttempt::NotOwned => {
+                    // The sweep claimed the exact record; no numeric operation
+                    // was performed and its ownership is intact.
+                    self.discard();
+                    FailedReleaseCleanup::Transferred
+                }
+                OwnedReapAttempt::Unproven => match self.publish(pid) {
+                    Some(registration) => {
+                        retain_unproven(pid, child, registration);
+                        FailedReleaseCleanup::Retained
+                    }
+                    // The sweep drained the record between the unproven
+                    // attempt and this publication; it owns the child now.
+                    None => FailedReleaseCleanup::Transferred,
+                },
+            }
+        }
+
+        /// Terminates a child whose reservation the final drain abandoned.
+        #[cfg(unix)]
+        fn clean_up_abandoned(&self) {
+            let entry = {
+                let mut state = registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match state.reservations.get_mut(&self.id) {
+                    Some(record) if record.state == ReservationState::Abandoned => {
+                        record.take_entry()
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(entry) = entry {
+                let cutoff = Instant::now() + super::CLEANUP_GRACE;
+                signal_entry(&entry, cutoff);
+                let _ = reap_entry(&entry, cutoff);
+            }
+            WAKE.notify_all();
+        }
+
+        /// Publishes the just-spawned pid and converts the reservation into a
+        /// registry entry.
+        ///
+        /// The pid is already recorded, so the sweep observes the child whether
+        /// or not this publisher ever runs.
+        ///
+        /// `None` means this reservation no longer owns the child: either the
+        /// sweep drained it (a tombstone stays behind, so publish never
+        /// recreates the entry or reopens a pidfd for a possibly recycled pid)
+        /// or the final drain abandoned it and this publisher terminates the
+        /// child before returning.
+        pub(crate) fn publish(mut self, pid: u32) -> Option<SpawnRegistration> {
+            let mut state = registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.published = true;
+            let Some(record) = state.reservations.get_mut(&self.id) else {
+                drop(state);
+                WAKE.notify_all();
+                return None;
+            };
+            let disposition = match record.state {
+                ReservationState::Drained => PublishDisposition::AlreadyDrained,
+                ReservationState::Abandoned => {
+                    record.record_pid(pid);
+                    PublishDisposition::CleanUpHere
+                }
+                _ => {
+                    record.record_pid(pid);
+                    record.state = ReservationState::Published;
+                    PublishDisposition::Published
+                }
+            };
+            #[cfg(unix)]
+            let unswept = matches!(disposition, PublishDisposition::CleanUpHere)
+                .then(|| record.take_entry())
+                .flatten();
+            drop(state);
+            WAKE.notify_all();
+            match disposition {
+                PublishDisposition::Published => Some(SpawnRegistration { id: self.id }),
+                PublishDisposition::AlreadyDrained => None,
+                PublishDisposition::CleanUpHere => {
+                    #[cfg(unix)]
+                    if let Some(entry) = unswept {
+                        let cutoff = Instant::now() + super::CLEANUP_GRACE;
+                        signal_entry(&entry, cutoff);
+                        let _ = reap_entry(&entry, cutoff);
+                    }
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for SpawnReservation {
+        fn drop(&mut self) {
+            if self.published {
+                return;
+            }
+            let mut state = registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match state.reservations.get(&self.id).map(|record| record.state) {
+                // Nothing was recorded and no child is known: the marker and
+                // its counter disappear in the same critical section.
+                Some(ReservationState::InFlight) => {
+                    state.reservations.remove(&self.id);
+                }
+                // A recorded pid names a real OS child. The record stays
+                // sweepable; only the reservation marker is gone, and it was
+                // never counted anywhere else.
+                Some(ReservationState::Recorded) => {}
+                // Published, drained and abandoned records are owned by their
+                // registration, the sweep or the publisher.
+                _ => {
+                    state.reservations.remove(&self.id);
+                }
+            }
+            drop(state);
+            WAKE.notify_all();
+        }
+    }
+
+    impl Drop for SpawnRegistration {
+        fn drop(&mut self) {
+            registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .reservations
+                .remove(&self.id);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+        let pid = libc::pid_t::try_from(pid).ok()?;
+        // SAFETY: `pid` is a live child just returned by the OS spawn; flags 0
+        // request a new pidfd owned exclusively by the caller.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return None;
+        }
+        let fd = i32::try_from(fd).ok()?;
+        // SAFETY: `fd` is a newly opened pidfd; from_raw_fd takes ownership.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Removes every visible entry. The caller signals them before waiting.
+    ///
+    /// Each drained record becomes a tombstone, so a publisher that arrives
+    /// later observes the drain instead of recreating the entry.
+    #[cfg(unix)]
+    fn drain_entries() -> Vec<Entry> {
+        registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain_recorded()
+    }
+
+    /// True when no entry and no in-flight reservation remains.
+    ///
+    /// Re-read after every wait: a reservation can publish while the sweep is
+    /// waiting for another root, so a snapshot taken before that wait never
+    /// proves quiescence.
+    #[cfg(unix)]
+    fn is_quiescent() -> bool {
+        registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_quiescent()
+    }
+
+    /// Removes every visible entry and abandons every still-unrecorded
+    /// reservation in one critical section.
+    ///
+    /// A publisher therefore either recorded its pid before this drain (and is
+    /// in the returned batch, which the caller signals) or observes an
+    /// `Abandoned` record and becomes the child's own cleanup owner. There is
+    /// no third state in which a recorded pid is dropped unseen, and each
+    /// reservation receives exactly one disposition.
+    ///
+    /// The returned count is the number of reservations that were abandoned
+    /// without ever recording a pid: those are the only children this drain
+    /// cannot name.
+    #[cfg(unix)]
+    fn drain_and_abandon() -> (Vec<Entry>, usize) {
+        registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain_and_abandon()
+    }
+
+    /// The pidfd a registry entry owns, if this platform has one.
+    #[cfg(unix)]
+    fn entry_pidfd(entry: &Entry) -> Option<std::os::unix::io::RawFd> {
+        #[cfg(target_os = "linux")]
+        {
+            entry.pidfd.as_ref().map(std::os::fd::AsRawFd::as_raw_fd)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = entry;
+            None
+        }
+    }
+
+    /// Signals one entry through the single ownership-checked helper.
+    #[cfg(unix)]
+    fn signal_entry(entry: &Entry, cutoff: Instant) {
+        signal_owned(entry.pid, entry_pidfd(entry), cutoff);
+    }
+
+    /// Signals one already-proved child.
+    ///
+    /// The pidfd, when present, is the exact process handle; the numeric group
+    /// signal is additionally guarded by the reap-lock ownership proof in
+    /// [`super::signal_owned_group`].
+    #[cfg(unix)]
+    fn signal_owned(pid: u32, pidfd: Option<std::os::unix::io::RawFd>, cutoff: Instant) {
+        let _ = super::signal_owned_group(pid, pidfd, cutoff);
+    }
+
+    /// Waits, bounded, for one signalled entry to disappear.
+    ///
+    /// Each iteration re-proves ownership and reaps the root under one
+    /// acquisition of the reap lock, so no ordinary reaper can release the pid
+    /// between a proof and the group signal, and this reap can never land in
+    /// another reaper's proof window.
+    #[cfg(unix)]
+    fn reap_entry(entry: &Entry, cutoff: Instant) -> bool {
+        reap_owned(entry.pid, entry_pidfd(entry), cutoff)
+    }
+
+    /// Waits, bounded, for one already-signalled child to disappear.
+    ///
+    /// Each iteration re-proves ownership and reaps the root under one
+    /// acquisition of the reap lock, so no ordinary reaper can release the pid
+    /// between a proof and the group signal, and this reap can never land in
+    /// another reaper's proof window. A pidfd observation is exact where the
+    /// platform has one, and only a real status or `ECHILD` counts as proof.
+    #[cfg(unix)]
+    fn reap_owned(pid: u32, pidfd: Option<std::os::unix::io::RawFd>, cutoff: Instant) -> bool {
+        loop {
+            #[cfg(any(test, feature = "workspace-io-fault"))]
+            pause_sweep_reap_for_test(pid);
+            let Some(_serial) = super::reap_serial_before(cutoff) else {
+                return false;
+            };
+            let signal = super::signal_owned_group_locked(pid, pidfd);
+            let reaped = signal == super::GroupDecision::Released
+                || (signal == super::GroupDecision::Signalled
+                    && super::wait_reaped_once(pid, pidfd) == super::ReapObservation::Reaped);
+            drop(_serial);
+            if reaped {
+                // `pid` (reaped), or ECHILD (another owner already reaped
+                // it): either way no child of this exact identity remains.
+                return true;
+            }
+            let now = Instant::now();
+            if now >= cutoff {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5).min(cutoff.saturating_duration_since(now)));
+        }
+    }
+
+    /// Signals and reaps every registered child. Returns the number whose
+    /// disappearance could not be proven before the sweep's hard cap.
+    ///
+    /// The first call latches the spawn fence: new spawns are refused before
+    /// their syscall, and reservations that already crossed the fence are
+    /// waited for until they publish. The loop signals the entire visible batch
+    /// *before* it waits on any root, then re-drains after the wait, so a
+    /// reservation that publishes while one root is being reaped is signalled
+    /// by the same loop instead of being counted and dropped. Quiescence is
+    /// re-read after the wait, never taken from the pre-wait snapshot.
+    ///
+    /// At the hard cap `deadline + LATE_PUBLISHER_GRACE` one final drain runs
+    /// under the registry lock: everything visible is signalled and reaped
+    /// under a short grace before it is counted, and the latch hands any still
+    /// unpublished reservation to its own publisher. A published pid is
+    /// therefore never left unsignalled by this sweep.
+    pub fn sweep(deadline: Instant) -> usize {
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        note_sweep_started_for_test();
+        #[cfg(unix)]
+        {
+            let hard_deadline = deadline + super::LATE_PUBLISHER_GRACE;
+            {
+                let mut state = registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.closing = true;
+                WAKE.notify_all();
+            }
+            let mut unproven = 0usize;
+            loop {
+                let entries = drain_entries();
+                // Signal the whole visible batch first. A wait on one root must
+                // never delay the kill of another visible child.
+                let signal_cutoff = Instant::now() + super::CLEANUP_GRACE;
+                for entry in &entries {
+                    signal_entry(entry, signal_cutoff);
+                }
+                let now = Instant::now();
+                let reap_cutoff = if now < hard_deadline {
+                    hard_deadline
+                } else {
+                    now + super::CLEANUP_GRACE
+                };
+                for entry in &entries {
+                    if !reap_entry(entry, reap_cutoff) {
+                        unproven = unproven.saturating_add(1);
+                    }
+                }
+                if is_quiescent() {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= hard_deadline {
+                    // The cap bounds waiting, not cleanup. A reservation that
+                    // published or recorded a pid during the wait above is
+                    // drained here and signalled before anything is counted.
+                    //
+                    // Every visible root is signalled first and only then
+                    // reaped: an early root's reap wait must not consume the
+                    // shared grace before a later root has been signalled.
+                    let (late, unrecorded) = drain_and_abandon();
+                    let late_cutoff = Instant::now() + super::CLEANUP_GRACE;
+                    for entry in &late {
+                        signal_entry(entry, late_cutoff);
+                    }
+                    for entry in &late {
+                        if !reap_entry(entry, late_cutoff) {
+                            unproven = unproven.saturating_add(1);
+                        }
+                    }
+                    // A reservation that never recorded a pid cannot be
+                    // signalled here; its publisher cleans it up on publish.
+                    unproven = unproven.saturating_add(unrecorded);
+                    break;
+                }
+                let wait = hard_deadline
+                    .saturating_duration_since(now)
+                    .min(super::LATE_PUBLISHER_POLL);
+                let state = registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = WAKE
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            unproven
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = deadline;
+            0
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn sweep_pid(pid: u32, deadline: Instant) -> bool {
+        let entry = {
+            let mut state = registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let id = state
+                .reservations
+                .iter()
+                .find(|(_, record)| record.pid == Some(pid) && record.has_live_pid())
+                .map(|(id, _)| *id);
+            id.and_then(|id| state.reservations.get_mut(&id))
+                .and_then(Reservation::take_entry)
+        };
+        entry.is_some_and(|entry| {
+            signal_entry(&entry, deadline);
+            reap_entry(&entry, deadline)
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub fn sweep_pid(_pid: u32, _deadline: Instant) -> bool {
+        false
+    }
+
+    /// A child whose owner could not prove its tree gone, retained together
+    /// with the exact exit-sweep record that keeps naming it.
+    ///
+    /// The record is the ownership token: it is dropped only after a later
+    /// bounded reaper proves the root gone, so a long-lived managed caller
+    /// cannot accumulate unreachable forgotten registrations and the exit
+    /// sweep can still see the tree until that proof exists.
+    #[cfg(unix)]
+    struct RetainedChild {
+        pid: u32,
+        child: super::Child,
+        registration: SpawnRegistration,
+    }
+
+    /// One atomic nonblocking reap attempt for a retained child.
+    ///
+    /// This is the same protocol and lock order as [`attempt_recorded_reap`],
+    /// but it revalidates the retained entry's exact `Published` registration
+    /// id and pid. A sweep claim leaves a `Drained` tombstone, so the
+    /// reclaimer performs no numeric signal and no reap and then drops the
+    /// retained entry without disturbing the sweep's local ownership. A proven
+    /// reap retires the record before either lock drops. No wait, sleep,
+    /// callback or test hook runs under either lock.
+    #[cfg(unix)]
+    fn attempt_retained_reap(entry: &RetainedChild, cutoff: Instant) -> OwnedReapAttempt {
+        let (outcome, group_signalled) = {
+            let Some(pair) = acquire_reap_pair(cutoff) else {
+                return OwnedReapAttempt::Unproven;
+            };
+            let _serial = pair._serial;
+            let mut state = pair.state;
+            let id = entry.registration.id;
+            let Some(record) = state.reservations.get_mut(&id) else {
+                return OwnedReapAttempt::NotOwned;
+            };
+            if !published_child_is_owned(record.state, record.pid, entry.pid) {
+                return OwnedReapAttempt::NotOwned;
+            }
+            let pidfd = record_pidfd(record);
+            let decision = super::signal_owned_group_locked_quiet(entry.pid, pidfd);
+            let outcome = if decision == super::GroupDecision::Released
+                || (decision == super::GroupDecision::Signalled
+                    && super::wait_reaped_once(entry.pid, pidfd) == super::ReapObservation::Reaped)
+            {
+                state.reservations.remove(&id);
+                OwnedReapAttempt::Reaped
+            } else {
+                OwnedReapAttempt::Unproven
+            };
+            (outcome, decision == super::GroupDecision::Signalled)
+        };
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        if group_signalled {
+            super::note_group_signal_observed_for_test(entry.pid);
+        }
+        #[cfg(not(any(test, feature = "workspace-io-fault")))]
+        let _ = group_signalled;
+        outcome
+    }
+
+    #[cfg(unix)]
+    static RETAINED: Mutex<Vec<RetainedChild>> = Mutex::new(Vec::new());
+    #[cfg(unix)]
+    static RETAINED_WAKE: Condvar = Condvar::new();
+    #[cfg(unix)]
+    static RETAINED_REAPER: OnceLock<()> = OnceLock::new();
+    /// Test-only: hold the reclaimer off a deterministically observable
+    /// retained entry.
+    #[cfg(all(unix, any(test, feature = "workspace-io-fault")))]
+    static RETAINED_REAPER_PAUSED: super::AtomicBool = super::AtomicBool::new(false);
+
+    /// Test-only: pause or resume the retained-child reclaimer.
+    #[cfg(all(unix, any(test, feature = "workspace-io-fault")))]
+    pub fn pause_retained_reaper_for_test(paused: bool) {
+        RETAINED_REAPER_PAUSED.store(paused, Ordering::SeqCst);
+        RETAINED_WAKE.notify_all();
+    }
+
+    /// Test-only: park the retained reclaimer after it selected one exact
+    /// retained entry and before its atomic ownership-checked attempt.
+    ///
+    /// This is the retained-reaper equivalent of the worker eligibility seam:
+    /// the reclaimer held a live registration first, and only then did the
+    /// exit sweep claim the record. The atomic attempt must revalidate and
+    /// leave the sweep's still-unreaped child untouched. Inert unless the
+    /// process was started with the park-file variables.
+    #[cfg(all(unix, any(test, feature = "workspace-io-fault")))]
+    fn pause_retained_decision_for_test(pid: u32) {
+        let Some(park) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_RETAINED_DECISION_PARK_FILE")
+        else {
+            return;
+        };
+        // One-shot, like the other ownership seams.
+        if std::path::Path::new(&park).exists() {
+            return;
+        }
+        if std::fs::write(&park, pid.to_string()).is_err() {
+            return;
+        }
+        let Some(release) =
+            std::env::var_os("RUSTSCRIPT_AGENT_TEST_RETAINED_DECISION_RELEASE_FILE")
+        else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !std::path::Path::new(&release).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Test-only: record one retained attempt's ownership disposition.
+    #[cfg(all(unix, any(test, feature = "workspace-io-fault")))]
+    fn note_retained_attempt_for_test(pid: u32, disposition: &str) {
+        let Some(path) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_RETAINED_ATTEMPT_MARKER") else {
+            return;
+        };
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{pid} {disposition}");
+        }
+    }
+
+    /// Starts the retained-child reclaimer exactly once after a successful
+    /// start.
+    ///
+    /// A failed thread start must not latch: the entries stay in `RETAINED`
+    /// (the exit sweep can still name them) and the next unproven teardown
+    /// retries. The start mutex keeps concurrent first teardowns from spawning
+    /// two reapers.
+    #[cfg(unix)]
+    fn start_reaper_once(once: &OnceLock<()>, start: impl FnOnce() -> std::io::Result<()>) -> bool {
+        static START: Mutex<()> = Mutex::new(());
+        if once.get().is_some() {
+            return true;
+        }
+        let _serial = START
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if once.get().is_some() {
+            return true;
+        }
+        match start() {
+            Ok(()) => {
+                let _ = once.set(());
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Hands an unproven child and its exit-sweep record to the reclaimer.
+    ///
+    /// The reclaimer retries the same ownership-checked group signal and reap
+    /// as the exit sweep; the record and child disappear only after the root
+    /// is proven gone. If the reclaimer thread cannot be started, the entries
+    /// stay in the list and remain owned by the exit sweep; the next unproven
+    /// teardown retries the start.
+    #[cfg(unix)]
+    pub(super) fn retain_unproven(pid: u32, child: super::Child, registration: SpawnRegistration) {
+        RETAINED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(RetainedChild {
+                pid,
+                child,
+                registration,
+            });
+        start_reaper_once(&RETAINED_REAPER, || {
+            thread::Builder::new()
+                .name("bounded-process-retained-reaper".to_string())
+                .spawn(reap_retained_children)
+                .map(|_| ())
+        });
+        RETAINED_WAKE.notify_all();
+    }
+
+    #[cfg(unix)]
+    fn reap_retained_children() {
+        loop {
+            let mut retained = RETAINED
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if retained.is_empty() {
+                let _ = RETAINED_WAKE
+                    .wait_timeout(retained, Duration::from_millis(50))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            }
+            #[cfg(any(test, feature = "workspace-io-fault"))]
+            if RETAINED_REAPER_PAUSED.load(Ordering::SeqCst) {
+                drop(retained);
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let batch = std::mem::take(&mut *retained);
+            drop(retained);
+            let mut survivors = Vec::new();
+            for entry in batch {
+                #[cfg(any(test, feature = "workspace-io-fault"))]
+                pause_retained_decision_for_test(entry.pid);
+                // One bounded atomic attempt per entry: revalidation, the
+                // group decision, the signal and the nonblocking reap all stay
+                // under the shared reap serialization and registry locks.
+                let attempt = attempt_retained_reap(&entry, Instant::now() + super::CLEANUP_GRACE);
+                #[cfg(any(test, feature = "workspace-io-fault"))]
+                note_retained_attempt_for_test(
+                    entry.pid,
+                    match attempt {
+                        OwnedReapAttempt::Reaped => "reaped",
+                        OwnedReapAttempt::NotOwned => "swept",
+                        OwnedReapAttempt::Unproven => "retained",
+                    },
+                );
+                match attempt {
+                    // Proven gone, or the exit sweep claimed the exact record
+                    // and now owns the child. Dropping this entry releases the
+                    // registration (a no-op or a tombstone removal) and the
+                    // retained pipes without any numeric process operation.
+                    OwnedReapAttempt::Reaped | OwnedReapAttempt::NotOwned => drop(entry),
+                    OwnedReapAttempt::Unproven => survivors.push(entry),
+                }
+            }
+            let mut retained = RETAINED
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            retained.extend(survivors);
+            let pending = !retained.is_empty();
+            drop(retained);
+            if pending {
+                // Do not spin on a root that is still dying or stuck.
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// Whether `pid` still has a live exit-sweep record.
+    pub fn contains(pid: u32) -> bool {
+        registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reservations
+            .values()
+            .any(|record| record.pid == Some(pid) && record.has_live_pid())
+    }
+
+    /// Test-only: park the sweep inside the reap wait for `pid`.
+    ///
+    /// This reproduces the window where one root consumes the sweep's remaining
+    /// budget while another reservation publishes. Inert unless the process was
+    /// started with the park-file variable.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    fn pause_sweep_reap_for_test(pid: u32) {
+        let Some(marker) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_SWEEP_REAP_PARK_FILE") else {
+            return;
+        };
+        // One-shot: an ordinary reaper sharing this helper must observe that
+        // the sweep already owns the deterministic reap window instead of
+        // parking on the same release. Existing single-reaper tests are
+        // unaffected.
+        if std::path::Path::new(&marker).exists() {
+            return;
+        }
+        if std::fs::write(&marker, pid.to_string()).is_err() {
+            return;
+        }
+        let Some(release) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_SWEEP_REAP_RELEASE_FILE")
+        else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !std::path::Path::new(&release).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    mod release_cleanup_tests {
+        use super::*;
+
+        #[test]
+        fn only_a_still_recorded_exact_pid_may_be_cleaned_up() {
+            assert!(recorded_child_is_owned(
+                ReservationState::Recorded,
+                Some(7),
+                7
+            ));
+            assert!(!recorded_child_is_owned(
+                ReservationState::Drained,
+                Some(7),
+                7
+            ));
+            assert!(!recorded_child_is_owned(
+                ReservationState::Published,
+                Some(7),
+                7
+            ));
+            assert!(!recorded_child_is_owned(
+                ReservationState::Abandoned,
+                Some(7),
+                7
+            ));
+            assert!(!recorded_child_is_owned(
+                ReservationState::Recorded,
+                Some(8),
+                7
+            ));
+            assert!(!recorded_child_is_owned(
+                ReservationState::Recorded,
+                None,
+                7
+            ));
+        }
+
+        #[test]
+        fn only_a_still_published_exact_pid_belongs_to_the_retained_reclaimer() {
+            assert!(published_child_is_owned(
+                ReservationState::Published,
+                Some(7),
+                7
+            ));
+            assert!(!published_child_is_owned(
+                ReservationState::Recorded,
+                Some(7),
+                7
+            ));
+            assert!(!published_child_is_owned(
+                ReservationState::Drained,
+                Some(7),
+                7
+            ));
+            assert!(!published_child_is_owned(
+                ReservationState::Abandoned,
+                Some(7),
+                7
+            ));
+            assert!(!published_child_is_owned(
+                ReservationState::Published,
+                Some(8),
+                7
+            ));
+            assert!(!published_child_is_owned(
+                ReservationState::Published,
+                None,
+                7
+            ));
+        }
+
+        #[test]
+        fn a_failed_reaper_start_does_not_latch_and_retries_once() {
+            let once = OnceLock::new();
+            assert!(!start_reaper_once(&once, || Err(std::io::Error::from(
+                std::io::ErrorKind::Other
+            ))));
+            assert!(
+                once.get().is_none(),
+                "a failed start must leave the reaper retryable"
+            );
+            assert!(start_reaper_once(&once, || Ok(())));
+            assert!(once.get().is_some(), "the successful start must latch");
+            assert!(start_reaper_once(&once, || panic!(
+                "a started reaper must never be spawned twice"
+            )));
+        }
+    }
+
+    /// Both losing actors share one bounded lock-pair acquisition. A held
+    /// registry must end an attempt at its cutoff, while the contender must
+    /// never hold `REAP_SERIAL` across that wait.
+    #[cfg(all(test, unix))]
+    mod reap_pair_tests {
+        use super::*;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
+
+        /// Serializes the two tests that hold the process-global registry.
+        static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+        fn spawn_group_child() -> Child {
+            let mut command = Command::new("/bin/sleep");
+            command
+                .arg("30")
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command.spawn().expect("spawn a grouped reap-pair child")
+        }
+
+        fn reset_contention() {
+            REAP_PAIR_CONTENTIONS.store(0, Ordering::SeqCst);
+        }
+
+        fn wait_for_contention() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while REAP_PAIR_CONTENTIONS.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the attempt never observed the held registry"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// The contender may only hold the shared reap lock for the brief
+        /// try-lock itself. If it blocks on the registry under that lock, this
+        /// loop cannot acquire it while the registry stays held.
+        fn assert_reap_lock_free_while_registry_held() {
+            let deadline = Instant::now() + Duration::from_millis(750);
+            loop {
+                match super::super::REAP_SERIAL.try_lock() {
+                    Ok(guard) => {
+                        drop(guard);
+                        return;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        drop(poisoned.into_inner());
+                        return;
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "the contending attempt blocked the shared reap lock while the \
+                             registry was held"
+                        );
+                    }
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn process_exists(pid: u32) -> bool {
+            unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        }
+
+        fn assert_reaped(t: &str, pid: u32) {
+            assert!(
+                !process_exists(pid),
+                "the retry must reap the owned child through {t}: pid={pid}"
+            );
+        }
+
+        #[test]
+        fn recorded_actor_returns_bounded_on_a_held_registry_and_keeps_the_record() {
+            let _test_serial = TEST_SERIAL
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(mut reservation) = begin_spawn() else {
+                return;
+            };
+            let mut child = spawn_group_child();
+            let pid = child.id();
+            assert!(reservation.record_spawned(pid), "the child must record");
+            let id = reservation.id;
+
+            let held = registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            reset_contention();
+            let cutoff = Instant::now() + Duration::from_millis(200);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = thread::spawn(move || {
+                let started = Instant::now();
+                let attempt = attempt_recorded_reap(id, pid, cutoff);
+                let _ = tx.send((attempt, started.elapsed()));
+            });
+            wait_for_contention();
+            assert_reap_lock_free_while_registry_held();
+            let (attempt, elapsed) = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("a held registry must end the attempt at its cutoff");
+            assert_eq!(
+                attempt,
+                OwnedReapAttempt::Unproven,
+                "a timed-out pair must keep the record, never report a reap"
+            );
+            assert!(
+                elapsed < Duration::from_millis(900),
+                "the held-registry attempt escaped its cutoff: {elapsed:?}"
+            );
+            let record = held
+                .reservations
+                .get(&id)
+                .expect("the recorded reservation must survive the timed-out attempt");
+            assert_eq!(record.state, ReservationState::Recorded);
+            assert_eq!(record.pid, Some(pid));
+            worker.join().expect("recorded attempt thread");
+
+            drop(held);
+            let retry_deadline = Instant::now() + Duration::from_secs(2);
+            let mut retried = OwnedReapAttempt::Unproven;
+            while Instant::now() < retry_deadline {
+                retried =
+                    attempt_recorded_reap(id, pid, Instant::now() + Duration::from_millis(200));
+                if retried == OwnedReapAttempt::Reaped {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                retried,
+                OwnedReapAttempt::Reaped,
+                "the bounded retry must reap the still-owned record"
+            );
+            assert!(
+                !registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .reservations
+                    .contains_key(&id),
+                "a proven reap must retire the record"
+            );
+            assert_reaped("the worker attempt", pid);
+            drop(reservation);
+            let _ = child.wait();
+        }
+
+        #[test]
+        fn retained_actor_returns_bounded_on_a_held_registry_and_keeps_the_record() {
+            let _test_serial = TEST_SERIAL
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(mut reservation) = begin_spawn() else {
+                return;
+            };
+            let child = spawn_group_child();
+            let pid = child.id();
+            assert!(reservation.record_spawned(pid), "the child must record");
+            let registration = reservation
+                .publish(pid)
+                .expect("the retained child must publish");
+            let registration_id = registration.id;
+            let entry = RetainedChild {
+                pid,
+                child,
+                registration,
+            };
+
+            let held = registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            reset_contention();
+            let cutoff = Instant::now() + Duration::from_millis(200);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = thread::spawn(move || {
+                let started = Instant::now();
+                let attempt = attempt_retained_reap(&entry, cutoff);
+                let elapsed = started.elapsed();
+                let _ = tx.send((attempt, elapsed));
+                entry
+            });
+            wait_for_contention();
+            assert_reap_lock_free_while_registry_held();
+            let (attempt, elapsed) = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("a held registry must end the attempt at its cutoff");
+            assert_eq!(
+                attempt,
+                OwnedReapAttempt::Unproven,
+                "a timed-out pair must keep the retained record, never report a reap"
+            );
+            assert!(
+                elapsed < Duration::from_millis(900),
+                "the held-registry retained attempt escaped its cutoff: {elapsed:?}"
+            );
+            let record = held
+                .reservations
+                .get(&registration_id)
+                .expect("the published reservation must survive the timed-out attempt");
+            assert_eq!(record.state, ReservationState::Published);
+            assert_eq!(record.pid, Some(pid));
+
+            drop(held);
+            let entry = worker.join().expect("retained attempt thread");
+            let retry_deadline = Instant::now() + Duration::from_secs(2);
+            let mut retried = OwnedReapAttempt::Unproven;
+            while Instant::now() < retry_deadline {
+                retried =
+                    attempt_retained_reap(&entry, Instant::now() + Duration::from_millis(200));
+                if retried == OwnedReapAttempt::Reaped {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                retried,
+                OwnedReapAttempt::Reaped,
+                "the bounded retry must reap the still-published record"
+            );
+            assert!(
+                !registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .reservations
+                    .contains_key(&registration_id),
+                "a proven retained reap must retire the record"
+            );
+            assert_reaped("the retained attempt", pid);
+            drop(entry);
+        }
+    }
+}
+
+pub(crate) use spawn_registry::SpawnRegistration;
+#[cfg(all(unix, any(test, feature = "workspace-io-fault")))]
+pub use spawn_registry::pause_retained_reaper_for_test;
+
+/// Test-only: hold the process-wide reap serialization lock.
+///
+/// Every ownership-checked group signal and every ordinary reap takes this
+/// lock. A test that holds it models another reaper that owns the group
+/// decision while an ordinary cleanup runs; the cleanup must then leave the
+/// tree pending instead of reporting it clean.
+#[cfg(all(unix, any(test, feature = "workspace-io-fault")))]
+#[doc(hidden)]
+pub fn hold_reap_serial_for_test() -> MutexGuard<'static, ()> {
+    REAP_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Signals and reaps every child this process spawned that is still
+/// registered, including one whose owning worker is parked before converting
+/// its spawn reservation into a process-table record. Returns the number of
+/// children whose disappearance could not be proven before `deadline`.
+///
+/// This is the final exit guarantee: callers run it immediately before
+/// `std::process::exit`, which cannot join the worker that would otherwise
+/// convert and kill the child.
+pub fn sweep_spawned_children(deadline: Instant) -> usize {
+    spawn_registry::sweep(deadline)
+}
+
+/// Test-only: signals and reaps one registered child by pid without touching
+/// children spawned by concurrent tests. Returns true when it is gone.
+#[cfg(any(test, feature = "workspace-io-fault"))]
+#[doc(hidden)]
+pub fn sweep_registered_child_for_test(pid: u32, deadline: Instant) -> bool {
+    spawn_registry::sweep_pid(pid, deadline)
+}
+
+/// Test-only: whether `pid` still has a live exit-sweep registration.
+#[cfg(any(test, feature = "workspace-io-fault"))]
+#[doc(hidden)]
+pub fn registered_child_for_test(pid: u32) -> bool {
+    spawn_registry::contains(pid)
+}
+
+#[cfg(target_os = "linux")]
+static PIDFD_OPEN_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+/// Test-only: make the next `count` pidfd acquisitions fail. This covers the
+/// initial acquisition at spawn and the retained handle's lazy retry, so the
+/// wait-status fallback can be exercised deterministically.
+#[doc(hidden)]
+pub fn fail_next_pidfd_opens_for_test(count: usize) {
+    #[cfg(target_os = "linux")]
+    PIDFD_OPEN_FAILURES.store(count, Ordering::SeqCst);
+    #[cfg(not(target_os = "linux"))]
+    let _ = count;
+}
 
 /// Cooperative cancellation shared by a request and its owner.
 #[derive(Clone, Debug)]
@@ -131,6 +2211,39 @@ pub struct BoundedProcessRequest {
     pub total_limit: usize,
     /// Optional owner cancellation token.
     pub cancellation_token: Option<CancellationToken>,
+    /// One-shot boundary that runs after every fallible request validation and
+    /// cwd/environment setup, immediately before the OS spawn syscall itself.
+    ///
+    /// The owning capability enters its publication fence here, so a fence can
+    /// never be consumed before the syscall can actually happen and cannot
+    /// regress after the `on_spawned` hook recorded it.
+    pub before_spawn: Option<Arc<dyn Fn() -> Result<(), BoundedProcessError> + Send + Sync>>,
+    /// Optional sink that receives the partially initialized child when a
+    /// post-spawn setup step fails. The caller keeps ownership and can only
+    /// release it after an independently proven reap and worker exit.
+    pub retain_on_setup_failure: Option<Arc<Mutex<Option<BoundedProcessHandle>>>>,
+    /// One-shot native publication boundary. It runs immediately after the OS
+    /// spawn syscall succeeded and before any capture/setup step that can fail,
+    /// so an owner can record the irreversible point exactly. The exact OS pid
+    /// is passed out.
+    pub on_spawned: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    /// Test-only deterministic failure after the OS spawn succeeded. The child
+    /// is still terminated through the ordinary abort path.
+    pub post_spawn_failure: bool,
+    /// Test-only deterministic failure while starting the stderr drainer. The
+    /// already-started stdout drainer and the child are retained.
+    pub stderr_drainer_failure: bool,
+    /// Test-only: withhold the tree-cleanup proof after the kill so a bounded
+    /// teardown and the destructor can be measured against one cutoff.
+    pub stall_tree_cleanup: bool,
+    /// Linux-only: launch through the pre-exec gate so the direct child cannot
+    /// execute tool code before the spawn registry records its pid.
+    ///
+    /// This is enabled only by the packaged `tools serve` path, whose
+    /// `std::process::exit` cannot join a worker parked in the
+    /// spawn-before-record window. Every other caller keeps the legacy direct
+    /// spawn, and non-Linux builds ignore the flag.
+    pub exec_gate: bool,
 }
 
 impl fmt::Debug for BoundedProcessRequest {
@@ -150,6 +2263,10 @@ impl fmt::Debug for BoundedProcessRequest {
             .field("stderr_limit", &self.stderr_limit)
             .field("total_limit", &self.total_limit)
             .field("cancellation_present", &self.cancellation_token.is_some())
+            .field("on_spawned_present", &self.on_spawned.is_some())
+            .field("post_spawn_failure", &self.post_spawn_failure)
+            .field("stall_tree_cleanup", &self.stall_tree_cleanup)
+            .field("exec_gate", &self.exec_gate)
             .finish()
     }
 }
@@ -205,7 +2322,24 @@ impl BoundedProcessRequest {
             stderr_limit: DEFAULT_OUTPUT_BYTES,
             total_limit: DEFAULT_OUTPUT_BYTES,
             cancellation_token: None,
+            before_spawn: None,
+            retain_on_setup_failure: None,
+            on_spawned: None,
+            post_spawn_failure: false,
+            stderr_drainer_failure: false,
+            stall_tree_cleanup: false,
+            exec_gate: false,
         }
+    }
+
+    /// Enables the Linux pre-exec gate for this request.
+    ///
+    /// Only the packaged `tools serve` server enables this; it is a no-op on
+    /// every non-Linux build.
+    #[doc(hidden)]
+    pub fn with_exec_gate(mut self) -> Self {
+        self.exec_gate = true;
+        self
     }
 
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
@@ -240,6 +2374,60 @@ impl BoundedProcessRequest {
 
     pub fn with_cancellation_token(mut self, token: CancellationToken) -> Self {
         self.cancellation_token = Some(token);
+        self
+    }
+
+    /// Installs the one-shot fence boundary. The hook runs once, after request
+    /// validation and cwd/environment setup, immediately before the OS spawn
+    /// syscall. Returning an error prevents the spawn entirely.
+    pub fn with_before_spawn(
+        mut self,
+        before_spawn: Arc<dyn Fn() -> Result<(), BoundedProcessError> + Send + Sync>,
+    ) -> Self {
+        self.before_spawn = Some(before_spawn);
+        self
+    }
+
+    /// Installs the one-shot native publication boundary. The hook runs once,
+    /// immediately after the OS spawn syscall succeeded, before pidfd/job,
+    /// stdio capture, drainer or stdin-worker setup can fail.
+    pub fn with_on_spawned(mut self, on_spawned: Arc<dyn Fn(u32) + Send + Sync>) -> Self {
+        self.on_spawned = Some(on_spawned);
+        self
+    }
+
+    /// Installs the ownership sink used when a post-spawn setup step fails.
+    #[doc(hidden)]
+    pub fn with_setup_failure_sink(
+        mut self,
+        sink: Arc<Mutex<Option<BoundedProcessHandle>>>,
+    ) -> Self {
+        self.retain_on_setup_failure = Some(sink);
+        self
+    }
+
+    /// Test-only: force a setup failure after the OS spawn succeeded. Production
+    /// callers never set it; the abort path and publication boundary stay the
+    /// same as a real post-spawn setup failure.
+    #[doc(hidden)]
+    pub fn with_post_spawn_failure_for_test(mut self) -> Self {
+        self.post_spawn_failure = true;
+        self
+    }
+
+    /// Test-only: fail the stderr drainer setup after the stdout drainer
+    /// started, retaining both the child and the unfinished drainer.
+    #[doc(hidden)]
+    pub fn with_stderr_drainer_failure_for_test(mut self) -> Self {
+        self.stderr_drainer_failure = true;
+        self
+    }
+
+    /// Test-only: after the kill, leave the tree-cleanup proof pending. The
+    /// child is really killed; only the proof wait is withheld.
+    #[doc(hidden)]
+    pub fn with_tree_cleanup_stall_for_test(mut self) -> Self {
+        self.stall_tree_cleanup = true;
         self
     }
 
@@ -536,12 +2724,23 @@ pub enum BoundedProcessError {
     Spawn(SpawnError),
     DeadlineElapsed,
     Cancelled,
-    WaitFailed { os_code: Option<i32> },
+    WaitFailed {
+        os_code: Option<i32>,
+    },
     StdinClosed,
     StdinTooLarge,
-    StdinWriteFailed { os_code: Option<i32> },
-    DrainFailed { stream: LogStream },
+    StdinWriteFailed {
+        os_code: Option<i32>,
+    },
+    DrainFailed {
+        stream: LogStream,
+    },
     WorkerFailed,
+    /// The per-call publication fence refused the spawn before the syscall.
+    Publication(LifecycleError),
+    /// The exit sweep already latched the process-wide spawn fence, so no new
+    /// child may be created. No syscall and no native effect occurred.
+    ShuttingDown,
 }
 
 impl fmt::Display for BoundedProcessError {
@@ -559,6 +2758,12 @@ impl fmt::Display for BoundedProcessError {
             }
             Self::DrainFailed { stream } => write!(formatter, "{} drain failed", stream.name()),
             Self::WorkerFailed => formatter.write_str("process worker failed"),
+            Self::Publication(error) => {
+                write!(formatter, "publication refused: {}", error.message())
+            }
+            Self::ShuttingDown => {
+                formatter.write_str("process spawn refused: the exit sweep is closing")
+            }
         }
     }
 }
@@ -590,6 +2795,65 @@ fn spawn_error(error: &std::io::Error) -> SpawnError {
     SpawnError {
         kind,
         os_code: error.raw_os_error(),
+    }
+}
+
+/// The typed failure for a gate release that did not confirm a clean exec.
+///
+/// A confirmed exec errno or a release that was never written always remains a
+/// typed spawn failure, regardless of who owned the reservation when cleanup
+/// ran. Only an ambiguous post-release result that has already been transferred
+/// to the exit sweep keeps the existing shutdown classification; the ambiguous
+/// result may still have executed the tool and keeps its effect separately.
+#[cfg(target_os = "linux")]
+fn gate_release_failure_error(
+    failure: &exec_gate::GateReleaseError,
+    cleanup: spawn_registry::FailedReleaseCleanup,
+) -> BoundedProcessError {
+    if failure.may_have_reached_tool()
+        && cleanup == spawn_registry::FailedReleaseCleanup::Transferred
+    {
+        BoundedProcessError::ShuttingDown
+    } else {
+        BoundedProcessError::Spawn(spawn_error(failure.io()))
+    }
+}
+
+/// Test-only: report the typed gate-failure decision through a file marker.
+///
+/// The marker is written only when the process was started with the marker
+/// variable; it lets a packaged test inspect the ownership disposition and the
+/// effect decision without treating a successful exit as proof.
+#[cfg(all(target_os = "linux", any(test, feature = "workspace-io-fault")))]
+fn note_gate_release_failure_for_test(
+    pid: u32,
+    failure: &exec_gate::GateReleaseError,
+    cleanup: spawn_registry::FailedReleaseCleanup,
+    keep_effect: bool,
+) {
+    let Some(path) = std::env::var_os("RUSTSCRIPT_AGENT_TEST_GATE_RELEASE_FAILURE_MARKER") else {
+        return;
+    };
+    let category = match failure {
+        exec_gate::GateReleaseError::NotReleased(_) => "not_released",
+        exec_gate::GateReleaseError::ExecFailed(_) => "exec_failed",
+        exec_gate::GateReleaseError::Ambiguous(_) => "ambiguous",
+    };
+    let disposition = match cleanup {
+        spawn_registry::FailedReleaseCleanup::Reaped => "reaped",
+        spawn_registry::FailedReleaseCleanup::Retained => "retained",
+        spawn_registry::FailedReleaseCleanup::Transferred => "swept",
+    };
+    let line = format!(
+        "{pid} {category} {disposition} effect={}\n",
+        u8::from(keep_effect)
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -866,6 +3130,8 @@ impl Drop for DrainFinish {
     }
 }
 
+type StdinCloseObserver = Arc<dyn Fn(Instant) + Send + Sync>;
+
 struct StdinState {
     writer: InterruptibleWriter<StdinPipe>,
     #[cfg(windows)]
@@ -878,6 +3144,12 @@ struct StdinState {
     cancellation: CancellationToken,
     deadline: Instant,
     done: Arc<DrainDone>,
+    /// The handle's one absolute teardown cutoff. The close wait re-observes
+    /// it on every iteration so a late-installed instant shortens a parked
+    /// close instead of letting its captured ordinary grace run out.
+    final_cutoff: Arc<Mutex<Option<Instant>>>,
+    /// Observation of the absolute cutoff the close join really used.
+    close_observer: Mutex<Option<StdinCloseObserver>>,
 }
 
 #[cfg(not(windows))]
@@ -892,6 +3164,7 @@ impl StdinState {
         close_after_initial: bool,
         cancellation: CancellationToken,
         deadline: Instant,
+        final_cutoff: Arc<Mutex<Option<Instant>>>,
     ) -> Result<Arc<Self>, std::io::Error> {
         #[cfg(unix)]
         super::shared::set_pipe_nonblocking(&writer)?;
@@ -915,6 +3188,8 @@ impl StdinState {
             cancellation,
             deadline,
             done,
+            final_cutoff,
+            close_observer: Mutex::new(None),
         });
         if !initial.is_empty() {
             let worker_state = Arc::clone(&state);
@@ -949,6 +3224,13 @@ impl StdinState {
         self.writer.close();
         #[cfg(windows)]
         self.windows_write.close();
+    }
+
+    fn cleanup_cutoff(&self) -> Option<Instant> {
+        *self
+            .final_cutoff
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn has_initial_payload(&self) -> bool {
@@ -996,14 +3278,62 @@ impl StdinState {
     }
 
     fn close(&self) -> Result<(), BoundedProcessError> {
+        self.close_until(Instant::now() + CLEANUP_GRACE, false)
+    }
+
+    fn close_within(&self, cutoff: Instant) -> Result<(), BoundedProcessError> {
+        // A bounded teardown already fixed one absolute cutoff. Waiting on a
+        // shorter local floor here would make the stdin proof fail before that
+        // cutoff and disagree with every other cleanup participant.
+        self.close_until(cutoff, true)
+    }
+
+    /// Closes stdin and joins the initial writer only when it really finished.
+    ///
+    /// The ordinary path (`require_proof == false`) keeps its historical
+    /// success: a slow worker is not an IO failure. A bounded teardown
+    /// (`require_proof == true`) reports `WorkerFailed` instead of claiming a
+    /// completed close it could not prove. In both cases a worker that missed
+    /// the deadline keeps its join handle here: it stays owned (the caller's
+    /// worker accounting is unchanged) and the destructor can never block on a
+    /// detached timed-out join.
+    fn close_until(
+        &self,
+        wait_deadline: Instant,
+        require_proof: bool,
+    ) -> Result<(), BoundedProcessError> {
+        if let Some(observer) = self
+            .close_observer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            observer(wait_deadline);
+        }
         self.closed.store(true, Ordering::Release);
         self.force_close_writer();
-        self.done.wait_until(Instant::now() + CLEANUP_GRACE);
-        let _ = self
+        // Re-observe the handle's shared cutoff on every iteration. A teardown
+        // may install it after this ordinary close already started, and that
+        // shorter instant must end the wait exactly as it ends every other
+        // cleanup participant.
+        if !self
+            .done
+            .wait_until_observed(wait_deadline, &|| self.cleanup_cutoff())
+        {
+            return if require_proof {
+                Err(BoundedProcessError::WorkerFailed)
+            } else {
+                Ok(())
+            };
+        }
+        if let Some(handle) = self
             .initial_writer
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .take();
+            .take()
+        {
+            let _ = handle.join();
+        }
         if let Some(error) = self
             .initial_error
             .lock()
@@ -1020,7 +3350,8 @@ impl Drop for StdinState {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         self.force_close_writer();
-        self.done.wait_until(Instant::now() + CLEANUP_GRACE);
+        self.done
+            .wait_until_observed(Instant::now() + CLEANUP_GRACE, &|| self.cleanup_cutoff());
         let _ = self
             .initial_writer
             .get_mut()
@@ -1032,6 +3363,7 @@ impl Drop for StdinState {
 #[cfg(target_os = "linux")]
 mod linux_pidfd {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::atomic::Ordering;
 
     use super::ProcessStatus;
 
@@ -1041,6 +3373,15 @@ mod linux_pidfd {
 
     impl PidFd {
         pub(super) fn open(pid: u32) -> std::io::Result<Self> {
+            #[cfg(target_os = "linux")]
+            if super::PIDFD_OPEN_FAILURES
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    (remaining > 0).then(|| remaining - 1)
+                })
+                .is_ok()
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+            }
             let pid = libc::pid_t::try_from(pid).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "pid out of range")
             })?;
@@ -1059,6 +3400,11 @@ mod linux_pidfd {
                 // ownership and will close it on Drop.
                 fd: unsafe { OwnedFd::from_raw_fd(fd) },
             })
+        }
+
+        /// The raw pidfd, for the shared ownership-checked group signal.
+        pub(super) fn raw_fd(&self) -> std::os::unix::io::RawFd {
+            self.fd.as_raw_fd()
         }
 
         pub(super) fn send_signal(&self, signal: libc::c_int) -> std::io::Result<()> {
@@ -1123,7 +3469,13 @@ fn waitid_wnowait(
     }))
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+/// Observes whether `pid` exited, without reaping it.
+///
+/// `waitid(WNOWAIT)` keeps the root an owned zombie, so its process-group id
+/// stays reserved for the ownership-checked group signal that follows. A
+/// reaping observation here would free the pid and force the group decision to
+/// skip its signal (`ECHILD`), leaving the descendants alive.
+#[cfg(unix)]
 fn observe_pid_wnowait(pid: u32) -> std::io::Result<Option<ProcessStatus>> {
     let pid = libc::pid_t::try_from(pid)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "pid out of range"))?;
@@ -1186,18 +3538,33 @@ impl DrainDone {
     }
 
     fn wait_until(&self, deadline: Instant) -> bool {
+        self.wait_until_observed(deadline, &|| None)
+    }
+
+    /// Waits until `deadline`, but re-observes a stored absolute cutoff on
+    /// every iteration. A teardown that installs its cutoff while this waiter
+    /// is parked must shorten the wait instead of letting the original grace
+    /// run to completion.
+    fn wait_until_observed<F>(&self, deadline: Instant, stored_cutoff: &F) -> bool
+    where
+        F: Fn() -> Option<Instant>,
+    {
         if self.is_completed() {
             return true;
         }
         let mut done = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         while !*done {
             let now = Instant::now();
+            let deadline = stored_cutoff().map_or(deadline, |cutoff| deadline.min(cutoff));
             if now >= deadline {
                 return false;
             }
             let (guard, timed) = self
                 .cv
-                .wait_timeout(done, deadline.saturating_duration_since(now))
+                .wait_timeout(
+                    done,
+                    deadline.saturating_duration_since(now).min(WAIT_SLICE),
+                )
                 .unwrap_or_else(|error| error.into_inner());
             done = guard;
             if timed.timed_out() && Instant::now() >= deadline {
@@ -1420,34 +3787,86 @@ fn spawn_drainer<R: Read + Send + 'static>(
     })
 }
 
-fn join_stream_drainers(drainers: &mut [StreamDrainer]) -> Result<(), BoundedProcessError> {
-    let wait_deadline = Instant::now() + CLEANUP_GRACE;
+/// Joins whatever drainers completed by `cutoff` and returns the unfinished
+/// ones so ownership stays with the caller for a later proof attempt.
+///
+/// `stored_cutoff` is re-read before every wait so a teardown cutoff installed
+/// after the join started still bounds it.
+fn join_stream_drainers<F>(
+    drainers: Vec<StreamDrainer>,
+    cutoff: Option<Instant>,
+    stored_cutoff: F,
+) -> (Result<(), BoundedProcessError>, Vec<StreamDrainer>)
+where
+    F: Fn() -> Option<Instant>,
+{
+    // One teardown owns exactly one absolute instant. A shorter local floor
+    // here would make a pending drainer report `WorkerFailed` before the
+    // shared budget expired and disagree with every other cleanup participant.
     let mut result = Ok(());
-    for drainer in drainers.iter_mut() {
-        if !drainer.done.wait_until(wait_deadline) {
+    let mut remaining = Vec::new();
+    for mut drainer in drainers {
+        let wait_deadline = match stored_cutoff() {
+            Some(stored) => cutoff
+                .unwrap_or_else(|| Instant::now() + CLEANUP_GRACE)
+                .min(stored),
+            None => cutoff.unwrap_or_else(|| Instant::now() + CLEANUP_GRACE),
+        };
+        if !drainer
+            .done
+            .wait_until_observed(wait_deadline, &stored_cutoff)
+        {
             drainer.close();
-            if !drainer.done.wait_until(Instant::now() + CLEANUP_GRACE) && result.is_ok() {
-                result = Err(BoundedProcessError::WorkerFailed);
+            let close_deadline = match stored_cutoff() {
+                Some(stored) => cutoff
+                    .unwrap_or_else(|| Instant::now() + CLEANUP_GRACE)
+                    .min(stored),
+                None => cutoff.unwrap_or_else(|| Instant::now() + CLEANUP_GRACE),
+            };
+            if !drainer
+                .done
+                .wait_until_observed(close_deadline, &stored_cutoff)
+            {
+                if result.is_ok() {
+                    result = Err(BoundedProcessError::WorkerFailed);
+                }
+                remaining.push(drainer);
                 continue;
             }
         }
-        if drainer.done.is_completed()
-            && let Some(join) = drainer.join.take()
-            && join.join().is_err()
-            && result.is_ok()
-        {
-            result = Err(BoundedProcessError::WorkerFailed);
+        if drainer.done.is_completed() {
+            if let Some(join) = drainer.join.take()
+                && join.join().is_err()
+                && result.is_ok()
+            {
+                result = Err(BoundedProcessError::WorkerFailed);
+            }
+        } else {
+            remaining.push(drainer);
         }
     }
-    result
+    (result, remaining)
 }
 
 fn wait_child_until(
+    process: &ProcessInner,
     child: &mut Child,
     deadline: Instant,
 ) -> Result<ProcessStatus, BoundedProcessError> {
     loop {
-        match child.try_wait() {
+        // A late teardown cutoff owns this wait too: re-observe the one shared
+        // instant every iteration rather than keeping the captured grace.
+        let deadline = process.effective_deadline(deadline);
+        let observed = {
+            // The reap frees the pid; the exit sweep's group observation and
+            // numeric group signal are serialized against it. Never block past
+            // this wait's own deadline for that ordering.
+            let Some(_serial) = reap_serial_before(deadline) else {
+                return Err(BoundedProcessError::DeadlineElapsed);
+            };
+            child.try_wait()
+        };
+        match observed {
             Ok(Some(status)) => return Ok(ProcessStatus::from_exit_status(status)),
             Ok(None) => {
                 let now = Instant::now();
@@ -1462,15 +3881,6 @@ fn wait_child_until(
                 });
             }
         }
-    }
-}
-
-fn abort_spawned_child(mut child: Child, pid: u32) {
-    terminate_process_tree(pid);
-    let _ = child.kill();
-    match wait_child_until(&mut child, Instant::now() + CLEANUP_GRACE) {
-        Ok(_) => {}
-        Err(_) => std::mem::forget(child),
     }
 }
 
@@ -1490,6 +3900,27 @@ enum TreeCleanup {
     Cleaned,
 }
 
+/// Typed result of one attempt at the process tree's group decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TreeCleanupOutcome {
+    /// The group decision completed (signalled, or proven not to be ours) and
+    /// the tree is `Cleaned`.
+    Cleaned,
+    /// The reap lock could not be taken before this attempt's cutoff, so no
+    /// group decision was possible. The tree stays `Pending` and the root
+    /// stays unreaped for a later attempt; this is never reported as clean.
+    DecisionTimedOut,
+    /// The ownership observation proved nothing (for example `EINTR`), so the
+    /// numeric group signal was skipped. The tree stays `Pending` and the root
+    /// stays unreaped for a later bounded attempt; this is never reported as
+    /// clean, even though an exact pidfd signal may have been delivered.
+    DecisionInconclusive,
+    /// This attempt produced no proof: another owner is still cleaning the
+    /// tree, or the test-only stall withheld the `Cleaned` proof after a real
+    /// kill. The tree is not reported clean.
+    Deferred,
+}
+
 struct ChildState {
     child: Option<Child>,
     terminal: Option<ProcessStatus>,
@@ -1507,27 +3938,83 @@ struct TreeCleanupTestHooks {
     last_tree_kill_retained_zombie: AtomicBool,
 }
 
+struct DrainJoinState {
+    joining: bool,
+    /// A *completed* proof. A pending/timed-out attempt is never cached, so a
+    /// later bounded cleanup can still establish the real proof.
+    result: Option<Result<(), BoundedProcessError>>,
+}
+
 struct ProcessInner {
     handle: ProcessHandle,
     pid: u32,
+    /// Exit-time visibility for this OS child, independent of the process
+    /// table. Dropped with the last handle clone.
+    spawn_registration: Option<SpawnRegistration>,
     #[cfg(windows)]
     job: Option<ProcessJob>,
     #[cfg(target_os = "linux")]
-    pidfd: Option<linux_pidfd::PidFd>,
+    pidfd: Mutex<Option<linux_pidfd::PidFd>>,
     deadline: Instant,
     child: Mutex<ChildState>,
     child_wake: Condvar,
     logs: Arc<Mutex<LogStore>>,
-    stdin: Arc<StdinState>,
+    stdin: Option<Arc<StdinState>>,
     drainers: Mutex<Vec<StreamDrainer>>,
-    drainers_result: OnceLock<Result<(), BoundedProcessError>>,
+    drainer_join: Mutex<DrainJoinState>,
+    drainer_join_wake: Condvar,
     drain_stop: Arc<AtomicBool>,
     cancellation: CancellationToken,
+    /// The single absolute cutoff of the teardown that owns this handle. The
+    /// destructor reuses it instead of starting a fresh ordinary grace; the
+    /// stdin close wait observes it through the same shared cell.
+    final_cutoff: Arc<Mutex<Option<Instant>>>,
+    /// Test-only proof withholding after a real tree kill.
+    stall_tree_cleanup: bool,
+    /// Test-only: force the destructor's final reap observation to look
+    /// unproven after a successful group decision.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    destructor_reap_unproven: AtomicBool,
+    /// Test-only observation point for the ordinary (unbounded) drain join, so
+    /// a concurrent bounded teardown can be measured while it is in progress.
+    drain_join_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only synchronization point fired from the foreground wait loop
+    /// immediately before it parks. A test installs a late cutoff only after
+    /// this fires, so the waiter is provably already inside the wait.
+    #[cfg(test)]
+    wait_loop_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(all(test, unix))]
     test_hooks: TreeCleanupTestHooks,
 }
 
 impl ProcessInner {
+    fn note_cutoff(&self, cutoff: Instant) {
+        let mut stored = self
+            .final_cutoff
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if stored.is_none_or(|existing| cutoff < existing) {
+            *stored = Some(cutoff);
+        }
+    }
+
+    fn cleanup_cutoff(&self) -> Option<Instant> {
+        *self
+            .final_cutoff
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+    /// Earliest of the caller's deadline and the absolute teardown cutoff
+    /// currently stored on this handle.
+    ///
+    /// Wait loops call this on every iteration: a cutoff installed by a
+    /// concurrent teardown must shorten a wait that already started, including
+    /// an ordinary harvest or drainer join.
+    fn effective_deadline(&self, deadline: Instant) -> Instant {
+        self.cleanup_cutoff()
+            .map_or(deadline, |cutoff| deadline.min(cutoff))
+    }
+
     fn map_wait_error(error: std::io::Error) -> BoundedProcessError {
         BoundedProcessError::WaitFailed {
             os_code: error.raw_os_error(),
@@ -1536,16 +4023,32 @@ impl ProcessInner {
 
     fn observe_root_exit_locked(
         &self,
-        child: Option<&Child>,
+        child: Option<&mut Child>,
     ) -> Result<Option<ProcessStatus>, BoundedProcessError> {
         #[cfg(target_os = "linux")]
         {
             let _ = child;
-            let pidfd = self
-                .pidfd
-                .as_ref()
-                .ok_or(BoundedProcessError::WaitFailed { os_code: None })?;
-            pidfd.observe_exit_wnowait().map_err(Self::map_wait_error)
+            let mut pidfd = self.pidfd.lock().unwrap_or_else(|error| error.into_inner());
+            if pidfd.is_none() {
+                // Retained handles remember the already acquired pidfd. If it
+                // could not be obtained, retry once lazily here; a failed
+                // retry degrades to the ordinary wait-status observation.
+                *pidfd = linux_pidfd::PidFd::open(self.pid).ok();
+            }
+            if let Some(pidfd) = pidfd.as_ref() {
+                return pidfd.observe_exit_wnowait().map_err(Self::map_wait_error);
+            }
+            drop(pidfd);
+            // No pidfd is usable. The observation must still be non-reaping:
+            // `waitid(WNOWAIT)` reports the exit while the root stays an owned
+            // zombie, so the following group signal can still prove ownership
+            // and kill the descendants. `Child::try_wait` is deliberately not
+            // used here because it reaps the root, after which the group
+            // decision sees `ECHILD` and must skip the signal.
+            let Some(_serial) = reap_serial_before(self.effective_deadline(self.deadline)) else {
+                return Ok(None);
+            };
+            observe_pid_wnowait(self.pid).map_err(Self::map_wait_error)
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         {
@@ -1571,38 +4074,43 @@ impl ProcessInner {
     fn wait_while_cleaning<'a>(
         &'a self,
         mut state: MutexGuard<'a, ChildState>,
+        cutoff: Instant,
     ) -> MutexGuard<'a, ChildState> {
         if state.tree_cleanup == TreeCleanup::Cleaning {
             #[cfg(all(test, unix))]
             self.run_on_wait_for_cleanup_hook();
         }
+        let deadline = self.effective_deadline(self.deadline.min(cutoff));
         while state.tree_cleanup == TreeCleanup::Cleaning {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            // Re-observe the stored cutoff each iteration so a teardown that
+            // installs it while this waiter is parked shortens the wait.
+            let deadline = self.effective_deadline(deadline);
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
             let (guard, wait_result) = self
                 .child_wake
-                .wait_timeout(state, remaining)
+                .wait_timeout(state, remaining.min(WAIT_SLICE))
                 .unwrap_or_else(|error| error.into_inner());
             state = guard;
-            if wait_result.timed_out() && Instant::now() >= self.deadline {
+            if wait_result.timed_out() && Instant::now() >= deadline {
                 break;
             }
         }
         state
     }
 
-    fn cleanup_tree_once(&self) {
+    fn cleanup_tree_once(&self, cutoff: Instant) -> TreeCleanupOutcome {
         {
             let mut state = self.lock_child();
             loop {
                 match state.tree_cleanup {
-                    TreeCleanup::Cleaned => return,
+                    TreeCleanup::Cleaned => return TreeCleanupOutcome::Cleaned,
                     TreeCleanup::Cleaning => {
-                        state = self.wait_while_cleaning(state);
+                        state = self.wait_while_cleaning(state, cutoff);
                         if state.tree_cleanup != TreeCleanup::Cleaned {
-                            return;
+                            return TreeCleanupOutcome::Deferred;
                         }
                     }
                     TreeCleanup::Pending => {
@@ -1615,10 +4123,6 @@ impl ProcessInner {
         self.drain_stop.store(true, Ordering::Release);
         #[cfg(all(test, unix))]
         self.run_before_group_kill_hook();
-        #[cfg(target_os = "linux")]
-        if let Some(pidfd) = &self.pidfd {
-            let _ = pidfd.send_signal(libc::SIGKILL);
-        }
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.terminate();
@@ -1632,19 +4136,68 @@ impl ProcessInner {
                     .last_tree_kill_retained_zombie
                     .store(proc_is_our_zombie(self.pid), Ordering::Release);
             }
-            super::shared::terminate_process_group(self.pid);
+            // Every process-group signal goes through the one
+            // ownership-checked helper. It takes the reap lock, proves with
+            // `waitid(WNOWAIT)` that this pid still names our unreaped child,
+            // signals the numeric group only then, and always delivers the
+            // exact pidfd signal. The exit sweep may already have reaped this
+            // root; its old group number must never be signalled then.
+            #[cfg(target_os = "linux")]
+            let pidfd = self
+                .pidfd
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .map(linux_pidfd::PidFd::raw_fd);
+            #[cfg(not(target_os = "linux"))]
+            let pidfd = None;
+            let decision = signal_owned_group(self.pid, pidfd, cutoff);
+            match decision {
+                GroupDecision::NotDecided => {
+                    // Another reaper holds the reap lock past this cutoff. No
+                    // group decision was taken, so the tree cannot be called
+                    // clean: keep it Pending (and the root unreaped) so a later
+                    // bounded attempt can still decide, and report the reason.
+                    let mut state = self.lock_child();
+                    state.tree_cleanup = TreeCleanup::Pending;
+                    self.child_wake.notify_all();
+                    return TreeCleanupOutcome::DecisionTimedOut;
+                }
+                GroupDecision::Inconclusive => {
+                    // The observation proved nothing about this root's group.
+                    // The exact pidfd (when present) may have been signalled,
+                    // but the numeric group was deliberately skipped because
+                    // the pid might no longer name our group. The tree stays
+                    // Pending and the leader unreaped so a later bounded
+                    // attempt can verify ownership and kill the descendants.
+                    let mut state = self.lock_child();
+                    state.tree_cleanup = TreeCleanup::Pending;
+                    self.child_wake.notify_all();
+                    return TreeCleanupOutcome::DecisionInconclusive;
+                }
+                GroupDecision::Signalled | GroupDecision::Released => {}
+            }
         }
         let mut state = self.lock_child();
         if let Some(child) = state.child.as_mut() {
             let _ = child.kill();
         }
+        if self.stall_tree_cleanup {
+            self.child_wake.notify_all();
+            return TreeCleanupOutcome::Deferred;
+        }
         state.tree_cleanup = TreeCleanup::Cleaned;
         self.child_wake.notify_all();
+        TreeCleanupOutcome::Cleaned
     }
 
-    fn harvest_if_exited(&self) -> Result<Option<ProcessStatus>, BoundedProcessError> {
+    fn harvest_if_exited(
+        &self,
+        cutoff: Instant,
+    ) -> Result<Option<ProcessStatus>, BoundedProcessError> {
+        let cutoff = self.effective_deadline(cutoff);
         {
-            let state = self.lock_child();
+            let mut state = self.lock_child();
             if let Some(status) = state.terminal {
                 return Ok(Some(status));
             }
@@ -1652,13 +4205,13 @@ impl ProcessInner {
                 return Ok(None);
             }
             if self
-                .observe_root_exit_locked(state.child.as_ref())?
+                .observe_root_exit_locked(state.child.as_mut())?
                 .is_none()
             {
                 return Ok(None);
             }
         }
-        self.cleanup_tree_once();
+        let _ = self.cleanup_tree_once(self.effective_deadline(cutoff));
         let mut state = self.lock_child();
         if let Some(status) = state.terminal {
             return Ok(Some(status));
@@ -1666,7 +4219,7 @@ impl ProcessInner {
         if state.reaping {
             return Ok(None);
         }
-        state = self.wait_while_cleaning(state);
+        state = self.wait_while_cleaning(state, self.effective_deadline(cutoff));
         if state.tree_cleanup != TreeCleanup::Cleaned {
             return Ok(None);
         }
@@ -1678,9 +4231,20 @@ impl ProcessInner {
         }
         #[cfg(all(test, unix))]
         self.run_on_reap_hook();
-        let reaped = match state.child.as_mut() {
-            Some(child) => child.try_wait().map_err(Self::map_wait_error)?,
-            None => return Ok(state.terminal),
+        // Reap under the group-signal serialization lock: the exit sweep's
+        // WNOWAIT observation and numeric group signal must not interleave
+        // with this reap, which frees the pid and with it the group id.
+        let reaped = {
+            let Some(_serial) = reap_serial_before(self.effective_deadline(cutoff)) else {
+                // Another reaper owns the group-signal decision past this
+                // cutoff. Leaving the root for a later poll is safer than
+                // blocking the cleanup past its own boundary.
+                return Ok(None);
+            };
+            match state.child.as_mut() {
+                Some(child) => child.try_wait().map_err(Self::map_wait_error)?,
+                None => return Ok(state.terminal),
+            }
         };
         let Some(status) = reaped.map(ProcessStatus::from_exit_status) else {
             return Ok(None);
@@ -1693,9 +4257,21 @@ impl ProcessInner {
     }
 
     fn try_wait(&self) -> Result<Option<ProcessStatus>, BoundedProcessError> {
-        let status = self.harvest_if_exited()?;
+        // A teardown that owns this handle fixes one absolute cutoff. Harvest
+        // and the drainer join re-observe it on every wait, so a cutoff
+        // installed after this call started still shortens both.
+        let status = self.harvest_if_exited(self.deadline)?;
         if status.is_some() {
-            let _ = self.join_drainers();
+            // Re-read after harvesting: the cutoff may have arrived while the
+            // waiter was parked inside harvest.
+            match self.cleanup_cutoff() {
+                Some(cutoff) => {
+                    let _ = self.join_drainers_before(cutoff);
+                }
+                None => {
+                    let _ = self.join_drainers();
+                }
+            }
         }
         Ok(status)
     }
@@ -1718,7 +4294,7 @@ impl ProcessInner {
         deadline: Instant,
     ) -> Result<Option<ProcessStatus>, BoundedProcessError> {
         let status = {
-            let state = self.lock_child();
+            let mut state = self.lock_child();
             if let Some(status) = state.terminal {
                 // An authorized path already reaped this handle.
                 Some(status)
@@ -1727,7 +4303,7 @@ impl ProcessInner {
                 // observation neither waits on it nor interferes with it.
                 return Ok(None);
             } else {
-                self.observe_root_exit_locked(state.child.as_ref())?
+                self.observe_root_exit_locked(state.child.as_mut())?
             }
         };
         let Some(status) = status else {
@@ -1763,7 +4339,8 @@ impl ProcessInner {
         };
         let mut completed = true;
         for done in &done_handles {
-            if !done.wait_until(deadline) {
+            let effective = self.effective_deadline(deadline);
+            if !done.wait_until_observed(effective, &|| self.cleanup_cutoff()) {
                 completed = false;
             }
         }
@@ -1793,10 +4370,14 @@ impl ProcessInner {
     /// cleanup drain join closes its exact output drainers within the existing
     /// cleanup grace. A signaled group therefore still ends as a real reap
     /// instead of remaining candidate proof forever.
-    fn cleanup_proof_terminal(&self) -> Result<Option<ProcessStatus>, BoundedProcessError> {
-        let status = self.harvest_if_exited()?;
+    fn cleanup_proof_terminal(
+        &self,
+        cutoff: Instant,
+    ) -> Result<Option<ProcessStatus>, BoundedProcessError> {
+        self.note_cutoff(cutoff);
+        let status = self.harvest_if_exited(cutoff)?;
         if status.is_some() {
-            self.join_drainers()?;
+            self.join_drainers_before(cutoff)?;
         }
         Ok(status)
     }
@@ -1804,7 +4385,7 @@ impl ProcessInner {
     fn poll(&self) -> Result<Option<ProcessStatus>, BoundedProcessError> {
         if self.cancellation.is_cancelled() {
             self.kill_process_tree()?;
-            let _ = self.reap();
+            let _ = self.reap_after_stop();
             return Err(BoundedProcessError::Cancelled);
         }
         if Instant::now() >= self.deadline {
@@ -1817,7 +4398,7 @@ impl ProcessInner {
             }
             drop(state);
             self.kill_process_tree()?;
-            let _ = self.reap();
+            let _ = self.reap_after_stop();
             return Err(BoundedProcessError::DeadlineElapsed);
         }
         if let Some(status) = self.try_wait()? {
@@ -1835,41 +4416,67 @@ impl ProcessInner {
         F: Fn() -> bool,
     {
         loop {
+            // A teardown may install its absolute cutoff while this waiter is
+            // parked. Re-observe it every iteration instead of trusting the
+            // caller's captured deadline; the sleep is sliced so the new
+            // instant is noticed within one wait slice.
+            let deadline = self.effective_deadline(deadline);
             if self.cancellation.is_cancelled() || is_cancelled() {
                 self.kill_process_tree()?;
-                let _ = self.reap();
+                let _ = self.reap_after_stop();
                 return Err(BoundedProcessError::Cancelled);
             }
             let now = Instant::now();
             if now >= deadline {
                 self.kill_process_tree()?;
-                let _ = self.reap();
+                let _ = self.reap_after_stop();
                 return Err(BoundedProcessError::DeadlineElapsed);
             }
             if let Some(status) = self.try_wait()? {
                 self.reap()?;
                 return Ok(status);
             }
+            #[cfg(test)]
+            if let Some(observer) = self
+                .wait_loop_observer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+            {
+                observer();
+            }
             thread::sleep(deadline.saturating_duration_since(now).min(WAIT_SLICE));
         }
     }
 
     fn reap(&self) -> Result<ProcessStatus, BoundedProcessError> {
-        self.cleanup_tree_once();
+        // Once a teardown fixed the absolute cutoff, the ordinary reap is
+        // that teardown's wait: its tree-cleaner contention, terminal
+        // observation, stdin close and drainer join all stay inside the one
+        // stored instant.
+        if let Some(cutoff) = self.cleanup_cutoff() {
+            return self.reap_within(cutoff);
+        }
+        self.cleanup_tree_once(self.effective_deadline(self.deadline));
         let status = loop {
+            // A teardown may install its cutoff while this ordinary reap is
+            // already running; every wait in this iteration observes that
+            // same instant, and a cutoff shorter than the process deadline
+            // ends the loop instead of starting a fresh ordinary grace.
+            let deadline = self.effective_deadline(self.deadline);
             {
                 let state = self.child.lock().unwrap_or_else(|error| error.into_inner());
                 if let Some(status) = state.terminal {
                     break status;
                 }
                 if state.reaping {
-                    let remaining = self.deadline.saturating_duration_since(Instant::now());
+                    let remaining = deadline.saturating_duration_since(Instant::now());
                     let (guard, wait_result) = self
                         .child_wake
-                        .wait_timeout(state, remaining.max(WAIT_SLICE))
+                        .wait_timeout(state, remaining.min(WAIT_SLICE))
                         .unwrap_or_else(|error| error.into_inner());
                     drop(guard);
-                    if wait_result.timed_out() && Instant::now() >= self.deadline {
+                    if wait_result.timed_out() && Instant::now() >= deadline {
                         return Err(BoundedProcessError::DeadlineElapsed);
                     }
                     continue;
@@ -1879,22 +4486,22 @@ impl ProcessInner {
             if self.cancellation.is_cancelled() {
                 self.kill_process_tree()?;
             }
-            if Instant::now() >= self.deadline {
+            if Instant::now() >= deadline {
                 self.kill_process_tree()?;
             }
 
-            if let Some(status) = self.harvest_if_exited()? {
+            if let Some(status) = self.harvest_if_exited(deadline)? {
                 break status;
             }
 
-            if Instant::now() >= self.deadline {
+            if Instant::now() >= deadline {
                 let child = {
                     let mut state = self.lock_child();
                     if let Some(status) = state.terminal {
                         break status;
                     }
                     if state.tree_cleanup == TreeCleanup::Cleaning {
-                        state = self.wait_while_cleaning(state);
+                        state = self.wait_while_cleaning(state, deadline);
                     }
                     if let Some(status) = state.terminal {
                         break status;
@@ -1903,13 +4510,13 @@ impl ProcessInner {
                         return Err(BoundedProcessError::DeadlineElapsed);
                     }
                     if state.reaping {
-                        let remaining = self.deadline.saturating_duration_since(Instant::now());
+                        let remaining = deadline.saturating_duration_since(Instant::now());
                         let (guard, wait_result) = self
                             .child_wake
-                            .wait_timeout(state, remaining.max(WAIT_SLICE))
+                            .wait_timeout(state, remaining.min(WAIT_SLICE))
                             .unwrap_or_else(|error| error.into_inner());
                         drop(guard);
-                        if wait_result.timed_out() && Instant::now() >= self.deadline {
+                        if wait_result.timed_out() && Instant::now() >= deadline {
                             return Err(BoundedProcessError::DeadlineElapsed);
                         }
                         continue;
@@ -1918,7 +4525,11 @@ impl ProcessInner {
                     state.child.take()
                 };
                 if let Some(mut child) = child {
-                    let result = wait_child_until(&mut child, Instant::now() + CLEANUP_GRACE);
+                    let result = wait_child_until(
+                        self,
+                        &mut child,
+                        self.effective_deadline(Instant::now() + CLEANUP_GRACE),
+                    );
                     let mut state = self.child.lock().unwrap_or_else(|error| error.into_inner());
                     state.reaping = false;
                     match result {
@@ -1937,15 +4548,77 @@ impl ProcessInner {
             }
 
             thread::sleep(
-                self.deadline
+                deadline
                     .saturating_duration_since(Instant::now())
                     .min(WAIT_SLICE),
             );
         };
 
-        let stdin_result = self.stdin.close();
+        // The reap may itself have observed a cutoff installed by a concurrent
+        // teardown. Close stdin and join drainers against that stored instant
+        // instead of starting an ordinary grace beyond it.
+        let cutoff = self.cleanup_cutoff();
+        let stdin_result = match (&self.stdin, cutoff) {
+            (Some(stdin), Some(cutoff)) => stdin.close_within(cutoff),
+            (Some(stdin), None) => stdin.close(),
+            (None, _) => Ok(()),
+        };
         self.drain_stop.store(true, Ordering::Release);
-        let drain_result = self.join_drainers();
+        let drain_result = match cutoff {
+            Some(cutoff) => self.join_drainers_before(cutoff),
+            None => self.join_drainers(),
+        };
+        match (stdin_result, drain_result) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(status),
+        }
+    }
+
+    /// Reaps after a foreground wait observed a stop. A teardown that already
+    /// fixed the one absolute cleanup cutoff owns that wait: an ordinary reap
+    /// would start fresh stdin and drainer grace beyond the cutoff the rest of
+    /// the teardown is measured against.
+    fn reap_after_stop(&self) -> Result<ProcessStatus, BoundedProcessError> {
+        match self.cleanup_cutoff() {
+            Some(cutoff) => self.reap_within(cutoff),
+            None => self.reap(),
+        }
+    }
+
+    /// Bounded reap used by the destructor and by cleanup after its ordinary
+    /// deadline already passed. Every wait uses the caller's absolute cutoff;
+    /// a kill and a non-blocking exit observation are still attempted so a
+    /// killed child is reaped when the kernel already has its status.
+    fn reap_within(&self, cutoff: Instant) -> Result<ProcessStatus, BoundedProcessError> {
+        self.note_cutoff(cutoff);
+        // Another teardown may already have fixed an earlier instant. Use the
+        // stored minimum, not the later argument that happened to arrive here.
+        let cutoff = self.cleanup_cutoff().unwrap_or(cutoff);
+        self.cleanup_tree_once(cutoff);
+        let status = loop {
+            // Re-observe the one shared instant on every iteration so a
+            // cutoff installed while this reap is parked shortens its wait.
+            let cutoff = self.effective_deadline(cutoff);
+            if let Some(status) = self.lock_child().terminal {
+                break status;
+            }
+            if let Some(status) = self.harvest_if_exited(cutoff)? {
+                break status;
+            }
+            let now = Instant::now();
+            if now >= cutoff {
+                return Err(BoundedProcessError::DeadlineElapsed);
+            }
+            thread::sleep(cutoff.saturating_duration_since(now).min(WAIT_SLICE));
+        };
+        let cutoff = self.cleanup_cutoff().unwrap_or(cutoff);
+        let stdin_result = match &self.stdin {
+            Some(stdin) => stdin.close_within(cutoff),
+            None => Ok(()),
+        };
+        self.drain_stop.store(true, Ordering::Release);
+        let drain_result = self.join_drainers_before(cutoff);
         match (stdin_result, drain_result) {
             (Err(error), _) => Err(error),
             (Ok(()), Err(error)) => Err(error),
@@ -1954,36 +4627,132 @@ impl ProcessInner {
     }
 
     fn join_drainers(&self) -> Result<(), BoundedProcessError> {
+        self.join_drainers_until(None)
+    }
+
+    /// Joins the output drainers under the caller's absolute cutoff: a bounded
+    /// cleanup never starts a fresh ordinary grace after the cutoff, and it
+    /// never blocks on another owner's unbounded join.
+    fn join_drainers_before(&self, cutoff: Instant) -> Result<(), BoundedProcessError> {
+        self.note_cutoff(cutoff);
+        self.join_drainers_until(Some(cutoff))
+    }
+
+    fn join_drainers_until(&self, cutoff: Option<Instant>) -> Result<(), BoundedProcessError> {
         self.drain_stop.store(true, Ordering::Release);
-        self.drainers_result
-            .get_or_init(|| {
-                let mut drainers = self
-                    .drainers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .drain(..)
-                    .collect::<Vec<_>>();
-                let mut result = join_stream_drainers(&mut drainers);
-                if result.is_ok() {
-                    for stream in [LogStream::Stdout, LogStream::Stderr] {
-                        if self
-                            .logs
-                            .lock()
+        let mut state = self
+            .drainer_join
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(result) = &state.result {
+            return result.clone();
+        }
+        if state.joining {
+            // One waiter owns the join. Another owner may already be inside it;
+            // wait for that handoff without a bound while no cutoff exists, and
+            // immediately switch to the stored absolute cutoff if a teardown
+            // installs one while this waiter is parked.
+            loop {
+                if let Some(result) = &state.result {
+                    return result.clone();
+                }
+                if !state.joining {
+                    break;
+                }
+                let bound = cutoff.into_iter().chain(self.cleanup_cutoff()).min();
+                match bound {
+                    None => {
+                        state = self
+                            .drainer_join_wake
+                            .wait_timeout(state, WAIT_SLICE)
                             .unwrap_or_else(|error| error.into_inner())
-                            .has_error(stream)
-                        {
-                            result = Err(BoundedProcessError::DrainFailed { stream });
-                            break;
+                            .0;
+                    }
+                    Some(bound) => {
+                        let now = Instant::now();
+                        if now >= bound {
+                            return Err(BoundedProcessError::WorkerFailed);
+                        }
+                        let (guard, timed_out) = self
+                            .drainer_join_wake
+                            .wait_timeout(
+                                state,
+                                bound.saturating_duration_since(now).min(WAIT_SLICE),
+                            )
+                            .unwrap_or_else(|error| error.into_inner());
+                        state = guard;
+                        if let Some(result) = &state.result {
+                            return result.clone();
+                        }
+                        if timed_out.timed_out() && Instant::now() >= bound {
+                            return Err(BoundedProcessError::WorkerFailed);
                         }
                     }
                 }
-                result
-            })
-            .clone()
+            }
+        }
+        state.joining = true;
+        drop(state);
+        if cutoff.is_none() && self.cleanup_cutoff().is_none() {
+            let observer = self
+                .drain_join_observer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            if let Some(observer) = observer {
+                observer();
+            }
+        }
+        let taken = self
+            .drainers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain(..)
+            .collect::<Vec<_>>();
+        let (mut result, remaining) = join_stream_drainers(taken, cutoff, || self.cleanup_cutoff());
+        if result.is_ok() {
+            for stream in [LogStream::Stdout, LogStream::Stderr] {
+                if self
+                    .logs
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .has_error(stream)
+                {
+                    result = Err(BoundedProcessError::DrainFailed { stream });
+                    break;
+                }
+            }
+        }
+        let pending = !remaining.is_empty();
+        {
+            let mut state = self
+                .drainer_join
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.joining = false;
+            if !pending && !matches!(result, Err(BoundedProcessError::WorkerFailed)) {
+                state.result = Some(result.clone());
+            }
+            if pending {
+                self.drainers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .extend(remaining);
+            }
+            self.drainer_join_wake.notify_all();
+        }
+        if pending {
+            return Err(BoundedProcessError::WorkerFailed);
+        }
+        result
     }
 
     fn kill_process_tree(&self) -> Result<(), BoundedProcessError> {
-        self.cleanup_tree_once();
+        // A stored teardown cutoff owns this wait too: waiting for another
+        // tree cleaner must not extend past the absolute instant the whole
+        // teardown is measured against.
+        let cutoff = self.cleanup_cutoff().unwrap_or(self.deadline);
+        self.cleanup_tree_once(cutoff);
         Ok(())
     }
 
@@ -2023,22 +4792,101 @@ impl ProcessInner {
 
 impl Drop for ProcessInner {
     fn drop(&mut self) {
+        // Never start a fresh ordinary grace here: when a teardown already
+        // stored its absolute cutoff, the destructor must finish inside that
+        // same budget (an expired cutoff means no further waiting).
+        let cutoff = self
+            .cleanup_cutoff()
+            .unwrap_or_else(|| Instant::now() + CLEANUP_GRACE);
+        self.note_cutoff(cutoff);
         self.cancellation.cancel();
         self.drain_stop.store(true, Ordering::Release);
-        let _ = self.kill_process_tree();
-        let _ = self.stdin.close();
-        let _ = self.reap();
+        let _ = self.cleanup_tree_once(cutoff);
+        if let Some(stdin) = &self.stdin {
+            let _ = stdin.close_within(cutoff);
+        }
+        // Test-only: the unproven-observation seam still performs the real
+        // group decision, but neither harvests nor reaps the leader here, so
+        // the decided-but-unproven branch below is exercised before the
+        // bounded reclaimer takes over.
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        let force_unproven_teardown = self.destructor_reap_unproven.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "workspace-io-fault")))]
+        let force_unproven_teardown = false;
+        if !force_unproven_teardown {
+            let _ = self.reap_within(cutoff);
+        }
         let state = self
             .child
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
+        // The destructor obeys the same decision-before-reap rule as every
+        // other reaper. Releasing the leader frees its pid and with it the
+        // process-group id, so a trial wait may only run after the group
+        // decision proved the tree ours and signalled it.
+        let decided = state.tree_cleanup == TreeCleanup::Cleaned;
+        let mut unreaped_child = None;
         if let Some(mut child) = state.child.take() {
-            match child.try_wait() {
-                Ok(Some(_)) => {}
-                _ => std::mem::forget(child),
+            if !decided {
+                // No group decision was taken: descendants may still be alive.
+                // Keep the leader unreaped so the group id stays reserved.
+                unreaped_child = Some(child);
+            } else {
+                // Serialize the final reap with the exit sweep's group
+                // observation and numeric group signal, bounded by this
+                // teardown's cutoff. A successful decision proves the tree was
+                // signalled, not that this owner observed the reap: if the
+                // wait cannot prove it, the handle keeps true ownership below
+                // instead of reporting a clean tree.
+                let observed = if force_unproven_teardown {
+                    None
+                } else {
+                    reap_serial_before(cutoff).map(|_serial| child.try_wait())
+                };
+                match observed {
+                    Some(Ok(Some(_))) => {}
+                    _ => unreaped_child = Some(child),
+                }
             }
         }
-        let _ = self.join_drainers();
+        // On every unproven branch the child and its exit-sweep registration
+        // are handed to the bounded reclaimer together. The registration is
+        // what keeps the sweep able to name the tree; dropping it on an
+        // unproven teardown would forget a live child. The reclaimer drops it
+        // only after an independently proven disappearance, so a long-lived
+        // caller does not accumulate unreachable records.
+        #[cfg(unix)]
+        match (unreaped_child, self.spawn_registration.take()) {
+            (Some(child), Some(registration)) => {
+                spawn_registry::retain_unproven(self.pid, child, registration);
+            }
+            // Defensive: an unproven child without a registration can only be
+            // kept alive by leaking its handle, exactly as before.
+            (Some(child), None) => std::mem::forget(child),
+            (None, Some(registration)) => drop(registration),
+            (None, None) => {}
+        }
+        // Non-Unix keeps its pre-existing cleanup semantics: there is no
+        // process-group registration to reclaim, so an unproven leader is
+        // leaked to keep its group id reserved, and the registration is
+        // forgotten exactly when no group decision was taken.
+        #[cfg(not(unix))]
+        match (unreaped_child, self.spawn_registration.take()) {
+            (Some(child), Some(registration)) => {
+                if !decided {
+                    std::mem::forget(registration);
+                }
+                std::mem::forget(child);
+            }
+            (Some(child), None) => std::mem::forget(child),
+            (None, Some(registration)) => {
+                if !decided {
+                    std::mem::forget(registration);
+                }
+            }
+            (None, None) => {}
+        }
+        let _ = self.join_drainers_before(cutoff);
     }
 }
 
@@ -2202,7 +5050,7 @@ impl BoundedProcess {
     }
 
     fn spawn_internal(
-        request: BoundedProcessRequest,
+        mut request: BoundedProcessRequest,
         close_after_initial: bool,
     ) -> Result<Self, BoundedProcessError> {
         request
@@ -2221,8 +5069,46 @@ impl BoundedProcess {
         let confined_cwd = request.confined_cwd.clone();
         #[cfg(unix)]
         let mut confined_cwd_descriptor = None;
-        let mut command = std::process::Command::new(&request.argv[0]);
-        command.args(&request.argv[1..]);
+        // The packaged `tools serve` path may end with `std::process::exit`,
+        // which cannot join a worker parked between the successful spawn and
+        // its pid record. On that path the direct child is a pre-exec gate
+        // that cannot run tool code until the registry has recorded its pid.
+        #[cfg(target_os = "linux")]
+        let mut gate_channel = if request.exec_gate {
+            Some(
+                exec_gate::GateChannel::open()
+                    .map_err(|error| BoundedProcessError::Spawn(spawn_error(&error)))?,
+            )
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let mut command = if let Some(channel) = &gate_channel {
+            let mut command = std::process::Command::new("/proc/self/exe");
+            // The gate receives the exact target argv after a fixed prefix and
+            // execs it in place. Its environment is the target environment and
+            // its cwd is the target cwd, both already configured below.
+            //
+            // The control endpoint keeps the number the socketpair assigned;
+            // `pre_exec` only clears `CLOEXEC` on this child's copy, so no
+            // fixed descriptor (and no stdio/error-pipe slot) is assumed.
+            command
+                .arg(exec_gate::EXEC_GATE_ARG)
+                .arg(channel.child_fd().to_string())
+                .arg("--");
+            command.args(&request.argv);
+            command
+        } else {
+            let mut command = std::process::Command::new(&request.argv[0]);
+            command.args(&request.argv[1..]);
+            command
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut command = {
+            let mut command = std::process::Command::new(&request.argv[0]);
+            command.args(&request.argv[1..]);
+            command
+        };
         if let Some(directory) = &confined_cwd {
             #[cfg(unix)]
             {
@@ -2260,116 +5146,279 @@ impl BoundedProcess {
         command.process_group(0);
         #[cfg(windows)]
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        #[cfg(target_os = "linux")]
+        if let Some(channel) = &gate_channel {
+            let child_fd = channel.child_fd();
+            // SAFETY: the closure runs in the forked child between `fork` and
+            // `exec` and performs only async-signal-safe descriptor operations.
+            // It remaps the gate's control endpoint to a fixed descriptor so a
+            // concurrent spawn can never inherit a non-`CLOEXEC` copy.
+            unsafe {
+                command.pre_exec(move || exec_gate::prepare_gate_child(child_fd));
+            }
+        }
 
-        let mut child = command
-            .spawn()
-            .map_err(|error| BoundedProcessError::Spawn(spawn_error(&error)))?;
+        // The fence boundary runs after every fallible request validation and
+        // cwd/environment setup, immediately before the syscall. A refusal here
+        // leaves no child and no publication, so the caller may still
+        // interrupt the token as unpublished.
+        if let Some(before_spawn) = request.before_spawn.take() {
+            before_spawn()?;
+        }
+        // Cross the exit-sweep fence immediately before the syscall. Once the
+        // sweep latches `closing`, no new child may be created; a reservation
+        // that wins this check is waited for by the sweep until it publishes.
+        let Some(mut spawn_reservation) = spawn_registry::begin_spawn() else {
+            return Err(BoundedProcessError::ShuttingDown);
+        };
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                // Release the in-flight slot before returning: a waiting
+                // sweep must not time out on a spawn that never happened.
+                drop(spawn_reservation);
+                return Err(BoundedProcessError::Spawn(spawn_error(&error)));
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(channel) = gate_channel.as_mut() {
+            // The parent must not keep the child endpoint open, or the
+            // exec-success EOF can never be observed after the release.
+            channel.close_child_end();
+        }
         #[cfg(unix)]
         drop(confined_cwd_descriptor);
         drop(confined_cwd);
         let pid = child.id();
+        // Irreversible native boundary: the OS child exists from this point on.
+        //
+        // This is the narrowest ownership window: the child exists but the
+        // registry cannot name it yet. A test parks a worker exactly here to
+        // prove the exit sweep accounts for a reservation that never records
+        // its pid.
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        spawn_registry::pause_between_spawn_and_record_for_test(pid);
+        // The pid becomes visible to the exit sweep here, before `on_spawned`
+        // and before publication. A worker that is parked or dies between the
+        // syscall and its publication therefore cannot hide a live child: the
+        // sweep signals and reaps the recorded root directly, even when this
+        // thread is gone by the time the process exits.
+        //
+        // `false` means the sweep's final drain already abandoned this
+        // reservation; it terminated and reaped the pre-exec gate, so no tool
+        // code can ever run under this spawn and no handle may be handed out.
+        // The existing refusal flow still runs: the OS effect is recorded and
+        // `publish` observes the tombstone.
+        let recorded = spawn_reservation.record_spawned(pid);
         #[cfg(target_os = "linux")]
-        let pidfd = match linux_pidfd::PidFd::open(pid) {
-            Ok(pidfd) => Some(pidfd),
-            Err(error) => {
-                abort_spawned_child(child, pid);
-                return Err(BoundedProcessError::Spawn(spawn_error(&error)));
+        if recorded {
+            if let Some(mut channel) = gate_channel.take() {
+                // Test-only: park at the registration-to-release seam, where
+                // the exit sweep can drain and reap the exact reservation
+                // before the release write.
+                #[cfg(any(test, feature = "workspace-io-fault"))]
+                spawn_registry::pause_between_record_and_release_for_test(pid);
+                // Release the gate only after the registry names its pid. The
+                // confirmation distinguishes a real `exec` (EOF), a typed exec
+                // failure, a release that was never delivered, and an
+                // ambiguous post-release result.
+                match channel.release_and_confirm(pid) {
+                    Ok(()) => {}
+                    Err(failure) => {
+                        // The release may have reached the tool only when the
+                        // confirmation is ambiguous. A typed exec errno or a
+                        // failed write proves that no tool code ran and must
+                        // stay a spawn error even when the sweep owns the
+                        // exact reservation.
+                        let keep_effect = failure.may_have_reached_tool();
+                        let cleanup = spawn_reservation.clean_up_failed_release(
+                            pid,
+                            child,
+                            Instant::now() + CLEANUP_GRACE,
+                        );
+                        if keep_effect {
+                            // The tool may have executed. Preserve the
+                            // ledger's real-effect record even though this
+                            // call fails.
+                            if let Some(on_spawned) = request.on_spawned.take() {
+                                on_spawned(pid);
+                            }
+                        }
+                        #[cfg(any(test, feature = "workspace-io-fault"))]
+                        note_gate_release_failure_for_test(pid, &failure, cleanup, keep_effect);
+                        return Err(gate_release_failure_error(&failure, cleanup));
+                    }
+                }
             }
-        };
-        #[cfg(windows)]
-        let job = match ProcessJob::attach_and_resume(&child) {
-            Ok(job) => Some(job),
-            Err(error) => {
-                abort_spawned_child(child, pid);
-                return Err(BoundedProcessError::Spawn(spawn_error(&error)));
-            }
-        };
-        let stdin = match child.stdin.take() {
-            Some(stdin) => stdin,
-            None => {
-                abort_spawned_child(child, pid);
-                return Err(BoundedProcessError::Spawn(SpawnError {
-                    kind: SpawnErrorKind::Other,
-                    os_code: None,
-                }));
-            }
-        };
-        let stdout = match child.stdout.take() {
-            Some(stdout) => stdout,
-            None => {
-                abort_spawned_child(child, pid);
-                return Err(BoundedProcessError::Spawn(SpawnError {
-                    kind: SpawnErrorKind::Other,
-                    os_code: None,
-                }));
-            }
-        };
-        let stderr = match child.stderr.take() {
-            Some(stderr) => stderr,
-            None => {
-                abort_spawned_child(child, pid);
-                return Err(BoundedProcessError::Spawn(SpawnError {
-                    kind: SpawnErrorKind::Other,
-                    os_code: None,
-                }));
-            }
-        };
-        #[cfg(unix)]
-        if let Err(error) = super::shared::set_pipe_nonblocking(&stdout) {
-            abort_spawned_child(child, pid);
-            return Err(BoundedProcessError::Spawn(spawn_error(&error)));
+        } else {
+            // The abandoned gate was killed and reaped by `record_spawned`.
+            // Dropping the channel must never release it.
+            drop(gate_channel.take());
         }
-        #[cfg(unix)]
-        if let Err(error) = super::shared::set_pipe_nonblocking(&stderr) {
-            abort_spawned_child(child, pid);
-            return Err(BoundedProcessError::Spawn(spawn_error(&error)));
+        // Record the real effect before any branch that can return. The OS
+        // child existed, so a setup failure, a refused publication or an exit
+        // sweep that already abandoned this reservation must all leave the
+        // spawn recorded instead of reporting a call that never had an effect.
+        // In the gated abandoned case the effect names the killed pre-exec
+        // gate, which never ran tool code.
+        if let Some(on_spawned) = request.on_spawned.take() {
+            on_spawned(pid);
         }
-        #[cfg(windows)]
-        let stdout = match super::windows_stdio::CancellableRead::from_stdout(stdout) {
-            Ok(stdout) => stdout,
-            Err(error) => {
-                abort_spawned_child(child, pid);
-                return Err(BoundedProcessError::Spawn(spawn_error(&error)));
-            }
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        spawn_registry::pause_between_spawn_and_publish_for_test(pid);
+        // `None` means the exit sweep already abandoned this reservation: the
+        // child was signalled and reaped by the sweep's final drain (or by this
+        // publisher when its record landed after that drain), so this spawn
+        // must refuse instead of handing out a dead handle.
+        let Some(spawn_registration) = spawn_reservation.publish(pid) else {
+            return Err(BoundedProcessError::ShuttingDown);
         };
-        #[cfg(windows)]
-        let stderr = match super::windows_stdio::CancellableRead::from_stderr(stderr) {
-            Ok(stderr) => stderr,
-            Err(error) => {
-                abort_spawned_child(child, pid);
-                return Err(BoundedProcessError::Spawn(spawn_error(&error)));
-            }
-        };
-        #[cfg(not(any(unix, windows)))]
-        {
-            abort_spawned_child(child, pid);
-            return Err(BoundedProcessError::Spawn(SpawnError {
-                kind: SpawnErrorKind::Other,
-                os_code: None,
-            }));
-        }
 
-        let cancellation = request.cancellation_token.unwrap_or_default();
-        let drain_stop = Arc::new(AtomicBool::new(false));
-        let stdin_state = match StdinState::new(
-            stdin,
-            request.stdin,
-            close_after_initial,
-            cancellation.clone(),
-            deadline,
-        ) {
-            Ok(state) => state,
-            Err(error) => {
-                abort_spawned_child(child, pid);
-                return Err(BoundedProcessError::Spawn(spawn_error(&error)));
-            }
-        };
         let logs = Arc::new(Mutex::new(LogStore::new(
             request.stdout_limit,
             request.stderr_limit,
             request.total_limit,
         )));
-        let mut drainers = Vec::with_capacity(2);
+        let cancellation = request.cancellation_token.unwrap_or_default();
+        let drain_stop = Arc::new(AtomicBool::new(false));
+        // One absolute teardown instant is shared with the stdin writer, so a
+        // cutoff installed while its close wait is parked shortens that wait
+        // instead of letting the captured ordinary grace run out.
+        let final_cutoff: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let mut stdin_state: Option<Arc<StdinState>> = None;
+        let mut drainers: Vec<StreamDrainer> = Vec::with_capacity(2);
+        let retain_sink = request.retain_on_setup_failure.clone();
+        let stall_tree_cleanup = request.stall_tree_cleanup;
+        #[cfg(target_os = "linux")]
+        let mut acquired_pidfd: Option<linux_pidfd::PidFd> = None;
+
+        // Every failure below retains the real OS child (and any drainer that
+        // already exists) through the caller's ownership sink. The child is
+        // never forgotten: only an independently proven reap and worker exit
+        // may release it.
+        macro_rules! setup_failure {
+            ($error:expr) => {{
+                if let Some(sink) = &retain_sink {
+                    let inner = ProcessInner {
+                        handle: allocate_process_handle(),
+                        pid,
+                        spawn_registration: Some(spawn_registration),
+                        #[cfg(windows)]
+                        job: None,
+                        #[cfg(target_os = "linux")]
+                        pidfd: Mutex::new(acquired_pidfd.take()),
+                        deadline,
+                        child: Mutex::new(ChildState {
+                            child: Some(child),
+                            terminal: None,
+                            reaped_before_deadline: false,
+                            reaping: false,
+                            tree_cleanup: TreeCleanup::Pending,
+                        }),
+                        child_wake: Condvar::new(),
+                        logs: Arc::clone(&logs),
+                        stdin: stdin_state.clone(),
+                        drainers: Mutex::new(std::mem::take(&mut drainers)),
+                        drainer_join: Mutex::new(DrainJoinState {
+                            joining: false,
+                            result: None,
+                        }),
+                        drainer_join_wake: Condvar::new(),
+                        drain_stop: Arc::clone(&drain_stop),
+                        cancellation: cancellation.clone(),
+                        final_cutoff: Arc::clone(&final_cutoff),
+                        stall_tree_cleanup,
+                        #[cfg(any(test, feature = "workspace-io-fault"))]
+                        destructor_reap_unproven: AtomicBool::new(false),
+                        drain_join_observer: Mutex::new(None),
+                        #[cfg(test)]
+                        wait_loop_observer: Mutex::new(None),
+                        #[cfg(all(test, unix))]
+                        test_hooks: TreeCleanupTestHooks::default(),
+                    };
+                    *sink.lock().unwrap_or_else(|error| error.into_inner()) =
+                        Some(BoundedProcessHandle {
+                            process: Arc::new(inner),
+                        });
+                }
+                return Err($error);
+            }};
+        }
+
+        if request.post_spawn_failure {
+            setup_failure!(BoundedProcessError::Spawn(SpawnError {
+                kind: SpawnErrorKind::Other,
+                os_code: None,
+            }));
+        }
+        #[cfg(target_os = "linux")]
+        match linux_pidfd::PidFd::open(pid) {
+            Ok(pidfd) => acquired_pidfd = Some(pidfd),
+            Err(error) => setup_failure!(BoundedProcessError::Spawn(spawn_error(&error))),
+        }
+        #[cfg(windows)]
+        let job = match ProcessJob::attach_and_resume(&child) {
+            Ok(job) => Some(job),
+            Err(error) => setup_failure!(BoundedProcessError::Spawn(spawn_error(&error))),
+        };
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => setup_failure!(BoundedProcessError::Spawn(SpawnError {
+                kind: SpawnErrorKind::Other,
+                os_code: None,
+            })),
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => setup_failure!(BoundedProcessError::Spawn(SpawnError {
+                kind: SpawnErrorKind::Other,
+                os_code: None,
+            })),
+        };
+        let stderr = match child.stderr.take() {
+            Some(stderr) => stderr,
+            None => setup_failure!(BoundedProcessError::Spawn(SpawnError {
+                kind: SpawnErrorKind::Other,
+                os_code: None,
+            })),
+        };
+        #[cfg(unix)]
+        if let Err(error) = super::shared::set_pipe_nonblocking(&stdout) {
+            setup_failure!(BoundedProcessError::Spawn(spawn_error(&error)));
+        }
+        #[cfg(unix)]
+        if let Err(error) = super::shared::set_pipe_nonblocking(&stderr) {
+            setup_failure!(BoundedProcessError::Spawn(spawn_error(&error)));
+        }
+        #[cfg(windows)]
+        let stdout = match super::windows_stdio::CancellableRead::from_stdout(stdout) {
+            Ok(stdout) => stdout,
+            Err(error) => setup_failure!(BoundedProcessError::Spawn(spawn_error(&error))),
+        };
+        #[cfg(windows)]
+        let stderr = match super::windows_stdio::CancellableRead::from_stderr(stderr) {
+            Ok(stderr) => stderr,
+            Err(error) => setup_failure!(BoundedProcessError::Spawn(spawn_error(&error))),
+        };
+        #[cfg(not(any(unix, windows)))]
+        {
+            setup_failure!(BoundedProcessError::Spawn(SpawnError {
+                kind: SpawnErrorKind::Other,
+                os_code: None,
+            }));
+        }
+
+        stdin_state = match StdinState::new(
+            stdin,
+            request.stdin,
+            close_after_initial,
+            cancellation.clone(),
+            deadline,
+            Arc::clone(&final_cutoff),
+        ) {
+            Ok(state) => Some(state),
+            Err(error) => setup_failure!(BoundedProcessError::Spawn(spawn_error(&error))),
+        };
         match spawn_drainer(
             "bounded-process-stdout",
             stdout,
@@ -2380,11 +5429,16 @@ impl BoundedProcess {
             deadline,
         ) {
             Ok(drainer) => drainers.push(drainer),
-            Err(error) => {
-                abort_spawned_child(child, pid);
-                let _ = stdin_state.close();
-                return Err(BoundedProcessError::Spawn(spawn_error(&error)));
-            }
+            Err(error) => setup_failure!(BoundedProcessError::Spawn(spawn_error(&error))),
+        }
+        if request.stderr_drainer_failure {
+            let (_, remaining) =
+                join_stream_drainers(drainers, Some(Instant::now() + CLEANUP_GRACE), || None);
+            drainers = remaining;
+            setup_failure!(BoundedProcessError::Spawn(SpawnError {
+                kind: SpawnErrorKind::Other,
+                os_code: None,
+            }));
         }
         match spawn_drainer(
             "bounded-process-stderr",
@@ -2397,21 +5451,23 @@ impl BoundedProcess {
         ) {
             Ok(drainer) => drainers.push(drainer),
             Err(error) => {
-                drain_stop.store(true, Ordering::Release);
-                abort_spawned_child(child, pid);
-                let _ = stdin_state.close();
-                let _ = join_stream_drainers(&mut drainers);
-                return Err(BoundedProcessError::Spawn(spawn_error(&error)));
+                // Retain the drainer that already started instead of dropping
+                // its join handle: the retained handle's cleanup proves it.
+                let (_, remaining) =
+                    join_stream_drainers(drainers, Some(Instant::now() + CLEANUP_GRACE), || None);
+                drainers = remaining;
+                setup_failure!(BoundedProcessError::Spawn(spawn_error(&error)));
             }
         }
 
         let inner = Arc::new(ProcessInner {
             handle: allocate_process_handle(),
             pid,
+            spawn_registration: Some(spawn_registration),
             #[cfg(windows)]
             job,
             #[cfg(target_os = "linux")]
-            pidfd,
+            pidfd: Mutex::new(acquired_pidfd),
             deadline,
             child: Mutex::new(ChildState {
                 child: Some(child),
@@ -2424,9 +5480,20 @@ impl BoundedProcess {
             logs,
             stdin: stdin_state,
             drainers: Mutex::new(drainers),
-            drainers_result: OnceLock::new(),
+            drainer_join: Mutex::new(DrainJoinState {
+                joining: false,
+                result: None,
+            }),
+            drainer_join_wake: Condvar::new(),
             drain_stop,
             cancellation,
+            final_cutoff,
+            stall_tree_cleanup,
+            #[cfg(any(test, feature = "workspace-io-fault"))]
+            destructor_reap_unproven: AtomicBool::new(false),
+            drain_join_observer: Mutex::new(None),
+            #[cfg(test)]
+            wait_loop_observer: Mutex::new(None),
             #[cfg(all(test, unix))]
             test_hooks: TreeCleanupTestHooks::default(),
         });
@@ -2472,6 +5539,48 @@ impl BoundedProcessHandle {
 
     pub fn deadline(&self) -> Instant {
         self.process.deadline
+    }
+
+    /// Absolute cleanup cutoff stored by a bounded teardown, if any.
+    pub(crate) fn cleanup_cutoff(&self) -> Option<Instant> {
+        self.process.cleanup_cutoff()
+    }
+
+    /// Installs the table's absolute shutdown cutoff on this retained handle.
+    pub(crate) fn note_cleanup_cutoff(&self, cutoff: Instant) {
+        self.process.note_cutoff(cutoff);
+    }
+
+    /// Installs an observation point for the cutoff this handle's stdin worker
+    /// actually waits against.
+    #[doc(hidden)]
+    pub fn set_stdin_close_observer(&self, observer: StdinCloseObserver) {
+        if let Some(stdin) = self.process.stdin.as_ref() {
+            *stdin
+                .close_observer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(observer);
+        }
+    }
+
+    /// True while this handle's initial-stdin writer has not completed.
+    #[doc(hidden)]
+    pub fn initial_stdin_pending_for_test(&self) -> bool {
+        self.process
+            .stdin
+            .as_ref()
+            .is_some_and(|stdin| !stdin.done.is_completed())
+    }
+
+    /// Test-only: force the destructor's final reap observation to look
+    /// unproven after a successful group decision, so the retained-ownership
+    /// branch is exercised deterministically.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    #[doc(hidden)]
+    pub fn force_destructor_reap_unproven_for_test(&self) {
+        self.process
+            .destructor_reap_unproven
+            .store(true, Ordering::SeqCst);
     }
 
     pub fn try_wait(&self) -> Result<Option<ProcessStatus>, BoundedProcessError> {
@@ -2547,15 +5656,41 @@ impl BoundedProcessHandle {
         {
             return Err(BoundedProcessError::StdinClosed);
         }
-        self.process.stdin.write(bytes)
+        match &self.process.stdin {
+            Some(stdin) => stdin.write(bytes),
+            None => Err(BoundedProcessError::StdinClosed),
+        }
     }
 
     pub fn close_stdin(&self) -> Result<(), BoundedProcessError> {
-        self.process.stdin.close()
+        match &self.process.stdin {
+            Some(stdin) => stdin.close(),
+            None => Ok(()),
+        }
+    }
+
+    /// Closes stdin under the caller's absolute cleanup cutoff, reusing the
+    /// earliest cutoff already stored on this handle.
+    pub(crate) fn close_stdin_within(&self, cutoff: Instant) -> Result<(), BoundedProcessError> {
+        self.process.note_cutoff(cutoff);
+        let cutoff = self.process.cleanup_cutoff().unwrap_or(cutoff);
+        match &self.process.stdin {
+            Some(stdin) => stdin.close_within(cutoff),
+            None => Ok(()),
+        }
     }
 
     pub fn kill_process_tree(&self) -> Result<(), BoundedProcessError> {
         self.process.kill_process_tree()
+    }
+
+    /// Kills the process tree, bounding any wait for another cleaner by the
+    /// same absolute cutoff used by the caller's cleanup proof.
+    fn kill_process_tree_within(&self, cutoff: Instant) -> Result<(), BoundedProcessError> {
+        // A timed-out group decision leaves the tree Pending; the caller's
+        // bounded proof then reports `Ok(None)` instead of a false clean.
+        let _ = self.process.cleanup_tree_once(cutoff);
+        Ok(())
     }
 
     pub fn cancel(&self) {
@@ -2565,7 +5700,13 @@ impl BoundedProcessHandle {
 
     pub fn shutdown(&self) -> Result<(), BoundedProcessError> {
         self.cancel();
-        let close_result = self.close_stdin();
+        // A teardown that already stored its absolute cutoff owns the stdin
+        // close as well; the ordinary close would start a fresh 200 ms grace
+        // beyond that instant.
+        let close_result = match self.process.cleanup_cutoff() {
+            Some(cutoff) => self.close_stdin_within(cutoff),
+            None => self.close_stdin(),
+        };
         let reap_result = self.reap();
         match (close_result, reap_result) {
             (_, Err(error)) => Err(error),
@@ -2585,19 +5726,31 @@ impl BoundedProcessHandle {
         &self,
         cutoff: Instant,
     ) -> Result<Option<ProcessStatus>, BoundedProcessError> {
-        self.kill_process_tree()?;
-        match self.close_stdin() {
+        self.process.note_cutoff(cutoff);
+        // `note_cutoff` keeps the earliest absolute cutoff already stored on
+        // this handle. Every participant below must use that single stored
+        // instant, not the later argument that happened to arrive here.
+        let cutoff = self.process.cleanup_cutoff().unwrap_or(cutoff);
+        self.kill_process_tree_within(cutoff)?;
+        match self.close_stdin_within(cutoff) {
             Ok(())
             | Err(BoundedProcessError::StdinClosed)
             | Err(BoundedProcessError::StdinWriteFailed { .. }) => {}
             Err(error) => return Err(error),
         }
         loop {
+            // A concurrent teardown can install an earlier absolute cutoff
+            // after this loop fixed its first value. The inner proof helpers
+            // observe the stored minimum on every call, so the outer retry
+            // must re-read it too instead of waiting for a deadline that the
+            // helper already rejected.
+            let cutoff = self.process.cleanup_cutoff().unwrap_or(cutoff);
             // This authorized path really reaps the child its kill produced:
             // the drain join happens exactly when that terminal status is
             // observed, and a drain/worker failure is propagated as a failed
-            // proof instead of being recorded as clean.
-            if let Some(status) = self.process.cleanup_proof_terminal()? {
+            // proof instead of being recorded as clean. Every wait uses the
+            // same absolute cutoff.
+            if let Some(status) = self.process.cleanup_proof_terminal(cutoff)? {
                 return Ok(Some(status));
             }
             let now = Instant::now();
@@ -2606,6 +5759,17 @@ impl BoundedProcessHandle {
             }
             thread::sleep(WAIT_SLICE.min(cutoff.saturating_duration_since(now)));
         }
+    }
+
+    /// Test-only: withhold the tree-cleanup proof after the kill so a bounded
+    /// teardown and the destructor can be measured against the same cutoff.
+    #[doc(hidden)]
+    pub fn set_drain_join_observer_for_test(&self, observer: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .process
+            .drain_join_observer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(observer);
     }
 
     /// Test-only deterministic drain failure bound to this already-owned
@@ -2710,7 +5874,11 @@ where
         }
         Err(error) => return Err(BoundedExecError::Spawn(error)),
     };
-    if !process.inner().stdin.has_initial_payload()
+    if process
+        .inner()
+        .stdin
+        .as_ref()
+        .is_some_and(|stdin| !stdin.has_initial_payload())
         && let Err(error) = process.close_stdin()
     {
         return Err(BoundedExecError::Failed(error));
@@ -2759,7 +5927,8 @@ where
 fn terminate_process_tree(process_id: u32) {
     #[cfg(all(test, unix))]
     record_tree_kill_identity(process_id);
-    super::shared::terminate_process_group(process_id);
+    #[cfg(unix)]
+    let _ = signal_owned_group(process_id, None, Instant::now() + CLEANUP_GRACE);
 }
 
 #[cfg(all(test, unix))]
@@ -3103,5 +6272,768 @@ mod held_cwd_tests {
             output.stdout,
             format!("{}\n", fixture.0.display()).as_bytes()
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod drainer_handoff_tests {
+    use super::*;
+
+    #[test]
+    fn pending_ordinary_join_is_taken_over_instead_of_parking_forever() {
+        let request = BoundedProcessRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 1; printf handed-off".to_string(),
+        ])
+        .with_cwd(std::env::temp_dir());
+        let process = BoundedProcess::spawn(request).expect("spawn");
+        let handle = process.lifecycle_handle();
+
+        // Model an ordinary join owner that has taken the join and will return
+        // pending without caching a result.
+        {
+            let mut state = handle
+                .process
+                .drainer_join
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.joining = true;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let result = handle.process.join_drainers();
+                let _ = tx.send(result.is_err());
+            })
+        };
+
+        // Give the waiter time to observe `joining` and block on the wake
+        // condvar, then finish the owner as pending (clear `joining`, no
+        // result) and notify exactly as the production join does.
+        std::thread::sleep(Duration::from_millis(50));
+        {
+            let mut state = handle
+                .process
+                .drainer_join
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.joining = false;
+            handle.process.drainer_join_wake.notify_all();
+        }
+
+        let outcome = rx.recv_timeout(Duration::from_secs(3));
+        assert!(
+            outcome.is_ok(),
+            "the waiter parked forever after the pending handoff"
+        );
+        let _ = waiter.join();
+
+        handle.kill_process_tree().expect("kill");
+        let _ = handle.shutdown();
+    }
+
+    #[test]
+    fn foreground_wait_cancel_reaps_within_the_stored_teardown_cutoff() {
+        let request = BoundedProcessRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 5".to_string(),
+        ])
+        .with_cwd(std::env::temp_dir());
+        let process = BoundedProcess::spawn(request).expect("spawn");
+        let handle = process.lifecycle_handle();
+        // A teardown already fixed this one absolute cutoff. A foreground wait
+        // that observes the cancellation afterwards must reap inside it, not
+        // start fresh stdin/drainer grace beyond it.
+        let cutoff = Instant::now() + Duration::from_millis(120);
+        handle.note_cleanup_cutoff(cutoff);
+        // This drainer never completes on its own; the ordinary reap would
+        // burn two fresh 200ms graces on it after the cutoff.
+        let done = DrainDone::new();
+        handle
+            .process
+            .drainers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(StreamDrainer {
+                join: None,
+                done,
+                closer: Arc::new(|| {}),
+            });
+        handle.process.cancellation.cancel();
+        let started = Instant::now();
+        let result = handle.wait_forever();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(BoundedProcessError::Cancelled)),
+            "the foreground wait must report its cancellation: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "foreground cancellation reap escaped the stored cutoff: {elapsed:?}"
+        );
+        let _ = handle.shutdown();
+    }
+
+    #[test]
+    fn tree_cleaner_contention_waits_only_against_the_stored_teardown_cutoff() {
+        let request = BoundedProcessRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 5".to_string(),
+        ])
+        .with_cwd(std::env::temp_dir())
+        .with_timeout(Duration::from_secs(1));
+        let process = BoundedProcess::spawn(request).expect("spawn");
+        let handle = process.lifecycle_handle();
+        let cutoff = Instant::now() + Duration::from_millis(120);
+        handle.note_cleanup_cutoff(cutoff);
+        // Another owner is already inside the tree cleanup and has not
+        // published its proof yet. The teardown that arrives later must wait
+        // for it only until its own stored cutoff, not the process deadline.
+        {
+            let mut state = handle.process.lock_child();
+            state.tree_cleanup = TreeCleanup::Cleaning;
+        }
+        handle.process.cancellation.cancel();
+        let started = Instant::now();
+        let result = handle.poll();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(BoundedProcessError::Cancelled)),
+            "the cancelled poll must still report cancellation: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "tree-cleaner contention escaped the stored cutoff: {elapsed:?}"
+        );
+        // Release the modelled cleaner and complete the real teardown.
+        {
+            let mut state = handle.process.lock_child();
+            state.tree_cleanup = TreeCleanup::Pending;
+            handle.process.child_wake.notify_all();
+        }
+        handle
+            .process
+            .cleanup_tree_once(Instant::now() + Duration::from_secs(1));
+        let _ = handle
+            .process
+            .reap_within(Instant::now() + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn normal_exit_after_teardown_joins_and_reaps_within_the_stored_cutoff() {
+        let request = BoundedProcessRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf ready".to_string(),
+        ])
+        .with_cwd(std::env::temp_dir())
+        .with_timeout(Duration::from_secs(5));
+        let process = BoundedProcess::spawn(request).expect("spawn");
+        let handle = process.lifecycle_handle();
+        let cutoff = Instant::now() + Duration::from_millis(120);
+        handle.note_cleanup_cutoff(cutoff);
+        // This drainer never completes on its own. The ordinary exit branch
+        // would join it without any bound after the teardown fixed its cutoff.
+        let done = DrainDone::new();
+        handle
+            .process
+            .drainers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(StreamDrainer {
+                join: None,
+                done: Arc::clone(&done),
+                closer: Arc::new(|| {}),
+            });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let waiter = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(handle.wait_forever());
+            })
+        };
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_ok(),
+            "the normal-exit branch parked beyond the stored teardown cutoff"
+        );
+        assert!(
+            matches!(
+                result.expect("waiter result"),
+                Err(BoundedProcessError::WorkerFailed)
+            ),
+            "a drainer that misses the cutoff must be retained as pending"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "normal-exit reap escaped the stored cutoff: {elapsed:?}"
+        );
+        done.signal();
+        waiter.join().expect("waiter");
+        let _ = handle.shutdown();
+    }
+
+    /// Raises when a test hook entered; the test can install a cutoff after
+    /// the wait already started.
+    #[derive(Default)]
+    struct Signal {
+        fired: (Mutex<bool>, Condvar),
+    }
+
+    impl Signal {
+        fn raise(&self) {
+            *self
+                .fired
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = true;
+            self.fired.1.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut fired = self
+                .fired
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !*fired {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "hook was never entered");
+                let (guard, _) = self
+                    .fired
+                    .1
+                    .wait_timeout(fired, remaining)
+                    .unwrap_or_else(|error| error.into_inner());
+                fired = guard;
+            }
+        }
+    }
+
+    #[test]
+    fn late_cutoff_shortens_an_in_progress_harvest_wait() {
+        let request = BoundedProcessRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exit 0".to_string(),
+        ])
+        .with_cwd(std::env::temp_dir())
+        .with_timeout(Duration::from_secs(5));
+        let process = BoundedProcess::spawn(request).expect("spawn");
+        let handle = process.lifecycle_handle();
+        // Let the root exit, then model another owner still cleaning its tree.
+        std::thread::sleep(Duration::from_millis(100));
+        {
+            let mut state = handle.process.lock_child();
+            state.tree_cleanup = TreeCleanup::Cleaning;
+        }
+        let entered = Arc::new(Signal::default());
+        *handle
+            .process
+            .test_hooks
+            .on_wait_for_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some({
+            let entered = Arc::clone(&entered);
+            Arc::new(move || entered.raise())
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(handle.try_wait());
+            })
+        };
+        entered.wait();
+        // The waiter is already parked in `wait_while_cleaning` against its
+        // ordinary five-second process deadline. A teardown now installs a much
+        // shorter absolute cutoff.
+        let started = Instant::now();
+        handle.note_cleanup_cutoff(Instant::now() + Duration::from_millis(50));
+        let result = rx.recv_timeout(Duration::from_millis(1_000));
+        // Release the modelled cleaner so a regressed waiter can finish.
+        {
+            let mut state = handle.process.lock_child();
+            state.tree_cleanup = TreeCleanup::Pending;
+            handle.process.child_wake.notify_all();
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_ok(),
+            "the harvest waited on its old deadline instead of the late cutoff"
+        );
+        assert_eq!(
+            result.expect("harvest result"),
+            Ok(None),
+            "an unproven tree cleanup stays pending"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "a late-installed cutoff must shorten an in-progress harvest: {elapsed:?}"
+        );
+        waiter.join().expect("waiter");
+        handle
+            .process
+            .cleanup_tree_once(Instant::now() + Duration::from_secs(1));
+        let _ = handle
+            .process
+            .reap_within(Instant::now() + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn late_cutoff_shortens_an_in_progress_ordinary_join() {
+        let request = BoundedProcessRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exit 0".to_string(),
+        ])
+        .with_cwd(std::env::temp_dir())
+        .with_timeout(Duration::from_secs(5));
+        let process = BoundedProcess::spawn(request).expect("spawn");
+        let handle = process.lifecycle_handle();
+        // This drainer never completes; the ordinary exit path joins it with
+        // a fresh 200 ms grace.
+        let done = DrainDone::new();
+        handle
+            .process
+            .drainers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(StreamDrainer {
+                join: None,
+                done: Arc::clone(&done),
+                closer: Arc::new(|| {}),
+            });
+        let entered = Arc::new(Signal::default());
+        let hook_entered = Arc::clone(&entered);
+        *handle
+            .process
+            .drain_join_observer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some(Arc::new(move || hook_entered.raise()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(handle.wait_forever());
+            })
+        };
+        entered.wait();
+        // The join already computed its ordinary grace. Installing a shorter
+        // absolute cutoff now must end it at that instant, not after the full
+        // 200 ms grace.
+        let started = Instant::now();
+        handle.note_cleanup_cutoff(Instant::now() + Duration::from_millis(40));
+        let result = rx.recv_timeout(Duration::from_millis(1_000));
+        done.signal();
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_ok(),
+            "the ordinary join ignored the late cutoff: {elapsed:?}"
+        );
+        assert!(
+            matches!(
+                result.expect("join result"),
+                Err(BoundedProcessError::WorkerFailed)
+            ),
+            "a drainer that misses the late cutoff must stay pending"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "a late-installed cutoff must shorten an in-progress ordinary join: {elapsed:?}"
+        );
+        waiter.join().expect("waiter");
+        let _ = handle.shutdown();
+    }
+
+    #[test]
+    fn shutdown_routes_stdin_close_through_the_stored_cutoff() {
+        let request = BoundedProcessRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 30".to_string(),
+        ])
+        .with_cwd(std::env::temp_dir())
+        .with_timeout(Duration::from_secs(5))
+        // A large payload into a child that never reads it stalls the initial
+        // stdin writer inside its pipe.
+        .with_stdin(vec![b'x'; 512 * 1024]);
+        let process = BoundedProcess::spawn_internal(request, true).expect("spawn");
+        let handle = process.lifecycle_handle();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle
+            .process
+            .stdin
+            .as_ref()
+            .is_some_and(|stdin| stdin.done.is_completed())
+        {
+            assert!(Instant::now() < deadline, "stdin writer never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            handle.process.stdin.is_some(),
+            "the fixture must own an initial stdin writer"
+        );
+        // Observe the exact wait deadline the stdin close actually used.
+        let (tx, rx) = std::sync::mpsc::channel();
+        handle.set_stdin_close_observer(Arc::new(move |wait_deadline| {
+            let _ = tx.send(wait_deadline);
+        }));
+        // A teardown already fixed its absolute cutoff. The ordinary close
+        // would start a fresh 200 ms grace instead of using this instant.
+        let cutoff = Instant::now() + Duration::from_millis(40);
+        handle.note_cleanup_cutoff(cutoff);
+        let result = handle.shutdown();
+        let observed = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stdin close observer must fire");
+        assert_eq!(
+            observed, cutoff,
+            "shutdown must route the stdin close through the stored cutoff"
+        );
+        let _ = result;
+    }
+
+    #[test]
+    fn late_cutoff_shortens_an_already_parked_foreground_wait() {
+        let request = BoundedProcessRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 30".to_string(),
+        ])
+        .with_cwd(std::env::temp_dir())
+        .with_timeout(Duration::from_secs(5));
+        let process = BoundedProcess::spawn(request).expect("spawn");
+        let handle = process.lifecycle_handle();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        *handle
+            .process
+            .wait_loop_observer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+        }));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let _ = tx.send(handle.wait_until(deadline));
+            })
+        };
+        // The waiter has entered the foreground wait loop: do not install the
+        // cutoff until that synchronization point fired.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter must enter its wait loop");
+        let started = Instant::now();
+        handle.note_cleanup_cutoff(Instant::now() + Duration::from_millis(50));
+        let result = rx.recv_timeout(Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_ok(),
+            "the already-parked foreground wait ignored the late cutoff: {elapsed:?}"
+        );
+        assert!(
+            matches!(
+                result.expect("foreground wait result"),
+                Err(BoundedProcessError::DeadlineElapsed)
+            ),
+            "the stored cutoff must end the wait"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "a late-installed cutoff must shorten an already-parked wait: {elapsed:?}"
+        );
+        waiter.join().expect("foreground waiter");
+        let _ = handle.shutdown();
+    }
+
+    #[test]
+    fn outer_cleanup_retry_reobserves_a_shortened_absolute_cutoff() {
+        let request = BoundedProcessRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 30".to_string(),
+        ])
+        .with_cwd(std::env::temp_dir())
+        .with_timeout(Duration::from_secs(5))
+        .with_tree_cleanup_stall_for_test();
+        let process = BoundedProcess::spawn(request).expect("spawn");
+        let handle = process.lifecycle_handle();
+        let outer_cutoff = Instant::now() + Duration::from_millis(1_200);
+        let shortened = Instant::now() + Duration::from_millis(120);
+        let installer = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                // The outer loop has already captured its first cutoff here;
+                // a concurrent teardown installs the shorter one.
+                std::thread::sleep(Duration::from_millis(20));
+                handle.note_cleanup_cutoff(shortened);
+            })
+        };
+        let started = Instant::now();
+        let proof = handle
+            .shutdown_within(outer_cutoff)
+            .expect("bounded cleanup proof");
+        let elapsed = started.elapsed();
+        installer.join().expect("cutoff installer");
+        assert!(proof.is_none(), "the child is still alive at the cutoff");
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "the outer retry kept waiting for its first cutoff after the inner proof observed the shorter one: {elapsed:?}"
+        );
+        let _ = handle.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod drainer_join_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// The output-drain join is a separate cleanup participant from the stdin
+    /// writer. It must wait against the one stored teardown cutoff instead of
+    /// closing a pending drainer on a shorter local floor and reporting
+    /// `WorkerFailed` before the shared budget expired.
+    #[test]
+    fn pending_drainer_joins_against_the_single_stored_cutoff() {
+        let done = DrainDone::new();
+        let closed = Arc::new(AtomicBool::new(false));
+        let thread_done = Arc::clone(&done);
+        let thread_closed = Arc::clone(&closed);
+        let join = thread::spawn(move || {
+            while !thread_closed.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            thread_done.signal();
+        });
+        let drainer = StreamDrainer {
+            join: Some(join),
+            done: Arc::clone(&done),
+            closer: Arc::new(move || closed.store(true, Ordering::Release)),
+        };
+        let cutoff = Instant::now() + Duration::from_millis(600);
+        let started = Instant::now();
+        let (result, remaining) = join_stream_drainers(vec![drainer], Some(cutoff), || None);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(550),
+            "the drain join closed a pending drainer before the stored cutoff: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_000),
+            "the drain join escaped the stored cutoff: {elapsed:?}"
+        );
+        assert!(
+            matches!(result, Err(BoundedProcessError::WorkerFailed)),
+            "a drainer that could not finish inside the cutoff must be retained: {result:?}"
+        );
+        assert_eq!(
+            remaining.len(),
+            1,
+            "the unfinished drainer must stay owned for a later proof"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod gate_release_failure_tests {
+    use super::*;
+    use crate::capabilities::vm_io::exec_gate::GateReleaseError;
+
+    use spawn_registry::FailedReleaseCleanup;
+
+    #[test]
+    fn a_confirmed_exec_errno_is_a_spawn_failure_without_an_effect() {
+        let failure = GateReleaseError::ExecFailed(std::io::Error::from_raw_os_error(libc::ENOENT));
+        assert!(!failure.may_have_reached_tool());
+        for cleanup in [
+            FailedReleaseCleanup::Reaped,
+            FailedReleaseCleanup::Retained,
+            FailedReleaseCleanup::Transferred,
+        ] {
+            let error = gate_release_failure_error(&failure, cleanup);
+            assert!(
+                matches!(
+                    error,
+                    BoundedProcessError::Spawn(SpawnError {
+                        kind: SpawnErrorKind::NotFound,
+                        ..
+                    })
+                ),
+                "a confirmed exec errno must stay a typed spawn failure for {cleanup:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_release_write_is_a_spawn_failure_without_an_effect() {
+        let failure =
+            GateReleaseError::NotReleased(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert!(!failure.may_have_reached_tool());
+        for cleanup in [
+            FailedReleaseCleanup::Reaped,
+            FailedReleaseCleanup::Retained,
+            FailedReleaseCleanup::Transferred,
+        ] {
+            let error = gate_release_failure_error(&failure, cleanup);
+            assert!(
+                matches!(error, BoundedProcessError::Spawn(_)),
+                "a release that was never delivered must not become a shutdown error: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_release_keeps_its_effect_and_the_swept_result_stays_closing() {
+        let failure =
+            GateReleaseError::Ambiguous(std::io::Error::from(std::io::ErrorKind::InvalidData));
+        assert!(failure.may_have_reached_tool());
+        let transferred = gate_release_failure_error(&failure, FailedReleaseCleanup::Transferred);
+        assert!(
+            matches!(transferred, BoundedProcessError::ShuttingDown),
+            "an ambiguous result transferred to the sweep keeps the existing closing result: {transferred:?}"
+        );
+        for cleanup in [FailedReleaseCleanup::Reaped, FailedReleaseCleanup::Retained] {
+            let error = gate_release_failure_error(&failure, cleanup);
+            assert!(
+                matches!(error, BoundedProcessError::Spawn(_)),
+                "an ambiguous result cleaned up by its owner is a spawn failure: {error:?}"
+            );
+        }
+    }
+}
+
+/// The ordinary cleanup path may only report a tree clean after a real
+/// ownership decision.
+///
+/// An inconclusive `waitid(WNOWAIT)` (the shape an interrupted syscall
+/// produces) proves nothing about the root, so the numeric group signal must
+/// be skipped. The attempt must keep the tree `Pending` and the leader
+/// unreaped/owned, and a later bounded attempt with a real observation must
+/// terminate the owned tree, descendants included.
+#[cfg(all(test, unix))]
+mod group_decision_tests {
+    use super::*;
+
+    fn wait_for_pid_file(path: &std::path::Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pid file never appeared: {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn process_exists(pid: u32) -> bool {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    fn wait_gone(pid: u32, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_exists(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "{what} must be terminated by the bounded retry: pid={pid}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn inconclusive_group_observation_keeps_the_tree_pending_until_a_bounded_retry() {
+        let base = std::env::temp_dir().join(format!(
+            "bounded-inconclusive-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("inconclusive base");
+        // The root leads its own process group; the shell keeps a live
+        // descendant in that same group.
+        let request = BoundedProcessRequest::new(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 300 & printf '%s' $! > desc.pid; printf '%s' $$ > root.pid; wait".to_string(),
+        ])
+        .with_cwd(base.clone());
+        let process = BoundedProcess::spawn(request).expect("spawn owned fixture");
+        let handle = process.lifecycle_handle();
+        let root = wait_for_pid_file(&base.join("root.pid"));
+        let descendant = wait_for_pid_file(&base.join("desc.pid"));
+        assert!(
+            process_exists(root) && process_exists(descendant),
+            "the owned fixture must be alive before the attempt: root={root} descendant={descendant}"
+        );
+
+        // Exactly one observation of this exact root is forced to prove
+        // nothing. No other process can consume it.
+        force_inconclusive_group_observation_once_for_test(root);
+        let first = handle
+            .process
+            .cleanup_tree_once(Instant::now() + Duration::from_secs(1));
+        assert_eq!(
+            first,
+            TreeCleanupOutcome::DecisionInconclusive,
+            "an inconclusive observation must not report a cleaned tree"
+        );
+        {
+            let state = handle.process.lock_child();
+            assert_eq!(
+                state.tree_cleanup,
+                TreeCleanup::Pending,
+                "the tree must stay pending for a bounded retry"
+            );
+            assert!(
+                state.child.is_some(),
+                "the leader must stay unreaped and owned after an inconclusive observation"
+            );
+        }
+        assert!(
+            process_exists(root),
+            "the leader must not be released after an inconclusive observation: pid={root}"
+        );
+        assert!(
+            process_exists(descendant),
+            "the descendant must stay owned by a pending tree: pid={descendant}"
+        );
+
+        // The bounded retry now observes the real (unreaped) root, signals
+        // the numeric group and only then reports the tree clean.
+        let second = handle
+            .process
+            .cleanup_tree_once(Instant::now() + Duration::from_secs(2));
+        assert_eq!(
+            second,
+            TreeCleanupOutcome::Cleaned,
+            "a real observation on the bounded retry must decide the tree"
+        );
+        let _ = handle
+            .process
+            .reap_within(Instant::now() + Duration::from_secs(2));
+        wait_gone(descendant, "the owned descendant");
+        wait_gone(root, "the owned leader");
+
+        let _ = handle.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

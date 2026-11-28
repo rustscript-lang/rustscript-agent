@@ -2582,7 +2582,7 @@ fn search_fake_clock_overflow_uses_nested_capability_error_envelope() {
 }
 
 #[test]
-fn published_result_artifact_is_retracted_when_commit_fails() {
+fn published_result_artifact_is_retained_when_commit_fails() {
     let fixture = Fixture::new("artifact-rollback");
     fs::write(fixture.root.join("wide.txt"), "你好世界".repeat(80)).unwrap();
     let mut config = fixture.config();
@@ -2608,7 +2608,7 @@ fn published_result_artifact_is_retracted_when_commit_fails() {
     assert_eq!(rss.result["error"]["code"], json!("result_commit_failed"));
     assert_eq!(
         rss.artifacts.as_ref().expect("rss store").stored_len(),
-        0,
-        "commit failure must not leave a visible result artifact"
+        1,
+        "an artifact that crossed the publication fence must not be retracted by a later commit-storage failure"
     );
 }
