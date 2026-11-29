@@ -64,22 +64,28 @@ fn assert_schema_and_parser(name: &str, yaml: &str, accept: bool) {
     assert_eq!(parser_ok, accept, "parser acceptance drifted for {yaml}");
 }
 
-#[test]
-fn schema_enums_and_fields_match_the_parser_contract() {
-    let manifest = load("plugin-manifest.schema.yaml");
-    let properties: Vec<String> = manifest["properties"]
+fn assert_property_keys(schema: &serde_json::Value, expected: &[&str]) {
+    // Schema object member order is not part of the field contract.
+    let mut actual: Vec<_> = schema["properties"]
         .as_object()
         .unwrap()
         .keys()
-        .cloned()
+        .map(String::as_str)
         .collect();
+    let mut expected = expected.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
     assert_eq!(
-        properties,
-        MANIFEST_FIELDS
-            .iter()
-            .map(|item| (*item).to_string())
-            .collect::<Vec<_>>()
+        actual, expected,
+        "property keys drifted for {}",
+        schema["$id"]
     );
+}
+
+#[test]
+fn schema_enums_and_fields_match_the_parser_contract() {
+    let manifest = load("plugin-manifest.schema.yaml");
+    assert_property_keys(&manifest, MANIFEST_FIELDS);
     let kinds: Vec<String> = manifest["properties"]["kind"]["enum"]
         .as_array()
         .unwrap()
@@ -121,19 +127,7 @@ fn schema_enums_and_fields_match_the_parser_contract() {
             .collect::<Vec<_>>()
     );
     let lock = load("plugin-graph-lock.schema.yaml");
-    let lock_fields: Vec<String> = lock["properties"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    assert_eq!(
-        lock_fields,
-        GRAPH_LOCK_FIELDS
-            .iter()
-            .map(|item| (*item).to_string())
-            .collect::<Vec<_>>()
-    );
+    assert_property_keys(&lock, GRAPH_LOCK_FIELDS);
     assert!(
         fs::read_to_string(schema_dir().join("README.md"))
             .unwrap()
