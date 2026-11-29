@@ -5,15 +5,15 @@ single-run `rustscript-agent` binary) outside a development checkout. It
 states current behavior only; anything marked *not implemented* must not be
 treated as available.
 
-## 1. v0.1.0 delivery: GitHub source release with pinned Core
+## 1. Release delivery: GitHub source release with pinned Core
 
-`v0.1.0` is a **GitHub source release and tag with one Linux binary bundle**.
-The `v0.1.0` release remains source-only on package registries: no
+`v0.2.0` is delivered as a **GitHub source release with one Linux binary bundle**.
+The `v0.2.0` release remains source-only on package registries: no
 `rustscript-agent` crates.io package is published, and this release does not
 claim that RustScript Core crates are published. Its GitHub Release attaches
-`rustscript-agent-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` with both Linux
+`rustscript-agent-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` with both Linux
 x86_64 GNU binaries and production assets. The tag-triggered workflow creates
-the attachment; before that workflow runs, only the source checkout exists.
+the attachment; the bundle is available after that workflow succeeds.
 
 Confined read/list filesystem inspection requires Unix. Confined mutation and
 publication currently require Linux because atomic publication uses Linux
@@ -46,7 +46,7 @@ Consequences, stated plainly:
 ```bash
 git clone https://github.com/rustscript-lang/rustscript-agent.git
 cd rustscript-agent
-git checkout v0.1.0
+git checkout v0.2.0
 cargo build --release --locked
 ```
 
@@ -66,8 +66,8 @@ cargo tree --locked -p rustscript-vm
 A successful local source build produces
 `target/release/rustscript-agent` (single-run runner) and
 `target/release/rustscript-agent-gateway` (HTTP gateway). These are the only
-manifest binaries. After the `v0.1.0` tag workflow completes, the downloadable
-`rustscript-agent-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` contains:
+manifest binaries. After the `v0.2.0` tag workflow succeeds, the downloadable
+`rustscript-agent-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` contains:
 
 - executable binaries at `bin/rustscript-agent` and
   `bin/rustscript-agent-gateway`;

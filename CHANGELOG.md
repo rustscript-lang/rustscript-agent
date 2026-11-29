@@ -2,6 +2,28 @@
 
 All notable changes to `rustscript-agent` source releases are documented here.
 
+## [0.2.0]
+
+### Shipped capabilities
+
+- `rustscript-agent acp proxy` connects editors to external ACP v1 harnesses
+  over local stdio and declares the workspace MCP server for supported sessions.
+- `rustscript-agent tools serve --stdio` runs the workspace MCP server without
+  starting the provider loop. See the [v0.2.0 release notes](docs/releases/v0.2.0.md)
+  for compatibility and permission boundaries.
+
+### Current limits
+
+The `v0.2.0` release remains source-only on package registries: no
+`rustscript-agent` crates.io package is published, and this release does not
+claim that RustScript Core crates are published. Its GitHub Release attaches
+`rustscript-agent-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` with both Linux
+x86_64 GNU binaries and production assets. The archive is built from tagged
+source and the committed lockfile. Locked builds use RustScript Core Git revision
+`11c9ee908a29365bd02573311f56e9308eb7dbe6`.
+
+- Confined read/list filesystem inspection requires Unix. Confined mutation and publication currently require Linux because atomic publication uses Linux `renameat2`. On other Unix targets, confined mutation paths return `unsupported_platform`; non-Unix confined filesystem paths remain unsupported. This platform boundary does not classify unrelated runtime or gateway components as platform-limited.
+
 ## [0.1.0] - 2026-11-26
 
 The v0.1.0 GitHub source release is the first release of the standalone

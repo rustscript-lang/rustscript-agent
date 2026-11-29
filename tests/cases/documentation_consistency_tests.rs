@@ -130,9 +130,12 @@ fn deployment_documents_the_manifest_pinned_core_revision() {
     );
 }
 
+const DEPLOYMENT_RELEASE_HEADING: &str = "## 1. Release delivery:";
+
 fn markdown_section<'a>(document: &'a str, path: &str, heading: &str, boundary: &str) -> &'a str {
-    let start = document
-        .find(heading)
+    let (start, _) = document
+        .match_indices(heading)
+        .find(|(offset, _)| *offset == 0 || document.as_bytes()[*offset - 1] == b'\n')
         .unwrap_or_else(|| panic!("{path} must retain the `{heading}` section"));
     let rest = &document[start..];
     let end = rest[heading.len()..]
@@ -140,6 +143,15 @@ fn markdown_section<'a>(document: &'a str, path: &str, heading: &str, boundary: 
         .map(|offset| heading.len() + offset)
         .unwrap_or(rest.len());
     &rest[..end]
+}
+
+fn current_changelog_entry<'a>(changelog: &'a str, version: &str) -> &'a str {
+    markdown_section(
+        changelog,
+        "CHANGELOG.md",
+        &format!("## [{version}]"),
+        "\n## ",
+    )
 }
 
 fn canonical_release_delivery_statement(tag: &str) -> String {
@@ -181,30 +193,42 @@ fn source_release_documentation_distinguishes_delivery_channels() {
     let version = manifest_package_version();
     let tag = format!("v{version}");
     let core_rev = manifest_core_revision();
+    let changelog = read_relative("CHANGELOG.md");
+    let deployment = read_relative("docs/deployment.md");
+    let status = read_relative("docs/status.md");
+    let notes_path = format!("docs/releases/{tag}.md");
+    let notes = read_relative(&notes_path);
+    let notes_heading = format!("# rustscript-agent {tag}");
+    assert_eq!(
+        notes.lines().next(),
+        Some(notes_heading.as_str()),
+        "{notes_path} must identify the current release"
+    );
+
     let documents = [
         (
             "CHANGELOG.md",
-            read_relative("CHANGELOG.md"),
+            current_changelog_entry(&changelog, &version),
             "### Current limits",
             "\n### ",
         ),
         (
             "docs/deployment.md",
-            read_relative("docs/deployment.md"),
-            "## 1. v0.1.0 delivery: GitHub source release with pinned Core",
+            deployment.as_str(),
+            DEPLOYMENT_RELEASE_HEADING,
             "\n## ",
         ),
         (
             "docs/status.md",
-            read_relative("docs/status.md"),
+            status.as_str(),
             "## Jobs, release, and exclusions",
             "\n## ",
         ),
         (
-            "docs/releases/v0.1.0.md",
-            read_relative("docs/releases/v0.1.0.md"),
-            "# rustscript-agent v0.1.0",
-            "\n## Shipped capabilities",
+            notes_path.as_str(),
+            notes.as_str(),
+            "## Distribution",
+            "\n## ",
         ),
     ];
 
@@ -251,7 +275,11 @@ fn source_release_documentation_distinguishes_delivery_channels() {
         );
     }
 
-    let deployment = &documents[1].1;
+    let checkout = format!("git checkout {tag}");
+    assert!(
+        deployment.lines().any(|line| line.trim() == checkout),
+        "docs/deployment.md must build the current tag: {checkout}"
+    );
     assert!(deployment.contains("cargo build --release --locked"));
     assert!(deployment.contains("GitHub source release"));
     assert!(deployment.contains("share/rustscript-agent/rss"));
@@ -260,11 +288,28 @@ fn source_release_documentation_distinguishes_delivery_channels() {
         "deployment docs must not contradict the GitHub source-release claim"
     );
 
-    let status = &documents[2].1;
     assert!(status.contains("GitHub source release"));
     assert!(
         !status.contains("No release claim"),
         "status docs must not retain the blanket no-release wording"
+    );
+}
+
+#[test]
+fn historical_v0_1_0_release_documentation_keeps_its_delivery_contract() {
+    let path = "docs/releases/v0.1.0.md";
+    let notes = read_relative(path);
+    let section = markdown_section(
+        &notes,
+        path,
+        "# rustscript-agent v0.1.0",
+        "\n## Shipped capabilities",
+    );
+    validate_release_delivery_contract(section, "v0.1.0")
+        .unwrap_or_else(|error| panic!("{path}: {error}"));
+    assert!(
+        section.contains("11c9ee908a29365bd02573311f56e9308eb7dbe6"),
+        "{path} must identify the original pinned RustScript Core revision"
     );
 }
 
@@ -297,22 +342,26 @@ fn filesystem_platform_documentation_matches_source_boundaries() {
         );
     }
 
+    let changelog = read_relative("CHANGELOG.md");
+    let version = manifest_package_version();
+    let deployment = read_relative("docs/deployment.md");
+    let status = read_relative("docs/status.md");
     let documents = [
         (
             "CHANGELOG.md",
-            read_relative("CHANGELOG.md"),
+            current_changelog_entry(&changelog, &version),
             "### Current limits",
             "\n### ",
         ),
         (
             "docs/deployment.md",
-            read_relative("docs/deployment.md"),
-            "## 1. v0.1.0 delivery: GitHub source release with pinned Core",
+            deployment.as_str(),
+            DEPLOYMENT_RELEASE_HEADING,
             "\n## ",
         ),
         (
             "docs/status.md",
-            read_relative("docs/status.md"),
+            status.as_str(),
             "## Tools, approvals, and authority",
             "\n## ",
         ),
