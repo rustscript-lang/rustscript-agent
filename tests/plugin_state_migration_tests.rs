@@ -800,13 +800,20 @@ pub fn run(context: map) -> map {
             let reread_revision: int = reread.revision;
             let reread_document: string = reread.document;
             let same: bool = written_ok && reread_ok && reread_revision == written_revision && reread_document == document;
-            let mut error: map = {};
-            if written_ok == false {
-                error = failure_detail(written.error);
+            if same => {
+                // The write is staged here; durable publication is checked after commit.
+                let result: map = { ok: true, content: "state", data: { revision: written_revision, schema: written.schema, durable: written.durable }, truncated: false, artifacts: [] };
+                commit(token, result)
+            } else if written_ok == false => {
+                commit(token, failure(written.error))
+            } else => {
+                // Committing a failure here would still publish the staged write.
+                if reread_ok == false => {
+                    failure(reread.error)
+                } else => {
+                    { ok: false, content: "", data: {}, error: { code: "state_reread_mismatch", message: "staged state did not match the write" }, truncated: false, artifacts: [] }
+                }
             }
-            // The write is staged here; durable publication is checked after commit.
-            let result: map = { ok: same, content: "state", data: { revision: written_revision, schema: written.schema, durable: written.durable }, error: error, truncated: false, artifacts: [] };
-            commit(token, result)
         } else => {
             failure(meta.error)
         }
