@@ -15,7 +15,8 @@ use rustscript_agent::capabilities::{
     ApprovalGate, ArtifactCapability, ArtifactLimits, CancellationFlag, CapabilityLifecycle,
     CapabilityOwner, CapabilityRisk, DurableStarted, DurableToolLifecycle, FilesystemCapability,
     FilesystemLimits, LifecycleClock, LifecycleError, LifecycleLimits, NeverCancelled,
-    PrepareMetadata, SystemClock, TokenIssuer, UuidIssuer, positive_duration_ms,
+    PrepareMetadata, PublishedTokenPolicy, SystemClock, TokenIssuer, UuidIssuer,
+    positive_duration_ms,
 };
 use rustscript_agent::config::FileToolConfig;
 use rustscript_agent::{AgentConfig, AgentHostBridges, AgentRunner, ToolResult};
@@ -65,6 +66,7 @@ struct MemoryDurable {
     parent_ok: Mutex<bool>,
     active: Mutex<bool>,
     fail_next_commit: AtomicBool,
+    failed_result: Mutex<Option<Value>>,
 }
 
 impl MemoryDurable {
@@ -75,6 +77,7 @@ impl MemoryDurable {
             parent_ok: Mutex::new(true),
             active: Mutex::new(true),
             fail_next_commit: AtomicBool::new(false),
+            failed_result: Mutex::new(None),
         })
     }
 
@@ -132,6 +135,7 @@ impl DurableToolLifecycle for MemoryDurable {
 
     fn commit_result(&self, call_id: &str, result: &Value) -> Result<Value, LifecycleError> {
         if self.fail_next_commit.load(Ordering::SeqCst) {
+            *self.failed_result.lock().expect("failed result") = Some(result.clone());
             return Err(LifecycleError::ResultCommitFailed(
                 "injected result failure".to_string(),
             ));
@@ -259,6 +263,7 @@ fn build_lifecycle(
     cancellation: Arc<dyn CancellationFlag>,
     clock: Arc<dyn LifecycleClock>,
     deadline_ms: u64,
+    published_token_policy: PublishedTokenPolicy,
 ) -> CapabilityLifecycle {
     CapabilityLifecycle::builder()
         .owner(owner())
@@ -275,6 +280,7 @@ fn build_lifecycle(
         .durable(durable)
         .approval(approval)
         .cancellation(cancellation)
+        .published_token_policy(published_token_policy)
         .build()
         .expect("lifecycle")
 }
@@ -393,6 +399,15 @@ fn default_artifact_limits() -> ArtifactLimits {
 }
 
 fn run_rss_exec(fixture: &Fixture, config: &FileToolConfig, exec: RssExec) -> RssRun {
+    run_rss_exec_with_policy(fixture, config, exec, PublishedTokenPolicy::default())
+}
+
+fn run_rss_exec_with_policy(
+    fixture: &Fixture,
+    config: &FileToolConfig,
+    exec: RssExec,
+    published_token_policy: PublishedTokenPolicy,
+) -> RssRun {
     let lifecycle = Arc::new(build_lifecycle(
         &fixture.root,
         Arc::clone(&exec.durable),
@@ -400,6 +415,7 @@ fn run_rss_exec(fixture: &Fixture, config: &FileToolConfig, exec: RssExec) -> Rs
         exec.cancellation,
         exec.clock,
         exec.deadline_ms,
+        published_token_policy,
     ));
     let fs_cap = FilesystemCapability::new(
         lifecycle.as_ref().clone(),
@@ -2583,8 +2599,10 @@ fn search_fake_clock_overflow_uses_nested_capability_error_envelope() {
 
 #[test]
 fn published_result_artifact_is_retained_when_commit_fails() {
-    let fixture = Fixture::new("artifact-rollback");
-    fs::write(fixture.root.join("wide.txt"), "你好世界".repeat(80)).unwrap();
+    const CALL_ID: &str = "call-artifact-commit-fail";
+    let fixture = Fixture::new("artifact-retention");
+    let content = "你好世界".repeat(80);
+    fs::write(fixture.root.join("wide.txt"), &content).unwrap();
     let mut config = fixture.config();
     config.max_output_bytes = 200;
     config.max_search_output_bytes = 200;
@@ -2593,22 +2611,56 @@ fn published_result_artifact_is_retained_when_commit_fails() {
     config.artifact_store.max_total_bytes = 16384;
     let durable = MemoryDurable::new();
     durable.fail_next_commit();
-    let rss = run_rss_tool(
-        "read_file_entry.rss",
+    let clock = Arc::new(TraversalClock);
+    let deadline_ms = clock.now_ms() + 60_000;
+    let rss = run_rss_exec_with_policy(
         &fixture,
         &config,
-        "read_file",
-        json!({"path": "wide.txt"}),
-        Arc::clone(&durable),
-        Arc::new(AllowAll),
-        Arc::new(NeverCancelled),
-        true,
+        RssExec {
+            module: "read_file_entry.rss",
+            tool_name: "read_file",
+            arguments: json!({"path": "wide.txt"}),
+            durable: Arc::clone(&durable),
+            approval: Arc::new(AllowAll),
+            cancellation: Arc::new(NeverCancelled),
+            clock,
+            deadline_ms,
+            install_artifacts: true,
+            artifact_limits: default_artifact_limits(),
+            call_id: CALL_ID.to_string(),
+        },
+        // This is the standalone MCP contract; the managed default retracts
+        // the result artifact on a failed durable commit.
+        PublishedTokenPolicy::RetainForSettlement,
     );
     assert_eq!(rss.result["ok"], json!(false), "rss={}", rss.result);
     assert_eq!(rss.result["error"]["code"], json!("result_commit_failed"));
     assert_eq!(
-        rss.artifacts.as_ref().expect("rss store").stored_len(),
+        durable
+            .replay_result("run-test", CALL_ID, "read_file")
+            .unwrap(),
+        None,
+        "the failed commit must not leave a durable result"
+    );
+    let failed_result = durable.failed_result.lock().expect("failed result");
+    let attempted = failed_result.as_ref().expect("attempted durable commit");
+    assert_eq!(attempted["ok"], json!(true));
+    let id = attempted["artifacts"][0]
+        .as_str()
+        .expect("the attempted commit references the published artifact");
+
+    let artifacts = rss.artifacts.as_ref().expect("rss store");
+    assert_eq!(
+        artifacts.stored_len(),
         1,
         "an artifact that crossed the publication fence must not be retracted by a later commit-storage failure"
+    );
+    let (bytes, metadata) = artifacts
+        .stored(id)
+        .expect("retained artifact from this commit");
+    assert_eq!(bytes, content.as_bytes());
+    assert_eq!(
+        metadata,
+        json!({"call_id": CALL_ID, "run": "run-test", "owner": owner().key()})
     );
 }
