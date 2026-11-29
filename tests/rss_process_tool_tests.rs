@@ -18,7 +18,7 @@ use rustscript_agent::capabilities::{
     ApprovalGate, ArtifactCapability, ArtifactLimits, CancellationFlag, CapabilityLifecycle,
     CapabilityOwner, CapabilityRisk, DurableStarted, DurableToolLifecycle, LifecycleClock,
     LifecycleError, LifecycleLimits, NeverCancelled, PrepareMetadata, PrepareOutcome,
-    ProcessCapability, ProcessLimits, SystemClock, TokenIssuer, UuidIssuer,
+    ProcessCapability, ProcessLimits, PublishedTokenPolicy, SystemClock, TokenIssuer, UuidIssuer,
 };
 use rustscript_agent::config::ProcessToolConfig;
 use rustscript_agent::{
@@ -346,6 +346,7 @@ fn build_lifecycle(
     cancellation: Arc<dyn CancellationFlag>,
     clock: Arc<dyn LifecycleClock>,
     deadline_ms: u64,
+    published_token_policy: PublishedTokenPolicy,
 ) -> CapabilityLifecycle {
     CapabilityLifecycle::builder()
         .owner(owner())
@@ -362,6 +363,7 @@ fn build_lifecycle(
         .durable(durable)
         .approval(approval)
         .cancellation(cancellation)
+        .published_token_policy(published_token_policy)
         .build()
         .expect("lifecycle")
 }
@@ -433,6 +435,7 @@ fn run_rss_exec_with_runner(
             Arc::clone(&exec.cancellation),
             Arc::clone(&exec.clock),
             exec.deadline_ms,
+            PublishedTokenPolicy::Abort,
         )),
     };
     let processes = match exec.shared_processes.clone() {
@@ -2136,6 +2139,8 @@ fn commit_failure_after_background_spawn_retains_owned_child_for_cleanup() {
     let clock = Arc::new(SystemClock);
     let deadline_ms = clock.now_ms() + 60_000;
     let durable = MemoryDurable::new();
+    // A published spawn survives a failed receipt write under the standalone
+    // MCP settlement policy. The default policy retracts token-owned resources.
     let lifecycle = Arc::new(build_lifecycle(
         &fixture.root,
         Arc::clone(&durable),
@@ -2143,6 +2148,7 @@ fn commit_failure_after_background_spawn_retains_owned_child_for_cleanup() {
         Arc::new(NeverCancelled),
         Arc::clone(&clock) as Arc<dyn LifecycleClock>,
         deadline_ms,
+        PublishedTokenPolicy::RetainForSettlement,
     ));
     let processes = Arc::new(
         ProcessCapability::new(lifecycle.as_ref().clone(), owner(), process_limits(&config))
@@ -2197,6 +2203,11 @@ fn commit_failure_after_background_spawn_retains_owned_child_for_cleanup() {
     // The published child stays owned by the run table and is reaped by the
     // ordinary bounded cleanup rather than a retraction of the effect.
     assert_eq!(processes.table_len(), 1);
+    let repeated_spawn = Arc::new(AtomicBool::new(false));
+    processes.set_os_spawn_observer({
+        let repeated_spawn = Arc::clone(&repeated_spawn);
+        Arc::new(move || repeated_spawn.store(true, Ordering::SeqCst))
+    });
     let replay = run_rss_exec(
         &fixture,
         &config,
@@ -2217,6 +2228,10 @@ fn commit_failure_after_background_spawn_retains_owned_child_for_cleanup() {
         },
     );
     assert_eq!(error_code(&replay.result), "unresolved_call");
+    assert!(
+        !repeated_spawn.load(Ordering::SeqCst),
+        "reentering an unresolved call must not attempt another OS spawn"
+    );
     spawn_pids_cleanup(&processes, &pids);
     assert_eq!(processes.table_len(), 0);
 }
@@ -2653,6 +2668,7 @@ fn foreground_cancel_during_initial_stdin_write_cleans_process_group() {
         flag.clone(),
         clock,
         deadline_ms,
+        PublishedTokenPolicy::Abort,
     ));
     let processes = Arc::new(
         ProcessCapability::new(lifecycle.as_ref().clone(), owner(), process_limits(&config))
