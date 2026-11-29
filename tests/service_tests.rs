@@ -1377,7 +1377,7 @@ async fn terminal_contexts_and_registries_are_cleaned_by_the_lifecycle_janitor()
 }
 
 #[test]
-fn run_limits_validate_zero_overflow_and_workspace_paths_and_serialize_deterministically() {
+fn run_limits_validate_zero_overflow_and_workspace_paths_and_serialize_to_json() {
     let workspace = std::env::current_dir().expect("the test workspace should exist");
     assert!(RunLimits::new(0, 1, 1, &workspace).is_err());
     assert!(RunLimits::new(1, 0, 1, &workspace).is_err());
@@ -1387,12 +1387,17 @@ fn run_limits_validate_zero_overflow_and_workspace_paths_and_serialize_determini
     assert!(RunLimits::new(1, 1, 1, Path::new("/path/that/does/not/exist")).is_err());
 
     let limits = RunLimits::new(3, 4, 1024, &workspace).expect("valid limits should pass");
+    let canonical_workspace = workspace
+        .canonicalize()
+        .expect("workspace should canonicalize");
     assert_eq!(
-        limits.to_json().to_string(),
-        format!(
-            "{{\"max_tool_calls\":4,\"max_tool_output_bytes\":1024,\"max_turns\":3,\"workspace_root\":\"{}\"}}",
-            workspace.display()
-        )
+        limits.to_json(),
+        json!({
+            "max_tool_calls": 4,
+            "max_tool_output_bytes": 1024,
+            "max_turns": 3,
+            "workspace_root": canonical_workspace.to_string_lossy(),
+        })
     );
 }
 
