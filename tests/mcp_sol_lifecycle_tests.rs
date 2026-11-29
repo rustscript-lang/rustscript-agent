@@ -1064,6 +1064,13 @@ fn published_write_receipt_survives_a_vm_stop_before_tool_commit() {
         let gate = Arc::clone(&gate);
         Arc::new(move || gate.block())
     });
+    let guest_commits = Arc::new(AtomicU64::new(0));
+    executor.set_commit_observer_for_test({
+        let guest_commits = Arc::clone(&guest_commits);
+        Arc::new(move |_token| {
+            guest_commits.fetch_add(1, Ordering::SeqCst);
+        })
+    });
     let worker = {
         let executor = Arc::clone(&executor);
         std::thread::spawn(move || {
@@ -1076,10 +1083,34 @@ fn published_write_receipt_survives_a_vm_stop_before_tool_commit() {
     };
 
     gate.wait_started();
-    assert!(executor.cancel_call("p1-published-write"));
+    let cancelled = executor.cancel_call("p1-published-write");
+    // Keep the host call blocked until the watcher advances the VM epoch.
+    // Release and join the worker even if cancellation or the wait fails.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let epoch_advanced = cancelled
+        && loop {
+            if executor.call_epoch_advanced_for_test("p1-published-write") == Some(true) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
     gate.release();
 
-    let result = worker.join().expect("worker thread").expect("receipt");
+    let result = worker.join();
+    assert!(cancelled, "the active write must accept cancellation");
+    assert!(
+        epoch_advanced,
+        "timed out waiting for the write's VM epoch to advance"
+    );
+    let result = result.expect("worker thread").expect("receipt");
+    assert_eq!(
+        guest_commits.load(Ordering::SeqCst),
+        0,
+        "the guest must stop before tool_commit: {result:?}"
+    );
     assert!(
         result.ok,
         "a rename that happened must not be reported as a cancellation: {result:?}"
@@ -1092,8 +1123,8 @@ fn published_write_receipt_survives_a_vm_stop_before_tool_commit() {
         "the published write receipt must keep the effect identity: {result:?}"
     );
     let committed = executor
-        .committed_receipt_for_test("p1-published-write")
-        .expect("durable published receipt");
+        .durable_committed_receipt_for_test("p1-published-write")
+        .expect("the guard must durably commit the published write receipt");
     assert_eq!(
         serde_json::to_value(&result).expect("serialize returned result"),
         serde_json::to_value(&committed).expect("serialize committed receipt"),
