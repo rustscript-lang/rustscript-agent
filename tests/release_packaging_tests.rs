@@ -6,6 +6,12 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+const PACKAGE_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const ARCHIVE_NAME: &str = concat!(
+    "rustscript-agent-v",
+    env!("CARGO_PKG_VERSION"),
+    "-x86_64-unknown-linux-gnu.tar.gz"
+);
 
 struct Scratch(PathBuf);
 
@@ -425,7 +431,7 @@ fn package_contains_exact_unique_inventory_modes_and_source_bytes() {
     let output_dir = scratch.0.join("out");
     fs::create_dir(&output_dir).expect("create package output directory");
 
-    let output = run_packager("v0.1.0", &binary_dir, &output_dir);
+    let output = run_packager(PACKAGE_TAG, &binary_dir, &output_dir);
     assert!(
         output.status.success(),
         "packager failed: stdout={} stderr={}",
@@ -433,12 +439,11 @@ fn package_contains_exact_unique_inventory_modes_and_source_bytes() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let archive_name = "rustscript-agent-v0.1.0-x86_64-unknown-linux-gnu.tar.gz";
-    let archive = output_dir.join(archive_name);
+    let archive = output_dir.join(ARCHIVE_NAME);
     assert!(archive.is_file(), "expected exact release archive name");
     assert_eq!(fs::read_dir(&output_dir).unwrap().count(), 1);
 
-    let root = archive_name.strip_suffix(".tar.gz").unwrap();
+    let root = ARCHIVE_NAME.strip_suffix(".tar.gz").unwrap();
     let entries = archive_entries(&archive);
     let raw_names = entries
         .iter()
@@ -534,16 +539,16 @@ fn packaged_runner_exposes_acp_and_mcp_help() {
         fs::create_dir(directory).unwrap();
     }
 
-    let output = run_packager("v0.1.0", runner.parent().unwrap(), &output_dir);
+    let output = run_packager(PACKAGE_TAG, runner.parent().unwrap(), &output_dir);
     assert!(
         output.status.success(),
         "packager failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let root = "rustscript-agent-v0.1.0-x86_64-unknown-linux-gnu";
+    let root = ARCHIVE_NAME.strip_suffix(".tar.gz").unwrap();
     let output = Command::new("tar")
         .arg("-xzf")
-        .arg(output_dir.join(format!("{root}.tar.gz")))
+        .arg(output_dir.join(ARCHIVE_NAME))
         .arg("-C")
         .arg(&extract_dir)
         .output()
@@ -621,7 +626,7 @@ fn verifier_rejects_duplicate_raw_member_names() {
     let binary_dir = fake_binaries(&scratch.0);
     let archive = scratch.0.join("duplicate.tar.gz");
     write_malformed_archive(&archive, &["root/file", "root/file"]);
-    let output = run_verifier(&archive, "v0.1.0", &binary_dir, "/checkout");
+    let output = run_verifier(&archive, PACKAGE_TAG, &binary_dir, "/checkout");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("duplicate raw tar member"));
 }
@@ -632,7 +637,7 @@ fn verifier_rejects_normalized_member_aliases_before_mapping() {
     let binary_dir = fake_binaries(&scratch.0);
     let archive = scratch.0.join("duplicate-normalized.tar.gz");
     write_malformed_archive(&archive, &["root/file", "root/./file"]);
-    let output = run_verifier(&archive, "v0.1.0", &binary_dir, "/checkout");
+    let output = run_verifier(&archive, PACKAGE_TAG, &binary_dir, "/checkout");
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -646,7 +651,7 @@ fn verifier_rejects_unsafe_normalization_before_extraction() {
     let binary_dir = fake_binaries(&scratch.0);
     let archive = scratch.0.join("unsafe.tar.gz");
     write_malformed_archive(&archive, &["root/../escape"]);
-    let output = run_verifier(&archive, "v0.1.0", &binary_dir, "/checkout");
+    let output = run_verifier(&archive, PACKAGE_TAG, &binary_dir, "/checkout");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unsafe tar member"));
 }
@@ -663,12 +668,17 @@ fn verifier_scans_every_regular_member_for_checkout_path_bytes() {
     let output_dir = scratch.0.join("out");
     fs::create_dir(&output_dir).unwrap();
     assert!(
-        run_packager("v0.1.0", &binary_dir, &output_dir)
+        run_packager(PACKAGE_TAG, &binary_dir, &output_dir)
             .status
             .success()
     );
-    let archive = output_dir.join("rustscript-agent-v0.1.0-x86_64-unknown-linux-gnu.tar.gz");
-    let output = run_verifier(&archive, "v0.1.0", &binary_dir, &repo().to_string_lossy());
+    let archive = output_dir.join(ARCHIVE_NAME);
+    let output = run_verifier(
+        &archive,
+        PACKAGE_TAG,
+        &binary_dir,
+        &repo().to_string_lossy(),
+    );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("forbidden byte string"));
 }
@@ -682,17 +692,20 @@ fn repeated_packaging_produces_identical_archive_bytes() {
     fs::create_dir(&first).unwrap();
     fs::create_dir(&second).unwrap();
 
-    assert!(run_packager("v0.1.0", &binary_dir, &first).status.success());
     assert!(
-        run_packager("v0.1.0", &binary_dir, &second)
+        run_packager(PACKAGE_TAG, &binary_dir, &first)
+            .status
+            .success()
+    );
+    assert!(
+        run_packager(PACKAGE_TAG, &binary_dir, &second)
             .status
             .success()
     );
 
-    let name = "rustscript-agent-v0.1.0-x86_64-unknown-linux-gnu.tar.gz";
     assert_eq!(
-        fs::read(first.join(name)).unwrap(),
-        fs::read(second.join(name)).unwrap(),
+        fs::read(first.join(ARCHIVE_NAME)).unwrap(),
+        fs::read(second.join(ARCHIVE_NAME)).unwrap(),
         "deterministic archives must compare byte-for-byte"
     );
 }
@@ -725,7 +738,8 @@ fn tag_must_exactly_match_the_cargo_package_version() {
     let output = run_packager("v9.9.9", &binary_dir, &output_dir);
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("does not match package version 'v0.1.0'")
+        String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("does not match package version '{PACKAGE_TAG}'"))
     );
     assert_eq!(fs::read_dir(output_dir).unwrap().count(), 0);
 }
@@ -738,7 +752,7 @@ fn missing_binary_is_rejected_without_an_archive() {
     let output_dir = scratch.0.join("out");
     fs::create_dir(&output_dir).unwrap();
 
-    let output = run_packager("v0.1.0", &binary_dir, &output_dir);
+    let output = run_packager(PACKAGE_TAG, &binary_dir, &output_dir);
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("missing binary rustscript-agent-gateway")
@@ -757,7 +771,7 @@ fn symlinked_binary_is_rejected_without_an_archive() {
     let output_dir = scratch.0.join("out");
     fs::create_dir(&output_dir).unwrap();
 
-    let output = run_packager("v0.1.0", &binary_dir, &output_dir);
+    let output = run_packager(PACKAGE_TAG, &binary_dir, &output_dir);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("must not be a symlink"));
     assert_eq!(fs::read_dir(output_dir).unwrap().count(), 0);

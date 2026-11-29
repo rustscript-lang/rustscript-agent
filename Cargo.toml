@@ -1,6 +1,6 @@
 [package]
 name = "rustscript-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Standalone script-owned RustScript agent runner and Hermes-compatible gateway"
 license = "MIT"
