@@ -107,7 +107,7 @@ impl PluginStatePayload {
         }
         let mut entries = 0usize;
         validate_value(&value, 0, &mut entries)?;
-        let canonical_json = serde_json::to_string(&value).map_err(|_| {
+        let canonical_json = crate::json_canonical::to_canonical_string(&value).map_err(|_| {
             PluginStateError::new(
                 "plugin_state_invalid_document",
                 "state document is not encodable",
