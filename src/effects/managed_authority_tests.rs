@@ -1888,15 +1888,28 @@ async fn managed_open_group_proof_observes_exited_root_without_signal_or_reap() 
             let descendant_alive_after_proof = live_group_member(pid);
             let table_after_proof = processes.table_len();
             let generation_after_proof = processes.generation_for_test();
-            // The authorized cleanup keeps its own kill and must really reap
-            // the child it killed together with its live descendant.
-            let cleanup = processes
-                .reap_managed_within(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            // The authorized cleanup signals the group and reaps the owned root.
+            let cleanup_cutoff = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let cleanup = processes.reap_managed_within(cleanup_cutoff);
             let retained_after_cleanup = probe.retained();
             let table_after_cleanup = processes.table_len();
             let generation_after_cleanup = processes.generation_for_test();
             let root_gone = !Path::new(&format!("/proc/{pid}")).exists();
-            let group_gone = !live_group_member(pid);
+            // SIGKILL can still be taking effect in descendants after the root
+            // has been reaped. Observe their exit within the same cutoff.
+            let group_gone = loop {
+                if std::time::Instant::now() >= cleanup_cutoff {
+                    break false;
+                }
+                if !live_group_member(pid) {
+                    break std::time::Instant::now() < cleanup_cutoff;
+                }
+                std::thread::sleep(
+                    cleanup_cutoff
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(std::time::Duration::from_millis(10)),
+                );
+            };
             *stop_slot.lock().unwrap() = Some((
                 branch,
                 binding,
@@ -2188,7 +2201,7 @@ async fn managed_open_group_proof_observes_exited_root_without_signal_or_reap() 
     );
     assert!(
         stop.group_gone,
-        "the authorized cleanup killed and reaped the live descendant: pid={stop_pid}"
+        "the authorized cleanup left no live descendant by its cutoff: pid={stop_pid}"
     );
     assert_eq!(
         stop.writer_phase,
