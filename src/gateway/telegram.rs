@@ -3394,51 +3394,58 @@ mod tests {
         (update, message)
     }
 
-    struct TelegramFixtureCleanup {
-        root: std::path::PathBuf,
-        server: Option<tokio::task::JoinHandle<()>>,
-        service: Option<std::sync::Arc<crate::service::AgentService>>,
-        run_id: Option<String>,
-    }
+    type FixturePersistence = std::sync::Weak<crate::gateway::store::GatewayPersistence>;
 
-    impl TelegramFixtureCleanup {
-        async fn finish(&mut self) -> std::io::Result<()> {
-            if let (Some(service), Some(run_id)) = (self.service.as_ref(), self.run_id.as_deref()) {
-                let _ = service.stop(run_id);
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    loop {
-                        let events = service.run_events(run_id);
-                        if events.iter().any(|event| {
-                            matches!(
-                                event.get("event").and_then(serde_json::Value::as_str),
-                                Some("run.completed" | "run.failed" | "run.cancelled")
-                            )
-                        }) {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                })
-                .await;
+    struct TelegramFixtureRoot(Option<std::path::PathBuf>);
+
+    impl Drop for TelegramFixtureRoot {
+        fn drop(&mut self) {
+            if let Some(root) = self.0.take() {
+                // Only the unwind path; keep the original failure.
+                let _ = std::fs::remove_dir_all(root);
             }
-            if let Some(server) = self.server.take() {
-                server.abort();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), server).await;
-            }
-            self.service.take();
-            std::fs::remove_dir_all(&self.root)
         }
     }
 
-    impl Drop for TelegramFixtureCleanup {
-        fn drop(&mut self) {
-            if let (Some(service), Some(run_id)) = (self.service.as_ref(), self.run_id.as_deref()) {
-                let _ = service.stop(run_id);
-            }
-            if let Some(server) = self.server.take() {
-                server.abort();
-            }
-            let _ = std::fs::remove_dir_all(&self.root);
+    fn with_telegram_sqlite_fixture<F, Fut>(prefix: &str, case: F)
+    where
+        F: FnOnce(std::path::PathBuf) -> Fut,
+        Fut: std::future::Future<Output = FixturePersistence>,
+    {
+        let temp = std::env::var_os("RUSTSCRIPT_AGENT_TEST_TMPDIR")
+            .expect("RUSTSCRIPT_AGENT_TEST_TMPDIR must be assigned");
+        let root =
+            std::path::PathBuf::from(temp).join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).expect("create private Telegram SQLite fixture root");
+        let mut root = TelegramFixtureRoot(Some(root));
+        let persistence = {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("create Telegram SQLite fixture runtime");
+            runtime.block_on(case(root.0.as_ref().expect("owned fixture root").clone()))
+        };
+        // The service janitor and detached Telegram workers can retain persistence
+        // after the local state drops. Runtime teardown drops those owners; the
+        // last persistence owner joins its storage worker.
+        let root = root.0.take().expect("owned fixture root");
+        assert_eq!(
+            persistence.strong_count(),
+            0,
+            "fixture persistence must be released before deleting its root"
+        );
+        if let Err(error) = std::fs::remove_dir_all(root) {
+            panic!(
+                "private Telegram SQLite fixture cleanup failed: kind={:?}, errno={:?}",
+                error.kind(),
+                error.raw_os_error()
+            );
+        }
+    }
+
+    fn assert_telegram_mock_server_stopped(result: Result<(), tokio::task::JoinError>) {
+        if let Err(error) = result {
+            assert!(error.is_cancelled(), "Telegram fixture server panicked");
         }
     }
 
@@ -3504,17 +3511,18 @@ mod tests {
         assert_eq!(parse_command("hello"), (None, "hello".to_string()));
     }
 
-    #[tokio::test]
-    async fn telegram_compact_command_uses_shared_rss_compaction_service() {
-        use crate::AgentGatewayConfig;
-        use std::path::PathBuf;
-
-        let temp = PathBuf::from(
-            std::env::var_os("RUSTSCRIPT_AGENT_TEST_TMPDIR")
-                .expect("RUSTSCRIPT_AGENT_TEST_TMPDIR must be assigned"),
+    #[test]
+    fn telegram_compact_command_uses_shared_rss_compaction_service() {
+        with_telegram_sqlite_fixture(
+            "telegram-compaction",
+            telegram_compact_command_uses_shared_rss_compaction_service_case,
         );
-        let root = temp.join(format!("telegram-compaction-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).expect("private compaction fixture root");
+    }
+
+    async fn telegram_compact_command_uses_shared_rss_compaction_service_case(
+        root: std::path::PathBuf,
+    ) -> FixturePersistence {
+        use crate::AgentGatewayConfig;
         let database = root.join("gateway.sqlite3");
         let state = AgentGatewayState::with_sqlite_path(AgentGatewayConfig::default(), &database)
             .expect("production private SQLite state");
@@ -3612,28 +3620,27 @@ mod tests {
                 "Compaction committed at generation 2."
             ]
         );
+        let persistence_owner = Arc::downgrade(&persistence);
         drop(persistence);
         drop(runtime);
         drop(state);
         mock_server.abort();
-        let _ = mock_server.await;
-        std::fs::remove_dir_all(root).expect("private Telegram compaction fixture cleanup");
+        assert_telegram_mock_server_stopped(mock_server.await);
+        persistence_owner
     }
 
-    #[tokio::test]
-    async fn telegram_compact_command_redacts_private_storage_error_details() {
-        use crate::AgentGatewayConfig;
-        use std::path::PathBuf;
-
-        let temp = PathBuf::from(
-            std::env::var_os("RUSTSCRIPT_AGENT_TEST_TMPDIR")
-                .expect("RUSTSCRIPT_AGENT_TEST_TMPDIR must be assigned"),
+    #[test]
+    fn telegram_compact_command_redacts_private_storage_error_details() {
+        with_telegram_sqlite_fixture(
+            "telegram-compaction-error",
+            telegram_compact_command_redacts_private_storage_error_details_case,
         );
-        let root = temp.join(format!(
-            "telegram-compaction-error-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&root).expect("private compaction fixture root");
+    }
+
+    async fn telegram_compact_command_redacts_private_storage_error_details_case(
+        root: std::path::PathBuf,
+    ) -> FixturePersistence {
+        use crate::AgentGatewayConfig;
         let database = root.join("gateway.sqlite3");
         let state = AgentGatewayState::with_sqlite_path(AgentGatewayConfig::default(), &database)
             .expect("production private SQLite state");
@@ -3783,25 +3790,27 @@ connection.close()"#;
             assert!(captured_replies[3].starts_with("Compaction failed [compaction_failed]:"));
             assert!(!captured_replies[3].contains("F4_PRIVATE_TELEGRAM_WORKER_SENTINEL"));
         }
+        let persistence_owner = Arc::downgrade(&persistence);
         drop(persistence);
         drop(runtime);
         drop(state);
         mock_server.abort();
-        let _ = mock_server.await;
-        std::fs::remove_dir_all(root).expect("private Telegram compaction fixture cleanup");
+        assert_telegram_mock_server_stopped(mock_server.await);
+        persistence_owner
     }
 
-    #[tokio::test]
-    async fn telegram_compact_empty_summary_uses_rss_invalid_compaction_result() {
-        use crate::AgentGatewayConfig;
-        use std::path::PathBuf;
-
-        let temp = PathBuf::from(
-            std::env::var_os("RUSTSCRIPT_AGENT_TEST_TMPDIR")
-                .expect("RUSTSCRIPT_AGENT_TEST_TMPDIR must be assigned"),
+    #[test]
+    fn telegram_compact_empty_summary_uses_rss_invalid_compaction_result() {
+        with_telegram_sqlite_fixture(
+            "telegram-empty-summary",
+            telegram_compact_empty_summary_uses_rss_invalid_compaction_result_case,
         );
-        let root = temp.join(format!("telegram-empty-summary-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).expect("private Telegram compaction fixture root");
+    }
+
+    async fn telegram_compact_empty_summary_uses_rss_invalid_compaction_result_case(
+        root: std::path::PathBuf,
+    ) -> FixturePersistence {
+        use crate::AgentGatewayConfig;
         let database = root.join("gateway.sqlite3");
         let state = AgentGatewayState::with_sqlite_path(AgentGatewayConfig::default(), &database)
             .expect("production private SQLite state");
@@ -3930,30 +3939,27 @@ connection.close()"#;
             0,
             "explicit compaction must not call a model"
         );
+        let persistence_owner = Arc::downgrade(&persistence);
         drop(persistence);
         drop(runtime);
         drop(state);
         mock_server.abort();
-        let _ = mock_server.await;
-        std::fs::remove_dir_all(root).expect("private Telegram empty-summary fixture cleanup");
+        assert_telegram_mock_server_stopped(mock_server.await);
+        persistence_owner
     }
 
-    #[tokio::test]
-    async fn telegram_workspace_command_binds_via_rss_and_persists_in_sqlite() {
-        use crate::AgentGatewayConfig;
-        use std::path::PathBuf;
-
-        let temp = PathBuf::from(
-            std::env::var_os("RUSTSCRIPT_AGENT_TEST_TMPDIR")
-                .expect("RUSTSCRIPT_AGENT_TEST_TMPDIR must be assigned"),
+    #[test]
+    fn telegram_workspace_command_binds_via_rss_and_persists_in_sqlite() {
+        with_telegram_sqlite_fixture(
+            "telegram-workspace",
+            telegram_workspace_command_binds_via_rss_and_persists_in_sqlite_case,
         );
-        let root = temp.join(format!("telegram-workspace-{}", uuid::Uuid::new_v4()));
-        let mut cleanup = TelegramFixtureCleanup {
-            root: root.clone(),
-            server: None,
-            service: None,
-            run_id: None,
-        };
+    }
+
+    async fn telegram_workspace_command_binds_via_rss_and_persists_in_sqlite_case(
+        root: std::path::PathBuf,
+    ) -> FixturePersistence {
+        use crate::AgentGatewayConfig;
         let home = root.join("workspace-home");
         let workspace = root.join("allowed-workspace");
         let database = root.join("gateway.sqlite3");
@@ -3984,6 +3990,7 @@ connection.close()"#;
         let state = AgentGatewayState::with_sqlite_path(gateway_config, &database)
             .expect("production SQLite state")
             .with_workspace_home(home);
+        let persistence_owner = Arc::downgrade(&state.persistence().expect("fixture persistence"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("loopback Telegram API fixture");
@@ -4006,11 +4013,11 @@ connection.close()"#;
                 }
             }),
         );
-        cleanup.server = Some(tokio::spawn(async move {
+        let mock_server = tokio::spawn(async move {
             axum::serve(listener, mock_api)
                 .await
                 .expect("loopback Telegram API server");
-        }));
+        });
         let mut config = TelegramConfig {
             bot_token: "synthetic-fixture-token".to_string(),
             api_base,
@@ -4065,7 +4072,6 @@ connection.close()"#;
         );
 
         let service = state.service();
-        cleanup.service = Some(service.clone());
         let provider = crate::ScriptedProvider::new();
         provider.push_ok(json!({
             "text": "",
@@ -4142,7 +4148,6 @@ connection.close()"#;
         })
         .await
         .expect("ordinary Telegram message should be admitted in the bound session");
-        cleanup.run_id = Some(run_id.clone());
         let (events, terminal_observed) =
             match tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 loop {
@@ -4271,14 +4276,32 @@ connection.close()"#;
             .collect::<Vec<_>>();
         let file_effect = std::fs::read_to_string(workspace.join("telegram-bound-write.txt")).ok();
         let process_marker = workspace.join("telegram-bound-process.txt").is_file();
-        drop(runtime);
-        drop(service);
-        drop(state);
-        let cleanup_result = cleanup.finish().await;
-        assert!(
-            cleanup_result.is_ok(),
-            "private Telegram fixture cleanup failed"
-        );
+        // Preserve the bounded stop request if the observation timed out.
+        let stop_result = if terminal_observed {
+            Ok(())
+        } else if service.stop(&run_id).is_none() {
+            Err("fixture run missing during stop")
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let events = service.run_events(&run_id);
+                    if events.iter().any(|event| {
+                        matches!(
+                            event.get("event").and_then(serde_json::Value::as_str),
+                            Some("run.completed" | "run.failed" | "run.cancelled")
+                        )
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(|_| "fixture run did not reach a terminal event after stop")
+        };
+        mock_server.abort();
+        let server_result =
+            tokio::time::timeout(std::time::Duration::from_secs(1), mock_server).await;
         assert!(
             run_completed,
             "ordinary Telegram run did not complete (terminal_observed={terminal_observed}, safe_events={safe_events:?}, provider_calls={}, recorded_requests={}, business_positions={business_positions:?}, guardian_positions={guardian_positions:?}, guardian_checks={guardian_checks:?})",
@@ -4322,6 +4345,11 @@ connection.close()"#;
             process_marker,
             "Telegram process-side marker was not created"
         );
+        stop_result.expect("stop unfinished Telegram fixture run");
+        assert_telegram_mock_server_stopped(
+            server_result.expect("Telegram fixture server shutdown bound"),
+        );
+        persistence_owner
     }
 
     #[test]
