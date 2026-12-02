@@ -4965,10 +4965,6 @@ impl GatewayPersistence {
     }
 
     pub fn approval_resolve(&self, payload: &Value) -> Result<Value, StorageError> {
-        let _fence = self
-            .session_fence
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         #[cfg(feature = "config-fixture")]
         {
             let gate = self
@@ -4986,6 +4982,10 @@ impl GatewayPersistence {
                 }
             }
         }
+        let _fence = self
+            .session_fence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.command_data("approval.resolve", payload)
     }
 
@@ -5131,8 +5131,8 @@ impl GatewayPersistence {
         });
     }
 
-    /// Caller-side barrier for one exact resolve. Service precheck has already
-    /// passed; the storage worker has not been entered.
+    /// Rendezvous for callers resolving the same approval, after service
+    /// precheck but before taking the session fence or entering the worker.
     #[cfg(feature = "config-fixture")]
     pub fn inject_approval_resolve_gate(
         &self,

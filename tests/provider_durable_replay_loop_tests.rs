@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use axum::{
@@ -11614,13 +11614,22 @@ fn auto_concurrent_http_approve_grants_once() {
                 .telegram_picker_message_for_approval(&opened.approval_id)
                 .is_some()
         );
-        let entered = Arc::new(Barrier::new(2));
+        let entered = Arc::new((Mutex::new(0), Condvar::new()));
         opened
             .persistence()
             .inject_approval_resolve_gate(&opened.run_id, &opened.approval_id, {
                 let entered = Arc::clone(&entered);
                 move || {
-                    entered.wait();
+                    let (arrivals, changed) = &*entered;
+                    let mut count = arrivals.lock().expect("approval arrivals");
+                    *count += 1;
+                    changed.notify_all();
+                    let (count, _) = changed
+                        .wait_timeout_while(count, Duration::from_secs(15), |count| *count < 2)
+                        .expect("approval rendezvous");
+                    let observed = *count;
+                    drop(count);
+                    assert_eq!(observed, 2, "both approvals must reach the resolve gate");
                 }
             });
         let app = build_agent_gateway_app(opened.state.clone());
