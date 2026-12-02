@@ -801,3 +801,105 @@ fn invalid_home_inputs_fail_closed() {
     environment.set("RUSTSCRIPT_AGENT_HOME", "");
     assert!(AgentPaths::resolve().is_err());
 }
+
+const ACP_HARNESS_SENTINEL: &str = "--policy-argv-sentinel";
+
+fn config_with_harnesses(entries: &str) -> String {
+    format!(
+        "{}acp_harnesses:\n{entries}",
+        valid_config("synthetic-credential")
+    )
+}
+
+#[test]
+fn acp_harness_table_loads_through_the_existing_entry_and_stays_host_private() {
+    let config = ConfigFile::from_str(&config_with_harnesses(&format!(
+        "  - id: opencode\n    command: /opt/bin/opencode\n    args: [acp, {ACP_HARNESS_SENTINEL}]\n"
+    )))
+    .expect("configured harness table parses");
+    let harness = config
+        .acp_harness("opencode")
+        .expect("configured harness resolves");
+    assert_eq!(harness.command, PathBuf::from("/opt/bin/opencode"));
+    assert_eq!(
+        harness.args,
+        vec!["acp".to_string(), ACP_HARNESS_SENTINEL.to_string()]
+    );
+    assert!(config.acp_harness("missing").is_none());
+
+    // The public config snapshot must keep every existing field and never
+    // project the launch definition or its argv.
+    let public = serde_json::to_value(&config).expect("public projection");
+    assert!(public.get("acp_harnesses").is_none());
+    assert!(!public.to_string().contains(ACP_HARNESS_SENTINEL));
+    assert!(!public.to_string().contains("/opt/bin/opencode"));
+    assert_eq!(public["model"]["provider"], "openai-codex");
+    assert!(public["workspaces"]["allowed_roots"].is_array());
+
+    // Defaults keep the capability off.
+    assert!(
+        ConfigFile::from_str("version: 1\n")
+            .expect("default config")
+            .acp_harnesses
+            .is_empty()
+    );
+}
+
+#[test]
+fn acp_harness_table_rejects_entries_that_cannot_launch_as_an_exact_argv() {
+    let cases = [
+        (
+            "  - id: dup\n    command: /bin/a\n  - id: dup\n    command: /bin/b\n",
+            "acp_harnesses[1].id",
+        ),
+        (
+            "  - id: rel\n    command: bin/a\n",
+            "acp_harnesses[0].command",
+        ),
+        (
+            "  - id: bad id\n    command: /bin/a\n",
+            "acp_harnesses[0].id",
+        ),
+        (
+            "  - id: ok\n    command: /bin/a\n    env: {A: B}\n",
+            "acp_harnesses[0].env",
+        ),
+    ];
+    for (entries, field) in cases {
+        let error = ConfigFile::from_str(&config_with_harnesses(entries))
+            .expect_err("invalid harness table must be refused");
+        match error {
+            ConfigFileError::InvalidValue { field: actual, .. } => {
+                assert_eq!(actual, field)
+            }
+            ConfigFileError::UnknownKey { path, .. } => assert_eq!(path, field),
+            other => panic!("unexpected error for {field}: {other:?}"),
+        }
+    }
+
+    // Nine entries exceed the table bound.
+    let mut many = String::new();
+    for index in 0..9 {
+        many.push_str(&format!("  - id: h{index}\n    command: /bin/h\n"));
+    }
+    assert!(ConfigFile::from_str(&config_with_harnesses(&many)).is_err());
+
+    // Thirty-three arguments exceed the per-harness bound.
+    let args = (0..33).map(|index| format!("a{index}")).collect::<Vec<_>>();
+    let too_many = format!(
+        "  - id: many\n    command: /bin/a\n    args: [{}]\n",
+        args.join(", ")
+    );
+    assert!(ConfigFile::from_str(&config_with_harnesses(&too_many)).is_err());
+
+    // An argument vector above 8 KiB is refused.
+    let huge = "x".repeat(8 * 1024 + 1);
+    let oversized = format!("  - id: huge\n    command: /bin/a\n    args: ['{huge}']\n");
+    assert!(ConfigFile::from_str(&config_with_harnesses(&oversized)).is_err());
+
+    // A non-sequence argument list is a shape error.
+    let shape = ConfigFile::from_str(&config_with_harnesses(
+        "  - id: bad\n    command: /bin/a\n    args: nope\n",
+    ));
+    assert!(shape.is_err());
+}

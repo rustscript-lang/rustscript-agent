@@ -59,6 +59,7 @@ use crate::config::{
     validate_request_hash, validate_visible_name,
 };
 use crate::config_file::CompactionSettings;
+pub mod acp_session_pins;
 mod managed_branches;
 mod managed_checkpoints;
 mod managed_completion;
@@ -1502,6 +1503,9 @@ struct AgentServiceInner {
     /// Explicit embedding-supplied legacy root; default RunLimits never
     /// become ambient authority for production HTTP or Telegram requests.
     trusted_legacy_workspace_root: RwLock<Option<PathBuf>>,
+    /// Installed ACP delegation policy. `None` is the default: the capability
+    /// is disabled and no entry point exists.
+    acp_delegation: Mutex<Option<Arc<acp_session_pins::AcpDelegationPolicy>>>,
     /// Compiled agent source reused across workers so compile does not reset the deadline.
     runner: Mutex<Option<CachedAgentRunner>>,
     import_validation_memo: crate::runtime::module_snapshot::ImportValidationMemo,
@@ -1651,6 +1655,242 @@ fn durable_admission_status_is_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled")
 }
 
+impl acp_session_pins::AcpApprovalGateway for AgentService {
+    fn request_manual_approval(
+        &self,
+        request: &acp_session_pins::AcpApprovalRequest,
+    ) -> Result<(), &'static str> {
+        let handle = self.handle(&request.run_id).ok_or("acp_run_inactive")?;
+        if handle.is_terminal() || handle.cancel.requested().is_some() {
+            return Err("acp_run_inactive");
+        }
+        // Delegated external execution always ends at a human decision. An
+        // explicit user reviewer gets a single-call row; every other sealed
+        // reviewer (including the Telegram default and an unset reviewer)
+        // enters the real durable `human_pending` state, which Guardian's
+        // automatic allow path never owns.
+        let decision_scope = match self.sealed_reviewer(&request.run_id).as_deref() {
+            Some("user") => "single_call",
+            Some("auto") | Some("guardian") | None => "human_pending",
+            Some(_) => return Err("acp_human_review_required"),
+        };
+        let context = self
+            .inner
+            .contexts
+            .lock()
+            .expect("contexts lock")
+            .get(&request.run_id)
+            .cloned()
+            .ok_or("acp_run_inactive")?;
+        if context.session_id != request.session_id {
+            return Err("acp_binding_mismatch");
+        }
+        let persistence = self.persistence_handle().ok_or("acp_storage_unavailable")?;
+        let request_scope = if decision_scope == "human_pending" {
+            "guardian_pending"
+        } else {
+            decision_scope
+        };
+        let payload = json!({
+            "id": request.approval_id,
+            "run_id": request.run_id,
+            "session_id": request.session_id,
+            "tool_call_id": request.tool_call_id,
+            "tool_name": acp_session_pins::DELEGATION_TOOL_NAME,
+            "arguments_json": "{}",
+            "risk_class": "execute",
+            "decision_scope": request_scope,
+            "one_time": 1,
+            "requested_at_ms": timestamp(),
+            "expires_at_ms": request.expires_at_ms,
+        });
+        persistence
+            .approval_request(&payload)
+            .map_err(|_| "acp_storage_unavailable")?;
+        if request_scope != decision_scope {
+            // The store refuses to create `human_pending` directly. Reach it
+            // through the same durable handoff Guardian uses when it escalates
+            // to a human; no automatic decision is recorded here.
+            let handed = persistence
+                .approval_handoff(&json!({
+                    "id": request.approval_id,
+                    "run_id": request.run_id,
+                    "session_id": request.session_id,
+                    "tool_call_id": request.tool_call_id,
+                    "tool_name": acp_session_pins::DELEGATION_TOOL_NAME,
+                    "now_ms": timestamp(),
+                }))
+                .map_err(|_| "acp_storage_unavailable")?;
+            if handed.get("rows_affected").and_then(JsonValue::as_i64) != Some(1) {
+                return Err("acp_approval_unavailable");
+            }
+        }
+        let current = persistence
+            .approval_get(&request.approval_id)
+            .map_err(|_| "acp_storage_unavailable")?;
+        let row = current
+            .get("rows")
+            .and_then(JsonValue::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(JsonValue::as_array)
+            .ok_or("acp_approval_unavailable")?;
+        if row.first().and_then(JsonValue::as_str) != Some(request.approval_id.as_str())
+            || row.get(1).and_then(JsonValue::as_str) != Some(request.run_id.as_str())
+            || row.get(2).and_then(JsonValue::as_str) != Some(request.session_id.as_str())
+            || row.get(3).and_then(JsonValue::as_str) != Some(request.tool_call_id.as_str())
+            || row.get(4).and_then(JsonValue::as_str)
+                != Some(acp_session_pins::DELEGATION_TOOL_NAME)
+            || row.get(5).and_then(JsonValue::as_str) != Some("{}")
+            || row.get(6).and_then(JsonValue::as_str) != Some("execute")
+            || row.get(7).and_then(JsonValue::as_str) != Some("pending")
+            || row.get(8).and_then(JsonValue::as_str) != Some(decision_scope)
+            || row.get(11).and_then(JsonValue::as_i64) != Some(request.expires_at_ms as i64)
+        {
+            return Err("acp_approval_unavailable");
+        }
+        let binding = PendingApprovalPreviewBinding::new(
+            &request.session_id,
+            &request.approval_id,
+            &request.tool_call_id,
+            acp_session_pins::DELEGATION_TOOL_NAME,
+            "execute",
+            request.expires_at_ms as i64,
+        );
+        self.store_pending_approval_preview(&request.run_id, &binding, &request.preview, None)
+    }
+
+    fn manual_approval_resolver(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+    ) -> Result<String, &'static str> {
+        let persistence = self.persistence_handle().ok_or("acp_storage_unavailable")?;
+        let current = persistence
+            .approval_get(approval_id)
+            .map_err(|_| "acp_storage_unavailable")?;
+        let row = current
+            .get("rows")
+            .and_then(JsonValue::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(JsonValue::as_array)
+            .ok_or("acp_approval_not_found")?;
+        if row.first().and_then(JsonValue::as_str) != Some(approval_id)
+            || row.get(1).and_then(JsonValue::as_str) != Some(run_id)
+            || row.get(4).and_then(JsonValue::as_str)
+                != Some(acp_session_pins::DELEGATION_TOOL_NAME)
+            || row.get(7).and_then(JsonValue::as_str) != Some("approved")
+        {
+            return Err("acp_approval_mismatch");
+        }
+        let resolver = row
+            .get(13)
+            .and_then(JsonValue::as_str)
+            .ok_or("acp_approval_not_user")?;
+        let manual = resolver == "http-bearer"
+            || resolver
+                .strip_prefix("telegram:")
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()));
+        if !manual {
+            return Err("acp_approval_not_user");
+        }
+        let scope = row.get(8).and_then(JsonValue::as_str).unwrap_or("");
+        if !self.manual_approval_eligible(run_id, acp_session_pins::DELEGATION_TOOL_NAME, scope) {
+            return Err("acp_approval_not_user");
+        }
+        let expires_at_ms = row.get(11).and_then(JsonValue::as_i64).unwrap_or_default();
+        if expires_at_ms != 0 && expires_at_ms <= i64::try_from(timestamp()).unwrap_or(i64::MAX) {
+            return Err("acp_approval_expired");
+        }
+        Ok(resolver.to_string())
+    }
+
+    fn run_active(&self, run_id: &str) -> bool {
+        self.handle(run_id)
+            .is_some_and(|handle| !handle.is_terminal() && handle.cancel.requested().is_none())
+    }
+
+    fn run_facts(&self, run_id: &str) -> Option<acp_session_pins::AcpRunFacts> {
+        let handle = self.handle(run_id)?;
+        let context = self
+            .inner
+            .contexts
+            .lock()
+            .expect("contexts lock")
+            .get(run_id)
+            .cloned()?;
+        if context.session_id.is_empty() {
+            return None;
+        }
+        let deadline_ms = context
+            .metadata
+            .get("deadline_at_ms")
+            .and_then(metadata_u64)
+            .unwrap_or(0);
+        Some(acp_session_pins::AcpRunFacts {
+            session_id: context.session_id,
+            reviewer: self.sealed_reviewer(run_id),
+            workspace: handle.workspace_authority.as_ref().map(|authority| {
+                Arc::new(RunWorkspaceAuthority(Arc::clone(authority)))
+                    as Arc<dyn acp_session_pins::AcpWorkspaceAuthority>
+            }),
+            cancellation: handle.cancel.clone(),
+            deadline_ms,
+        })
+    }
+
+    fn durable_run_terminal(&self, run_id: &str) -> Result<bool, &'static str> {
+        let persistence = self.persistence_handle().ok_or("acp_storage_unavailable")?;
+        let result = persistence
+            .run_get(run_id)
+            .map_err(|_| "acp_storage_unavailable")?;
+        let row = result
+            .get("rows")
+            .and_then(JsonValue::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(JsonValue::as_array)
+            .ok_or("acp_run_inactive")?;
+        let status = row.get(3).and_then(JsonValue::as_str).unwrap_or_default();
+        Ok(durable_admission_status_is_terminal(status))
+    }
+}
+
+/// Narrow view of the admitted run's retained workspace authority.
+struct RunWorkspaceAuthority(Arc<crate::runtime::rss_runner::WorkspaceAuthority>);
+
+impl acp_session_pins::AcpWorkspaceAuthority for RunWorkspaceAuthority {
+    fn check(&self) -> Result<(), &'static str> {
+        self.0.check().map_err(|_| "acp_workspace_invalid")
+    }
+
+    fn revoked(&self) -> bool {
+        self.0.revoked()
+    }
+
+    fn canonical_path(&self) -> &str {
+        self.0.canonical_path()
+    }
+
+    fn generation(&self) -> u64 {
+        self.0.generation()
+    }
+
+    fn spawn_gate(&self) -> Arc<std::sync::Mutex<()>> {
+        self.0.spawn_gate()
+    }
+
+    fn revoked_watch(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        Some(self.0.revoked_watch())
+    }
+}
+
+/// Admission metadata stores the deadline either as a JSON number or, after a
+/// test seam, as a decimal string.
+fn metadata_u64(value: &JsonValue) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+}
+
 impl AgentService {
     pub(crate) fn new(
         config: Arc<AgentGatewayConfig>,
@@ -1750,6 +1990,7 @@ impl AgentService {
             #[cfg(test)]
             workspace_runner_constructions: [AtomicUsize::new(0), AtomicUsize::new(0)],
             trusted_legacy_workspace_root: RwLock::new(None),
+            acp_delegation: Mutex::new(None),
             runner: Mutex::new(None),
             import_validation_memo: Default::default(),
             compaction_runner: Mutex::new(None),
@@ -6060,7 +6301,7 @@ impl AgentService {
                 .and_then(JsonValue::as_str)
                 .ok_or("storage_unavailable")?;
             let decision_scope = row.get(8).and_then(JsonValue::as_str).unwrap_or("");
-            if !self.manual_approval_eligible(run_id, decision_scope) {
+            if !self.manual_approval_eligible(run_id, tool_name, decision_scope) {
                 continue;
             }
             let binding = PendingApprovalPreviewBinding::new(
@@ -6134,15 +6375,27 @@ impl AgentService {
         self.sealed_reviewer(run_id).as_deref() == Some("auto")
     }
 
-    /// Manual resolve is explicit user, or sealed auto after the same row is
-    /// `human_pending`. `guardian_pending` is not clickable.
-    fn manual_approval_eligible(&self, run_id: &str, decision_scope: &str) -> bool {
+    /// Manual resolve is explicit user, or a sealed reviewer after the same row
+    /// reached `human_pending`. `guardian_pending` is not clickable. Delegation
+    /// rows always require a human decision, so their `human_pending` row is
+    /// resolvable for every sealed reviewer topology; other tools keep their
+    /// existing eligibility.
+    fn manual_approval_eligible(
+        &self,
+        run_id: &str,
+        tool_name: &str,
+        decision_scope: &str,
+    ) -> bool {
         match self.sealed_reviewer(run_id).as_deref() {
             Some("user") => {
                 decision_scope != "guardian_pending" && decision_scope != "human_pending"
             }
             Some("auto") => decision_scope == "human_pending",
-            _ => false,
+            Some("guardian") | None => {
+                tool_name == acp_session_pins::DELEGATION_TOOL_NAME
+                    && decision_scope == "human_pending"
+            }
+            Some(_) => false,
         }
     }
 
@@ -6169,10 +6422,10 @@ impl AgentService {
         {
             return Err("approval_preview_invalid");
         }
-        if !self.sealed_user_reviewer(&picker.run_id) && !self.sealed_auto_reviewer(&picker.run_id)
-        {
-            return Err("approval_reviewer_not_user");
-        }
+        // Eligibility is decided by the durable row and reviewer topology in
+        // `pending_approvals_for_actor` below. A guardian/unset reviewer is
+        // only offered a delegation `human_pending` row; other tools keep
+        // their existing prohibition.
         let _ = self.pending_approvals_for_actor(
             &picker.run_id,
             &picker.session_id,
@@ -6407,7 +6660,8 @@ impl AgentService {
             return Err("approval_not_pending");
         }
         let decision_scope = row.get(8).and_then(JsonValue::as_str).unwrap_or("");
-        if !self.manual_approval_eligible(run_id, decision_scope) {
+        let row_tool_name = row.get(4).and_then(JsonValue::as_str).unwrap_or("");
+        if !self.manual_approval_eligible(run_id, row_tool_name, decision_scope) {
             return Err("approval_reviewer_not_user");
         }
         let now = i64::try_from(timestamp()).unwrap_or(i64::MAX);
@@ -6483,6 +6737,65 @@ impl AgentService {
     /// SQLite path is configured (in-memory only mode).
     pub(crate) fn persistence_handle(&self) -> Option<Arc<GatewayPersistence>> {
         self.inner.persistence.clone()
+    }
+
+    /// Installs the optional ACP delegation policy built from the existing
+    /// `config.yaml` launch table.
+    ///
+    /// Installing twice replaces the table for later calls only; an already
+    /// admitted call keeps the policy it started with. A `None` policy leaves
+    /// the capability disabled, which is the default.
+    pub fn install_acp_delegation(
+        &self,
+        policy: Option<Arc<acp_session_pins::AcpDelegationPolicy>>,
+    ) -> Result<(), String> {
+        if policy.is_some() && self.inner.persistence.is_none() {
+            return Err(
+                "acp delegation requires the durable gateway store; no store is configured"
+                    .to_string(),
+            );
+        }
+        *self
+            .inner
+            .acp_delegation
+            .lock()
+            .expect("acp delegation policy") = policy;
+        Ok(())
+    }
+
+    /// Installed delegation policy, if the capability is enabled.
+    pub fn acp_delegation(&self) -> Option<Arc<acp_session_pins::AcpDelegationPolicy>> {
+        self.inner
+            .acp_delegation
+            .lock()
+            .expect("acp delegation policy")
+            .clone()
+    }
+
+    /// Executes one approved delegation through the installed policy.
+    ///
+    /// The caller supplies the exact admitted call identity and its durable
+    /// approval witness; every other fact is re-read from the store. When the
+    /// capability is not installed the call is refused without any side effect.
+    pub async fn delegate_acp(
+        &self,
+        scope: acp_session_pins::AcpDelegationScope,
+        request: acp_session_pins::AcpDelegationRequest,
+        witness: acp_session_pins::AcpApprovalWitness,
+    ) -> acp_session_pins::AcpDelegationResult {
+        let harness_id = request.harness_id.clone();
+        let Some(policy) = self.acp_delegation() else {
+            return acp_session_pins::AcpDelegationResult {
+                harness_id,
+                status: acp_session_pins::AcpDelegationStatus::Denied,
+                text: String::new(),
+                stop_reason: None,
+                truncated: false,
+                code: Some("acp_delegation_disabled"),
+                replayed: false,
+            };
+        };
+        policy.delegate(&scope, &request, &witness).await
     }
 
     /// Resolves and durably changes a session workspace through the shared RSS
@@ -9246,6 +9559,20 @@ impl AgentService {
             .get(run_id)
             .and_then(|handle| handle.pinned_tool.as_ref())
             .and_then(|pin| pin.managed.clone())
+    }
+
+    /// Fixture-only run-scoped wrapper around the captured ordinary run
+    /// workspace authority's existing revoke method.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    pub fn revoke_run_workspace_authority(&self, run_id: &str) -> bool {
+        let Some(handle) = self.handle(run_id) else {
+            return false;
+        };
+        let Some(authority) = handle.workspace_authority.as_ref() else {
+            return false;
+        };
+        authority.revoke();
+        authority.check().is_err()
     }
 
     /// Fixture-only run-scoped wrapper around the captured Native workspace

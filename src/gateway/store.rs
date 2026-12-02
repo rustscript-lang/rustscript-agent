@@ -224,6 +224,13 @@ fn consume_exact_readback_reply(
 }
 
 pub struct GatewayPersistence {
+    /// Serializes durable session identity, approval and delegation-lease
+    /// writers against the one delegation spawn commit. It is a plain
+    /// process-local gate on purpose: it is only held across synchronous
+    /// storage commands and `fork`/`exec`, never across an await, handshake or
+    /// cleanup. Replacement rows are additionally refused by the durable
+    /// `(id, owner, created_at_ms)` predicate in every CAS.
+    session_fence: Arc<Mutex<()>>,
     #[cfg(test)]
     pub(crate) managed_request_hook: Mutex<Option<ManagedRequestHook>>,
     #[cfg(feature = "workspace-io-fault")]
@@ -2479,6 +2486,7 @@ impl GatewayPersistence {
                 #[cfg(any(test, feature = "workspace-io-fault"))]
                 executed_commands,
             },
+            session_fence: Arc::new(Mutex::new(())),
             max_events: config.max_events_per_run as i64,
             broadcast_capacity: config.broadcast_capacity,
             metrics,
@@ -4443,6 +4451,26 @@ impl GatewayPersistence {
         self.command_data("session.touch", payload)
     }
 
+    /// Conditional write of the private `$.acp_delegation` document.
+    ///
+    /// The predicates (session owner and durable creation identity, expected
+    /// document version, and the exact call owning one pin lease) are enforced
+    /// by the storage transaction. `applied = 0` is a typed not-committed
+    /// result and never overwrites a concurrent owner.
+    pub fn session_acp_delegation_cas(&self, payload: &Value) -> Result<Value, StorageError> {
+        let _fence = self
+            .session_fence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.command_data("session.acp_delegation_cas", payload)
+    }
+
+    /// Process-local arbitration shared by the durable session, approval and
+    /// delegation writers and the single synchronous spawn commit.
+    pub(crate) fn session_fence(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.session_fence)
+    }
+
     /// Atomically binds trusted workspace display metadata to an idle session
     /// through the RSS session command, preserving unrelated metadata keys.
     pub fn session_workspace_bind(
@@ -4468,6 +4496,10 @@ impl GatewayPersistence {
     /// Cascades one session (messages, runs, events, links, approvals,
     /// compactions, delivery cursors, idempotency, run graph refs) in one transaction.
     pub fn session_delete(&self, session_id: &str) -> Result<Value, StorageError> {
+        let _fence = self
+            .session_fence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.command_data("session.delete", &json!({ "session_id": session_id }))
     }
 
@@ -4933,6 +4965,10 @@ impl GatewayPersistence {
     }
 
     pub fn approval_resolve(&self, payload: &Value) -> Result<Value, StorageError> {
+        let _fence = self
+            .session_fence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         #[cfg(feature = "config-fixture")]
         {
             let gate = self

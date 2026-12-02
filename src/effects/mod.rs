@@ -55,11 +55,12 @@ pub use journal::{
     ManagedRestoreGraphSelection, ManagedRestoreRunInput,
 };
 pub use types::{
-    BranchEpoch, BranchId, CheckpointId, CheckpointRequest, EffectCancellation, EffectDeadline,
-    EffectError, EffectErrorKind, EffectFailure, ExternalEffectNotice, ImportConsistency,
-    ImportWorkspace, JournalEntry, JournalKind, MAX_TREE_BYTES, MAX_TREE_DEPTH, MAX_TREE_ENTRIES,
-    OpenViewRequest, OwnerId, PublicCheckpointRef, PublicWorkspaceRef, Publication, PublishRequest,
-    ResourceQuota, RestoreRequest, TreeId, WorkspaceId,
+    BranchEpoch, BranchId, CheckpointId, CheckpointRequest, DelegationSettlement,
+    EffectCancellation, EffectDeadline, EffectError, EffectErrorKind, EffectFailure,
+    ExternalEffectNotice, ImportConsistency, ImportWorkspace, JournalEntry, JournalKind,
+    MAX_TREE_BYTES, MAX_TREE_DEPTH, MAX_TREE_ENTRIES, OpenViewRequest, OwnerId,
+    PublicCheckpointRef, PublicWorkspaceRef, Publication, PublishRequest, ResourceQuota,
+    RestoreRequest, TreeId, WorkspaceId,
 };
 #[cfg(feature = "workspace-io-fault")]
 pub use workspace::SimulatedIoFault;

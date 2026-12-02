@@ -165,6 +165,50 @@ pub struct ConfigFile {
     pub approvals: ApprovalSettings,
     #[serde(default)]
     pub compaction: CompactionSettings,
+    /// Operator-owned local ACP harness launch table.
+    ///
+    /// This is host-private startup data: it is accepted from `config.yaml` and
+    /// retained on the native side so the gateway can launch a trusted harness,
+    /// but it is never serialized into the RSS-visible public config snapshot.
+    /// An absent or empty table leaves the delegation capability disabled.
+    #[serde(default, skip_serializing)]
+    pub acp_harnesses: Vec<AcpHarnessSettings>,
+}
+
+/// Bounds of the operator-owned ACP harness launch table.
+pub const MAX_ACP_HARNESSES: usize = 8;
+pub const MAX_ACP_HARNESS_ID_BYTES: usize = 32;
+pub const MAX_ACP_HARNESS_ARGUMENTS: usize = 32;
+pub const MAX_ACP_HARNESS_ARGUMENT_BYTES: usize = 8 * 1024;
+
+/// One local stdio ACP harness launch definition.
+///
+/// Only the logical ID and the exact argv are configurable. The definition is
+/// executed directly (never through a shell) and no delegated task text is
+/// ever spliced into it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AcpHarnessSettings {
+    pub id: String,
+    pub command: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+impl AcpHarnessSettings {
+    /// Total bytes of the argument vector after the executable.
+    pub fn argument_bytes(&self) -> usize {
+        self.args.iter().map(String::len).sum()
+    }
+}
+
+/// True when `id` is a valid bounded harness selector token.
+pub fn valid_acp_harness_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ACP_HARNESS_ID_BYTES
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// Compatibility name for the persisted non-secret document.
@@ -444,6 +488,89 @@ impl ConfigFile {
         Ok(())
     }
 
+    /// Resolves one configured harness launch definition by logical ID.
+    pub fn acp_harness(&self, id: &str) -> Option<&AcpHarnessSettings> {
+        self.acp_harnesses.iter().find(|harness| harness.id == id)
+    }
+
+    /// Validates the bounded, host-private ACP harness launch table.
+    ///
+    /// Every entry is refused before startup when it could not be launched as
+    /// an exact argv: unknown or duplicate IDs, relative executables, too many
+    /// arguments or an oversized argument vector.
+    fn validate_acp_harnesses(&self, source: &Path) -> Result<(), ConfigFileError> {
+        if self.acp_harnesses.len() > MAX_ACP_HARNESSES {
+            return Err(invalid_value(
+                source,
+                "acp_harnesses",
+                "must contain at most 8 harnesses",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, harness) in self.acp_harnesses.iter().enumerate() {
+            let path = format!("acp_harnesses[{index}]");
+            if !valid_acp_harness_id(&harness.id) {
+                return Err(invalid_value(
+                    source,
+                    &format!("{path}.id"),
+                    "must be a non-empty token of at most 32 ASCII alphanumeric, '-' or '_' bytes",
+                ));
+            }
+            if !seen.insert(harness.id.clone()) {
+                return Err(invalid_value(
+                    source,
+                    &format!("{path}.id"),
+                    "duplicate harness id",
+                ));
+            }
+            let command = harness.command.to_str().ok_or_else(|| {
+                invalid_value(
+                    source,
+                    &format!("{path}.command"),
+                    "must be a UTF-8 absolute path",
+                )
+            })?;
+            if command.is_empty() || command.contains('\0') {
+                return Err(invalid_value(
+                    source,
+                    &format!("{path}.command"),
+                    "must be a non-empty absolute path",
+                ));
+            }
+            if harness.command.is_relative() {
+                return Err(invalid_value(
+                    source,
+                    &format!("{path}.command"),
+                    "must be an absolute path",
+                ));
+            }
+            if harness.args.len() > MAX_ACP_HARNESS_ARGUMENTS {
+                return Err(invalid_value(
+                    source,
+                    &format!("{path}.args"),
+                    "must contain at most 32 arguments",
+                ));
+            }
+            for argument in &harness.args {
+                if argument.contains('\0') {
+                    return Err(invalid_value(
+                        source,
+                        &format!("{path}.args"),
+                        "arguments must not contain NUL bytes",
+                    ));
+                }
+            }
+            if harness.argument_bytes() > MAX_ACP_HARNESS_ARGUMENT_BYTES {
+                return Err(invalid_value(
+                    source,
+                    &format!("{path}.args"),
+                    "argument bytes must not exceed 8192",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn from_yaml_bytes(path: &Path, bytes: &[u8]) -> Result<Self, ConfigFileError> {
         preflight_yaml(bytes).map_err(|error| ConfigFileError::from_yaml_preflight(path, error))?;
         let value: Value = parse_yaml_value(bytes).map_err(|_| ConfigFileError::MalformedYaml {
@@ -620,6 +747,7 @@ impl ConfigFile {
                 "must not exceed max_context_messages",
             ));
         }
+        self.validate_acp_harnesses(source)?;
         Ok(())
     }
 }
@@ -990,6 +1118,7 @@ fn validate_config_shape(source: &Path, value: &Value) -> Result<(), ConfigFileE
             "workspaces",
             "approvals",
             "compaction",
+            "acp_harnesses",
         ],
     )?;
     if let Some(agent) = root.get(Value::String("agent".to_string())) {
@@ -1079,6 +1208,44 @@ fn validate_config_shape(source: &Path, value: &Value) -> Result<(), ConfigFileE
             compaction,
             &["enabled", "max_context_messages", "retained_tail"],
         )?;
+    }
+    if let Some(harnesses) = root.get(Value::String("acp_harnesses".to_string())) {
+        let entries = match harnesses {
+            Value::Sequence(entries) => entries,
+            Value::Null => {
+                return Ok(());
+            }
+            _ => {
+                return Err(invalid_value(
+                    source,
+                    "acp_harnesses",
+                    "must be a sequence of harness definitions",
+                ));
+            }
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let path = format!("acp_harnesses[{index}]");
+            let mapping = as_mapping(entry, source, &path)?;
+            validate_known_keys(source, &path, mapping, &["id", "command", "args"])?;
+            if let Some(args) = mapping.get(Value::String("args".to_string()))
+                && !args.is_null()
+            {
+                let Some(args) = args.as_sequence() else {
+                    return Err(invalid_value(
+                        source,
+                        &format!("{path}.args"),
+                        "must be a sequence of strings",
+                    ));
+                };
+                if args.iter().any(|arg| arg.as_str().is_none()) {
+                    return Err(invalid_value(
+                        source,
+                        &format!("{path}.args"),
+                        "must be a sequence of strings",
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }

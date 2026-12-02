@@ -1996,6 +1996,24 @@ async fn cmd_list_approvals(
     }
 }
 
+/// Parse the single approval-id token of `/approve` and `/deny`.
+///
+/// The prefix is only a syntax check. The durable row, run, session, owner and
+/// picker binding decide whether the decision is authorized; a delegation id
+/// grants nothing by itself.
+fn approval_command_target(arguments: &str) -> Option<&str> {
+    let mut tokens = arguments.split_whitespace();
+    let token = tokens.next()?;
+    if tokens.next().is_some() || token.len() > 512 {
+        return None;
+    }
+    if token.starts_with("guardian-approval:") || token.starts_with("acp-delegation:") {
+        Some(token)
+    } else {
+        None
+    }
+}
+
 fn callback_decision(data: &str) -> Option<(bool, &str)> {
     let (approved, run_id) = if let Some(run_id) = data.strip_prefix("a:") {
         (true, run_id)
@@ -2143,8 +2161,7 @@ async fn cmd_approval(
     thread_id: Option<i64>,
     command: ApprovalCommand<'_>,
 ) {
-    let tokens: Vec<&str> = command.approval_arguments.split_whitespace().collect();
-    if tokens.len() != 1 || tokens[0].len() > 512 || !tokens[0].starts_with("guardian-approval:") {
+    let Some(approval_id) = approval_command_target(command.approval_arguments) else {
         let _ = reply(
             api,
             chat_id,
@@ -2153,7 +2170,7 @@ async fn cmd_approval(
         )
         .await;
         return;
-    }
+    };
     let run_id = {
         let store = runtime.state.store.read();
         session_active_run(&runtime.active_runs, &store, command.session_id)
@@ -2163,7 +2180,7 @@ async fn cmd_approval(
         return;
     };
     let service = runtime.state.service();
-    let approval_id = tokens[0].to_string();
+    let approval_id = approval_id.to_string();
     let approval_locator = approval_id.clone();
     let decision = if command.approved {
         "approved"
@@ -2554,11 +2571,6 @@ async fn publish_pending_pickers(
     chat_id: i64,
     thread_id: Option<i64>,
 ) {
-    if !state.service().sealed_user_reviewer(run_id)
-        && !state.service().sealed_auto_reviewer(run_id)
-    {
-        return;
-    }
     let Some(persistence) = state.persistence() else {
         return;
     };
@@ -2617,6 +2629,8 @@ async fn publish_pending_pickers(
             .and_then(Value::as_str)
             .filter(|text| !text.trim().is_empty())
             .unwrap_or("Action preview unavailable; do not approve this action.");
+        let delegated = approval.get("tool_name").and_then(Value::as_str)
+            == Some(crate::service::acp_session_pins::DELEGATION_TOOL_NAME);
         let mut shown = redacted.to_string();
         let mut owner_terminal = false;
         if private_owner {
@@ -2640,19 +2654,41 @@ async fn publish_pending_pickers(
                 owner_terminal = true;
             }
         }
-        let card = super::telegram_format::approval_card(&shown, owner_terminal);
+        let card = if delegated {
+            // This preview was matched against the durable call and owner.
+            // Deliver the whole text without Markdown interpretation. Shared
+            // chats use the owner-checked command path, not a public picker.
+            let text = format!("ACP delegation approval\n{redacted}\n\nApproval ID: {approval_id}");
+            if redacted == "Action preview unavailable; do not approve this action."
+                || super::telegram_format::utf16_units(&text) > 4096
+            {
+                continue;
+            }
+            super::telegram_format::ApprovalCard {
+                text,
+                attach_keyboard: private_owner,
+            }
+        } else {
+            super::telegram_format::approval_card(&shown, owner_terminal)
+        };
         if !card.attach_keyboard {
-            let _ = api.send_message(chat_id, thread_id, &card.text).await;
-            service.suppress_picker_publication(approval_id);
+            let sent = api.send_message(chat_id, thread_id, &card.text).await;
+            if !delegated || sent.is_ok() {
+                service.suppress_picker_publication(approval_id);
+            }
             continue;
         }
         let Some(markup) = picker_keyboard(run_id) else {
             continue;
         };
-        let Ok(sent) = api
-            .send_message_with_keyboard(chat_id, thread_id, &card.text, markup)
-            .await
-        else {
+        let sent = if delegated {
+            api.send_text(chat_id, thread_id, &card.text, None, Some(&markup))
+                .await
+        } else {
+            api.send_message_with_keyboard(chat_id, thread_id, &card.text, markup)
+                .await
+        };
+        let Ok(sent) = sent else {
             continue;
         };
         let picker = TelegramApprovalPicker {
@@ -3404,6 +3440,21 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn approval_command_target_accepts_only_single_known_ids() {
+        assert_eq!(
+            approval_command_target("guardian-approval:run:call"),
+            Some("guardian-approval:run:call")
+        );
+        assert_eq!(
+            approval_command_target("acp-delegation:run:call"),
+            Some("acp-delegation:run:call")
+        );
+        assert_eq!(approval_command_target("acp-delegation:a b"), None);
+        assert_eq!(approval_command_target("write-approval:run:call"), None);
+        assert_eq!(approval_command_target(""), None);
     }
 
     #[test]

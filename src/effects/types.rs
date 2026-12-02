@@ -458,3 +458,18 @@ pub struct ExternalEffectNotice {
     kind: String,
     reference: String,
 }
+
+/// Durable disposition of one external delegation call.
+///
+/// The gateway's irreversible-effect vocabulary distinguishes three states that
+/// a crash can leave behind. A call that never prepared is `NotStarted`; a call
+/// whose outcome is durable is `Settled`; anything in between may have produced
+/// an effect that cannot be proven, so it is `Indeterminate` and must never be
+/// re-executed automatically.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationSettlement {
+    NotStarted,
+    Settled,
+    Indeterminate,
+}
