@@ -782,6 +782,9 @@ struct RunCancellationInner {
     stop: Arc<AtomicBool>,
     /// Process token linked to this root. `request` and deadline fire cancel it.
     token: CancellationToken,
+    /// Async wake for native async callers. `request` publishes `true` once;
+    /// readers await the change instead of polling the atomic reason.
+    cancel_watch: tokio::sync::watch::Sender<bool>,
     /// Set when a timeout/deadline cannot be represented as `Instant`.
     deadline_overflow: AtomicBool,
     /// Set by the watcher after it really jumped the VM epoch. A test can wait
@@ -812,7 +815,35 @@ pub enum RunnerPrepareFault {
 
 pub const MAX_RUN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Guard proving the caller's spawn decision is ordered against the first
+/// `RunCancellation::request`. Constructed only by
+/// [`RunCancellation::spawn_arbitration`].
+pub struct RunSpawnArbitration<'a> {
+    requested: std::sync::MutexGuard<'a, Option<CancellationReason>>,
+}
+
+impl RunSpawnArbitration<'_> {
+    /// The first typed cancellation reason, if a stop already won.
+    pub fn requested(&self) -> Option<CancellationReason> {
+        *self.requested
+    }
+}
+
 impl RunCancellation {
+    /// Synchronous arbitration shared with [`Self::request`].
+    ///
+    /// The returned guard holds the same mutex `request` takes to publish the
+    /// first typed reason. A caller that checks cancellation and creates the
+    /// external process while holding it establishes one real order: a stop
+    /// either happened before the check (zero spawn) or waits until the
+    /// process exists and is then observed by the normal cancellation path.
+    /// The guard is deliberately not `Send` and must never cross an await.
+    pub fn spawn_arbitration(&self) -> RunSpawnArbitration<'_> {
+        RunSpawnArbitration {
+            requested: self.inner.requested.lock().expect("requested lock"),
+        }
+    }
+
     pub(crate) fn same_root(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
@@ -839,6 +870,7 @@ impl RunCancellation {
                 watcher: Arc::new(Mutex::new(None)),
                 stop: Arc::new(AtomicBool::new(false)),
                 token: CancellationToken::new(),
+                cancel_watch: tokio::sync::watch::channel(false).0,
                 deadline_overflow: AtomicBool::new(false),
                 epoch_advanced: Arc::new(AtomicBool::new(false)),
             }),
@@ -912,10 +944,33 @@ impl RunCancellation {
         }
         drop(requested);
         self.inner.token.cancel();
+        self.inner.cancel_watch.send_replace(true);
     }
 
     pub fn requested(&self) -> Option<CancellationReason> {
         *self.inner.requested.lock().expect("requested lock")
+    }
+
+    /// Resolves as soon as this run's cancellation is requested. Native async
+    /// callers await this instead of polling `requested()`, so the first
+    /// request is observed without waiting for a poll interval.
+    pub fn cancelled(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut watch = self.inner.cancel_watch.subscribe();
+        async move {
+            if *watch.borrow_and_update() {
+                return;
+            }
+            loop {
+                if watch.changed().await.is_err() {
+                    // The owning run state is gone; cancellation can no longer
+                    // be published, so this wait never completes.
+                    std::future::pending::<()>().await;
+                }
+                if *watch.borrow_and_update() {
+                    return;
+                }
+            }
+        }
     }
 
     /// Native dispatcher parent token linked to this cancellation root.
@@ -954,6 +1009,7 @@ impl RunCancellation {
                 watcher: Arc::new(Mutex::new(None)),
                 stop: Arc::new(AtomicBool::new(false)),
                 token: self.inner.token.clone(),
+                cancel_watch: self.inner.cancel_watch.clone(),
                 deadline_overflow: AtomicBool::new(
                     self.inner.deadline_overflow.load(Ordering::SeqCst),
                 ),
@@ -1078,6 +1134,12 @@ pub(crate) struct WorkspaceAuthority {
     /// Set only by this captured authority's explicit Native revoke method.
     /// The host owner may also retire with the guest VM; that is not a revoke.
     explicitly_revoked: AtomicBool,
+    /// Shared with the delegation spawn commit, so a revoke either publishes
+    /// before the spawn decision or waits until the process exists.
+    spawn_gate: Arc<std::sync::Mutex<()>>,
+    /// Explicit-revoke wakeup for an already started delegation. `revoke`
+    /// publishes `true` once; a running call awaits this instead of polling.
+    revoke_watch: tokio::sync::watch::Sender<bool>,
 }
 
 impl WorkspaceAuthority {
@@ -1105,8 +1167,25 @@ impl WorkspaceAuthority {
     }
 
     pub(crate) fn revoke(&self) {
+        let _gate = self
+            .spawn_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.explicitly_revoked.store(true, Ordering::Release);
+        self.revoke_watch.send_replace(true);
         self.binding.host.revoke();
+    }
+
+    /// Arbitration shared with the delegation spawn commit.
+    pub(crate) fn spawn_gate(&self) -> Arc<std::sync::Mutex<()>> {
+        Arc::clone(&self.spawn_gate)
+    }
+
+    /// Wakeup for a delegation that already started. The receiver observes the
+    /// current explicit-revoke fact and every later publication; guest
+    /// teardown (`release`) never publishes here.
+    pub(crate) fn revoked_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.revoke_watch.subscribe()
     }
 
     /// Guest capability teardown: release the host owners without recording an
@@ -1526,6 +1605,8 @@ impl AgentRunner {
                 binding,
                 grant,
                 explicitly_revoked: AtomicBool::new(false),
+                spawn_gate: Arc::new(std::sync::Mutex::new(())),
+                revoke_watch: tokio::sync::watch::channel(false).0,
             })),
             (Some(_), None) => {
                 return Err(RunError::Setup(VmError::HostError(

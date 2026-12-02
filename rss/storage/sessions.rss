@@ -88,6 +88,17 @@ struct SessionWorkspaceBindInput {
     now_ms: int
 }
 
+struct SessionAcpDelegationCasInput {
+    session_id: string,
+    owner: string,
+    created_at_ms: int,
+    expected_version: int,
+    lease_path: string,
+    lease_call: string,
+    document_json: string,
+    now_ms: int
+}
+
 fn session_tx_rows_affected(entry: SqliteTransactionResult) -> int {
     let mut affected: int = 0;
     if entry.kind == "execute" {
@@ -144,6 +155,44 @@ pub fn storage_session_touch(db_id: resource<sqlite.connection>, payload_json: s
     let params: array<SqliteValue> = [sql_text(input.status.copy()), sql_text(input.system_prompt.copy()), sql_text(input.model.copy()), sql_text(input.provider.copy()), sql_text(input.toolset_hash.copy()), sql_text(input.metadata_json.copy()), sql_text(input.metadata_json.copy()), sql_text(input.metadata_json.copy()), sql_text(input.title.copy()), sql_text(input.end_reason.copy()), sql_int(input.now_ms.copy()), sql_text(input.session_id.copy())];
     sqlite::execute(&db_id, "UPDATE sessions SET status = ?, system_prompt = ?, model = ?, provider = ?, toolset_hash = ?, metadata_json = json_patch(CASE WHEN json_valid(metadata_json) THEN CASE WHEN json_type(metadata_json) = 'object' THEN metadata_json ELSE '{}' END ELSE '{}' END, CASE WHEN json_valid(?) THEN CASE WHEN json_type(?) = 'object' THEN json(?) ELSE '{}' END ELSE '{}' END), title = ?, end_reason = ?, updated_at_ms = ? WHERE id = ?", params);
     storage_session_get(db_id, input.session_id, max_rows, max_bytes)
+}
+
+/// Compare-and-swap of the private `$.acp_delegation` document.
+///
+/// The whole read-check-write is one UPDATE whose predicates are enforced by
+/// SQLite: the session identity (id, owner and durable `created_at_ms`), the
+/// expected document version and, when `lease_path` is non-empty, the exact
+/// call that currently owns that pin's lease. A zero-row update is an explicit
+/// "not committed" response (`applied = 0`), never a silent success. The
+/// matching row is returned in the same transaction so a caller can retry
+/// from the authoritative document without a separate read.
+pub fn storage_session_acp_delegation_cas(db_id: resource<sqlite.connection>, payload_json: string, max_rows: int, max_bytes: int) -> map {
+    let input: SessionAcpDelegationCasInput = json::decode::<SessionAcpDelegationCasInput>(payload_json);
+    let params: array<SqliteValue> = [sql_text(input.document_json.copy()), sql_int(input.now_ms.copy()), sql_text(input.session_id.copy()), sql_text(input.owner.copy()), sql_int(input.created_at_ms.copy()), sql_int(input.expected_version.copy()), sql_text(input.lease_path.copy()), sql_text(input.lease_path.copy()), sql_text(input.lease_call.copy())];
+    let update: SqliteStatement = {
+        sql: "UPDATE sessions SET metadata_json = json_set(CASE WHEN json_valid(metadata_json) AND json_type(metadata_json) = 'object' THEN metadata_json ELSE '{}' END, '$.acp_delegation', json(?)), updated_at_ms = ? WHERE id = ? AND user_id = ? AND created_at_ms = ? AND COALESCE(json_extract(metadata_json, '$.acp_delegation.version'), -1) = ? AND (? = '' OR COALESCE(json_extract(metadata_json, ?), '') = ?)",
+        params: Some(params),
+        query: Some(false),
+        limits: Some(sql_limits(1000, 4194304))
+    };
+    let get: SqliteStatement = storage_session_get_statement(input.session_id.copy(), max_rows, max_bytes);
+    let statements: array<SqliteStatement> = [update, get];
+    let results: array<SqliteTransactionResult> = sqlite::transaction(&db_id, statements);
+    let mut applied: int = 0;
+    if results.length > 0 {
+        applied = session_tx_rows_affected(results[0].copy());
+    }
+    let mut queried: SqliteQueryResult = {columns: [], rows: [], truncated: false, next_cursor: no_int()};
+    if results.length > 1 {
+        let second: SqliteTransactionResult = results[1].copy();
+        queried = match second.query { Some(value) => value, None => {columns: [], rows: [], truncated: false, next_cursor: no_int()} };
+    }
+    {
+        ok: true,
+        code: "ok",
+        message: "",
+        result: { applied: applied == 1, columns: queried.columns, rows: queried.rows, truncated: queried.truncated }
+    }
 }
 
 /// Atomically binds a validated workspace to an idle session. The workspace

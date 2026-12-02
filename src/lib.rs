@@ -51,8 +51,8 @@ pub use auth::store_host::{AuthFixtureHost, auth_store_fixture_catalog};
 pub use auth::token::{AuthStatus, CredentialId, TokenError};
 pub use config::{AgentGatewayConfig, TelegramConfig};
 pub use config_file::{
-    AgentPaths, BoundedPublicConfig, ConfigFile, ConfigFileError, ConfigPaths, LoadedConfig,
-    RuntimeConfig, load_config,
+    AcpHarnessSettings, AgentPaths, BoundedPublicConfig, ConfigFile, ConfigFileError, ConfigPaths,
+    LoadedConfig, RuntimeConfig, load_config,
 };
 #[cfg(feature = "config-fixture")]
 pub mod config_fixture {

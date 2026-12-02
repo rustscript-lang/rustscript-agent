@@ -361,6 +361,30 @@ pub struct DelegatedAcpClient {
     closed: bool,
 }
 
+/// Final launch veto observed immediately before the one process creation.
+///
+/// This is internal to the delegation policy and is deliberately not part of
+/// the public connection API: `connect`/`spawn` keep their existing contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AcpLaunchVeto(&'static str);
+
+impl AcpLaunchVeto {
+    pub(crate) const fn new(code: &'static str) -> Self {
+        Self(code)
+    }
+
+    /// Stable diagnostic code of the veto.
+    pub(crate) const fn code(self) -> &'static str {
+        self.0
+    }
+}
+
+/// Why a guarded launch did not produce a client.
+enum SpawnFailure {
+    Error(AcpDelegationError),
+    Veto(AcpLaunchVeto),
+}
+
 impl DelegatedAcpClient {
     /// Spawn a harness and start its supervised ACP connection.
     ///
@@ -374,6 +398,48 @@ impl DelegatedAcpClient {
         Self::connect_with_stdin(launch, deadline, |stdin| Box::new(stdin)).await
     }
 
+    /// Create the process and its supervisor without awaiting anything.
+    ///
+    /// This is the delegation spawn commit seam: a caller that holds its
+    /// arbitration locks can call it synchronously, then release them and run
+    /// the asynchronous `initialize`/session/prompt handshake. `connect` keeps
+    /// the ordinary async contract for every other caller.
+    pub fn spawn(
+        launch: AcpDelegationLaunch,
+        deadline: Instant,
+    ) -> Result<Self, AcpDelegationError> {
+        match Self::spawn_with_stdin(launch, deadline, |stdin| Box::new(stdin), None) {
+            Ok(client) => Ok(client),
+            Err(SpawnFailure::Error(error)) => Err(error),
+            // Without a precondition there is no veto path.
+            Err(SpawnFailure::Veto(_)) => Err(AcpDelegationError::SpawnFailed),
+        }
+    }
+
+    /// Create the process only when the caller's final precondition still
+    /// holds at the true `Command::spawn` boundary.
+    ///
+    /// The predicate runs inside the launch after every preparation step and
+    /// immediately before `spawn(2)`, so time spent in arbitration, storage
+    /// waits, hooks and revalidation is covered. A refusal never creates a
+    /// process.
+    pub(crate) fn spawn_preconditioned(
+        launch: AcpDelegationLaunch,
+        deadline: Instant,
+        precondition: impl FnOnce() -> Result<(), AcpLaunchVeto> + Send + 'static,
+    ) -> Result<Self, AcpLaunchVeto> {
+        match Self::spawn_with_stdin(
+            launch,
+            deadline,
+            |stdin| Box::new(stdin),
+            Some(Box::new(precondition)),
+        ) {
+            Ok(client) => Ok(client),
+            Err(SpawnFailure::Veto(veto)) => Err(veto),
+            Err(SpawnFailure::Error(error)) => Err(AcpLaunchVeto::new(error.code())),
+        }
+    }
+
     /// Connect with a caller-supplied write end in place of the child's stdin.
     ///
     /// Production always calls this with the plain `ChildStdin`. A unit test
@@ -385,21 +451,40 @@ impl DelegatedAcpClient {
         deadline: Instant,
         wrap_stdin: impl FnOnce(ChildStdin) -> StdinWriter,
     ) -> Result<Self, AcpDelegationError> {
+        match Self::spawn_with_stdin(launch, deadline, wrap_stdin, None) {
+            Ok(client) => Ok(client),
+            Err(SpawnFailure::Error(error)) => Err(error),
+            Err(SpawnFailure::Veto(_)) => Err(AcpDelegationError::SpawnFailed),
+        }
+    }
+
+    fn spawn_with_stdin(
+        launch: AcpDelegationLaunch,
+        deadline: Instant,
+        wrap_stdin: impl FnOnce(ChildStdin) -> StdinWriter,
+        precondition: Option<Box<dyn FnOnce() -> Result<(), AcpLaunchVeto> + Send>>,
+    ) -> Result<Self, SpawnFailure> {
         if Instant::now() >= deadline {
-            return Err(AcpDelegationError::DeadlineExceeded);
+            return Err(SpawnFailure::Error(AcpDelegationError::DeadlineExceeded));
         }
         // Refuse a host whose syscall filtering makes the kernel-backed group
         // proof untrustworthy. `waitid` on a non-child must report ECHILD and a
         // zero signal to ourselves must be permitted; anything else is treated
         // as unsupported rather than guessing about cleanup.
         if !kernel_cleanup_supported() {
-            return Err(AcpDelegationError::CleanupUnsupported);
+            return Err(SpawnFailure::Error(AcpDelegationError::CleanupUnsupported));
         }
-        let mut child = OwnedChild::spawn(&launch).map_err(|_| AcpDelegationError::SpawnFailed)?;
+        let mut child = match OwnedChild::spawn(&launch, precondition) {
+            Ok(child) => child,
+            Err(ChildSpawnError::Io) => {
+                return Err(SpawnFailure::Error(AcpDelegationError::SpawnFailed));
+            }
+            Err(ChildSpawnError::Veto(veto)) => return Err(SpawnFailure::Veto(veto)),
+        };
         let pid = child.pid();
         let (stdin, stdout) = child
             .take_pipes()
-            .map_err(|_| AcpDelegationError::SpawnFailed)?;
+            .map_err(|_| SpawnFailure::Error(AcpDelegationError::SpawnFailed))?;
 
         let (command_tx, command_rx) = mpsc::channel(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2446,8 +2531,18 @@ fn kernel_cleanup_supported() -> bool {
     false
 }
 
+/// One creation attempt that either produced an owned child, hit an OS error,
+/// or was vetoed by the caller's final launch precondition.
+enum ChildSpawnError {
+    Io,
+    Veto(AcpLaunchVeto),
+}
+
 impl OwnedChild {
-    fn spawn(launch: &AcpDelegationLaunch) -> io::Result<Self> {
+    fn spawn(
+        launch: &AcpDelegationLaunch,
+        precondition: Option<Box<dyn FnOnce() -> Result<(), AcpLaunchVeto> + Send>>,
+    ) -> Result<Self, ChildSpawnError> {
         let mut command = Command::new(launch.command());
         command
             .args(launch.arguments())
@@ -2467,10 +2562,13 @@ impl OwnedChild {
         }
         #[cfg(unix)]
         command.process_group(0);
-        let child = command.spawn()?;
-        let pid = child
-            .id()
-            .ok_or_else(|| io::Error::other("harness pid unavailable"))?;
+        // The caller's last synchronous observation happens here: after every
+        // preparation step and immediately before the one process creation.
+        if let Some(precondition) = precondition {
+            precondition().map_err(ChildSpawnError::Veto)?;
+        }
+        let child = command.spawn().map_err(|_| ChildSpawnError::Io)?;
+        let pid = child.id().ok_or(ChildSpawnError::Io)?;
         Ok(Self {
             child,
             pid,

@@ -223,6 +223,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| std::io::Error::other("agent provider profile could not be registered"))?;
     }
     drop(service);
+    // ACP delegation is opt-in through the existing `config.yaml`. A table that
+    // cannot be launched as an exact argv fails startup here, before the
+    // listener binds and before any entry point is registered. The launch
+    // definitions stay host-private; only the capability flag is observable.
+    if let Some(loaded) = loaded_config.as_ref()
+        && !loaded.acp_harnesses.is_empty()
+    {
+        let persistence = state.persistence().ok_or_else(|| {
+            std::io::Error::other("agent acp_harnesses requires the durable gateway store")
+        })?;
+        let policy = rustscript_agent::service::acp_session_pins::AcpDelegationPolicy::install(
+            loaded,
+            persistence,
+            state.service(),
+        )
+        .map_err(std::io::Error::other)?
+        .map(std::sync::Arc::new);
+        state
+            .service()
+            .install_acp_delegation(policy)
+            .map_err(std::io::Error::other)?;
+    }
     let state = if explicit_home {
         state.with_workspace_home(home)
     } else {
