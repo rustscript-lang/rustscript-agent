@@ -13,7 +13,7 @@
       "type": "object"
     }
   },
-  "$id": "https://rustscript.dev/schemas/v1/checkpoint.schema.yaml",
+  "$id": "https://schemas.rustscript.org/v1/checkpoint.schema.yaml",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "Public serializable checkpoint for one Native filesystem branch. Version rustscript.checkpoint/v1 records the immutable workspace root, branch lineage, and epoch only. Plugin state, graph lock, and history cursor are explicitly not in scope and cannot be marked snapshotted. external_effects_not_reverted is present so a consumer cannot treat checkpoint as remote undo; this version records no remote effect.\n",

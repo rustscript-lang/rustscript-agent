@@ -1,5 +1,5 @@
 $schema: https://json-schema.org/draft/2020-12/schema
-$id: https://schemas.rustscript.local/v1/plugin-manifest.schema.yaml
+$id: https://schemas.rustscript.org/v1/plugin-manifest.schema.yaml
 title: RustScript plugin manifest
 type: object
 additionalProperties: false
@@ -102,7 +102,7 @@ properties:
         version:
           type: string
   effects:
-    $ref: https://schemas.rustscript.local/v1/effect-contract.schema.yaml
+    $ref: https://schemas.rustscript.org/v1/effect-contract.schema.yaml
   entry:
     type: object
     additionalProperties: false

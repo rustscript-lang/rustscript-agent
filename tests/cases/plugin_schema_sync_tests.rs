@@ -4,6 +4,7 @@
 //! parser obligations. Structural negatives must fail both the schema and the
 //! parser. Schema identifiers are local and are not fetched.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -24,30 +25,18 @@ fn load(name: &str) -> serde_json::Value {
 }
 
 fn schema_accepts(name: &str, value: &serde_json::Value) -> bool {
-    let manifest = load("plugin-manifest.schema.yaml");
-    let effects = load("effect-contract.schema.yaml");
-    let lock = load("plugin-graph-lock.schema.yaml");
-    for schema in [&manifest, &effects, &lock] {
-        jsonschema::draft202012::meta::validate(schema).expect("draft 2020-12 meta");
+    let mut registry = jsonschema::Registry::new();
+    for filename in [
+        "plugin-manifest.schema.yaml",
+        "effect-contract.schema.yaml",
+        "plugin-graph-lock.schema.yaml",
+    ] {
+        let schema = load(filename);
+        jsonschema::draft202012::meta::validate(&schema).expect("draft 2020-12 meta");
+        let id = schema["$id"].as_str().expect("schema ID").to_owned();
+        registry = registry.add(&id, schema).expect("register local schema");
     }
-    let registry = jsonschema::Registry::new()
-        .add(
-            "https://schemas.rustscript.local/v1/plugin-manifest.schema.yaml",
-            manifest,
-        )
-        .expect("register manifest")
-        .add(
-            "https://schemas.rustscript.local/v1/effect-contract.schema.yaml",
-            effects,
-        )
-        .expect("register effects")
-        .add(
-            "https://schemas.rustscript.local/v1/plugin-graph-lock.schema.yaml",
-            lock,
-        )
-        .expect("register lock")
-        .prepare()
-        .expect("local registry");
+    let registry = registry.prepare().expect("local registry");
     let selected = load(name);
     let validator = jsonschema::options()
         .with_registry(&registry)
@@ -379,6 +368,72 @@ effects:
 }
 
 #[test]
+fn bundled_schema_ids_and_cross_document_refs_use_the_agent_namespace() {
+    const NAMESPACE: &str = "https://schemas.rustscript.org/";
+
+    fn check_refs(
+        source: &str,
+        value: &serde_json::Value,
+        by_id: &BTreeMap<String, serde_json::Value>,
+    ) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                if let Some(reference) = fields.get("$ref") {
+                    let reference = reference
+                        .as_str()
+                        .expect("schema reference must be a string");
+                    if !reference.starts_with('#') {
+                        let (id, pointer) = reference.split_once('#').unwrap_or((reference, ""));
+                        assert!(id.starts_with(NAMESPACE), "{source}: {reference}");
+                        let target = by_id.get(id).unwrap_or_else(|| {
+                            panic!("{source}: unbundled schema reference {reference}")
+                        });
+                        assert!(
+                            target.pointer(pointer).is_some(),
+                            "{source}: unresolved schema pointer {reference}"
+                        );
+                    }
+                }
+                for child in fields.values() {
+                    check_refs(source, child, by_id);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    check_refs(source, child, by_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let documents =
+        rustscript_agent::plugins::canonical_schema_documents().expect("bundled schemas");
+    assert_eq!(documents.len(), 10, "bundled schema inventory");
+    let mut by_id = BTreeMap::new();
+    for (name, text) in documents {
+        let document: serde_json::Value = serde_json::from_str(&text).expect("canonical JSON");
+        let id = document["$id"]
+            .as_str()
+            .expect("bundled schema ID")
+            .to_owned();
+        let filename = name.replace(".json", ".yaml");
+        let path = match filename.as_str() {
+            "managed-checkpoint.schema.yaml" | "managed-restore.schema.yaml" => filename,
+            _ => format!("v1/{filename}"),
+        };
+        assert_eq!(id, format!("{NAMESPACE}{path}"), "schema ID for {name}");
+        assert!(
+            by_id.insert(id.clone(), document).is_none(),
+            "duplicate schema ID {id}"
+        );
+    }
+    for (id, document) in &by_id {
+        check_refs(id, document, &by_id);
+    }
+}
+
+#[test]
 fn canonical_snapshots_match_and_a_mutated_copy_is_rejected() {
     let dir = schema_dir().join("canonical");
     rustscript_agent::plugins::schema_snapshot_drift(&dir).expect("checked-in snapshots");
@@ -387,10 +442,6 @@ fn canonical_snapshots_match_and_a_mutated_copy_is_rejected() {
         .get("checkpoint.schema.json")
         .expect("joined producer covers schemas/v1/checkpoint.schema.yaml");
     let projected: serde_json::Value = serde_json::from_str(checkpoint).expect("canonical json");
-    assert_eq!(
-        projected["$id"],
-        "https://rustscript.dev/schemas/v1/checkpoint.schema.yaml"
-    );
     assert_eq!(
         projected["properties"]["plugin_state"]["$ref"],
         "#/$defs/not_in_scope"

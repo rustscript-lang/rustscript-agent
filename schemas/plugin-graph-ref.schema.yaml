@@ -1,5 +1,5 @@
 $schema: https://json-schema.org/draft/2020-12/schema
-$id: https://schemas.rustscript.local/v1/plugin-graph-ref.schema.yaml
+$id: https://schemas.rustscript.org/v1/plugin-graph-ref.schema.yaml
 title: RustScript plugin graph retention reference
 description: >
   A durable reference that keeps one exact graph lock from unreferenced

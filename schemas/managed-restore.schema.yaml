@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.rustscript.local/managed-restore.schema.yaml",
+  "$id": "https://schemas.rustscript.org/managed-restore.schema.yaml",
   "title": "managed-restore current typed contract",
   "oneOf": [
     {
@@ -79,7 +79,7 @@
           "type": "boolean"
         },
         "harness_selection": {
-          "$ref": "https://schemas.rustscript.local/v1/plugin-graph-lock.schema.yaml#/properties/harness_selection"
+          "$ref": "https://schemas.rustscript.org/v1/plugin-graph-lock.schema.yaml#/properties/harness_selection"
         }
       }
     },
@@ -109,7 +109,7 @@
           "$ref": "#/$defs/ManagedAdmissionPin"
         },
         "graph": {
-          "$ref": "https://schemas.rustscript.local/managed-checkpoint.schema.yaml#/$defs/ManagedCheckpointGraphRef"
+          "$ref": "https://schemas.rustscript.org/managed-checkpoint.schema.yaml#/$defs/ManagedCheckpointGraphRef"
         }
       }
     },
@@ -165,7 +165,7 @@
           "maximum": 4294967295
         },
         "harness_selection": {
-          "$ref": "https://schemas.rustscript.local/v1/plugin-graph-lock.schema.yaml#/properties/harness_selection"
+          "$ref": "https://schemas.rustscript.org/v1/plugin-graph-lock.schema.yaml#/properties/harness_selection"
         }
       }
     },
@@ -446,7 +446,7 @@
           "$ref": "#/$defs/ManagedRestoreExecutionEnvelope"
         },
         "checkpoint_graph": {
-          "$ref": "https://schemas.rustscript.local/managed-checkpoint.schema.yaml#/$defs/ManagedCheckpointGraphRef"
+          "$ref": "https://schemas.rustscript.org/managed-checkpoint.schema.yaml#/$defs/ManagedCheckpointGraphRef"
         }
       }
     },

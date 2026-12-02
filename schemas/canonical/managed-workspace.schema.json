@@ -1,5 +1,5 @@
 {
-  "$id": "https://schemas.rustscript.local/v1/managed-workspace.schema.yaml",
+  "$id": "https://schemas.rustscript.org/v1/managed-workspace.schema.yaml",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -7,7 +7,7 @@
       "const": "agent.managed-workspace/v1"
     },
     "identity": {
-      "$ref": "managed-effect.schema.yaml#/$defs/workspace_identity"
+      "$ref": "https://schemas.rustscript.org/v1/managed-effect.schema.yaml#/$defs/workspace_identity"
     },
     "max_bytes": {
       "maximum": 67108864,
@@ -33,7 +33,7 @@
       "const": 1
     },
     "seed_root": {
-      "$ref": "managed-effect.schema.yaml#/$defs/object"
+      "$ref": "https://schemas.rustscript.org/v1/managed-effect.schema.yaml#/$defs/object"
     }
   },
   "required": [

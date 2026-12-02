@@ -1,6 +1,8 @@
 # Plugin contract schemas
 
-These YAML files are the public structural contract for plugin manifests, effect entries, and graph locks. Native loads the same files. They are local and are not fetched.
+These YAML files are the public structural contract for plugin manifests, effect entries, and graph locks. Built-in schema `$id` values and cross-document `$ref` targets use `https://schemas.rustscript.org/`. Native resolves them from the bundled registry; they are local and are not fetched over the network.
+
+Plugin package IDs are separate from schema URIs. First-party packages use the `org.rustscript.` namespace (for example, `org.rustscript.embedding.tools`). This convention does not restrict third-party package IDs to that namespace.
 
 `cargo run --example plugin_schema_sync -- --check` compares `schemas/canonical/*.json` with a sorted JSON projection of these YAML files. `cargo run --example plugin_schema_sync -- --write` regenerates that projection after a reviewed schema edit. The plugin schema test runs the same comparison and a drift rejection. Do not edit the JSON by hand.
 

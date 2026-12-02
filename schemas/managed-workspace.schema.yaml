@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.rustscript.local/v1/managed-workspace.schema.yaml",
+  "$id": "https://schemas.rustscript.org/v1/managed-workspace.schema.yaml",
   "title": "Configured managed workspace audit record",
   "type": "object",
   "additionalProperties": false,
@@ -22,7 +22,7 @@
       "const": 1
     },
     "identity": {
-      "$ref": "managed-effect.schema.yaml#/$defs/workspace_identity"
+      "$ref": "https://schemas.rustscript.org/v1/managed-effect.schema.yaml#/$defs/workspace_identity"
     },
     "profile": {
       "type": "string",
@@ -30,7 +30,7 @@
       "maxLength": 128
     },
     "seed_root": {
-      "$ref": "managed-effect.schema.yaml#/$defs/object"
+      "$ref": "https://schemas.rustscript.org/v1/managed-effect.schema.yaml#/$defs/object"
     },
     "max_entries": {
       "type": "integer",

@@ -1,5 +1,5 @@
 {
-  "$id": "https://schemas.rustscript.local/v1/plugin-manifest.schema.yaml",
+  "$id": "https://schemas.rustscript.org/v1/plugin-manifest.schema.yaml",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -185,7 +185,7 @@
       "type": "array"
     },
     "effects": {
-      "$ref": "https://schemas.rustscript.local/v1/effect-contract.schema.yaml"
+      "$ref": "https://schemas.rustscript.org/v1/effect-contract.schema.yaml"
     },
     "entry": {
       "additionalProperties": false,

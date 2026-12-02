@@ -236,34 +236,34 @@ fn registry(
 fn schema_uri(name: &str) -> &'static str {
     match name {
         "plugin-manifest.schema.yaml" => {
-            "https://schemas.rustscript.local/v1/plugin-manifest.schema.yaml"
+            "https://schemas.rustscript.org/v1/plugin-manifest.schema.yaml"
         }
         "effect-contract.schema.yaml" => {
-            "https://schemas.rustscript.local/v1/effect-contract.schema.yaml"
+            "https://schemas.rustscript.org/v1/effect-contract.schema.yaml"
         }
         "plugin-graph-lock.schema.yaml" => {
-            "https://schemas.rustscript.local/v1/plugin-graph-lock.schema.yaml"
+            "https://schemas.rustscript.org/v1/plugin-graph-lock.schema.yaml"
         }
         "plugin-activation.schema.yaml" => {
-            "https://schemas.rustscript.local/v1/plugin-activation.schema.yaml"
+            "https://schemas.rustscript.org/v1/plugin-activation.schema.yaml"
         }
         "plugin-graph-ref.schema.yaml" => {
-            "https://schemas.rustscript.local/v1/plugin-graph-ref.schema.yaml"
+            "https://schemas.rustscript.org/v1/plugin-graph-ref.schema.yaml"
         }
-        "checkpoint.schema.yaml" => "https://rustscript.dev/schemas/v1/checkpoint.schema.yaml",
+        "checkpoint.schema.yaml" => "https://schemas.rustscript.org/v1/checkpoint.schema.yaml",
         "managed-effect.schema.yaml" => {
-            "https://schemas.rustscript.local/v1/managed-effect.schema.yaml"
+            "https://schemas.rustscript.org/v1/managed-effect.schema.yaml"
         }
         "managed-workspace.schema.yaml" => {
-            "https://schemas.rustscript.local/v1/managed-workspace.schema.yaml"
+            "https://schemas.rustscript.org/v1/managed-workspace.schema.yaml"
         }
         "managed-checkpoint.schema.yaml" => {
-            "https://schemas.rustscript.local/managed-checkpoint.schema.yaml"
+            "https://schemas.rustscript.org/managed-checkpoint.schema.yaml"
         }
         "managed-restore.schema.yaml" => {
-            "https://schemas.rustscript.local/managed-restore.schema.yaml"
+            "https://schemas.rustscript.org/managed-restore.schema.yaml"
         }
-        _ => "https://schemas.rustscript.local/v1/unknown",
+        _ => "https://schemas.rustscript.org/v1/unknown",
     }
 }
 
