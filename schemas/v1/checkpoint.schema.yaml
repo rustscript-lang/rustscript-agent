@@ -1,5 +1,5 @@
 $schema: https://json-schema.org/draft/2020-12/schema
-$id: https://rustscript.dev/schemas/v1/checkpoint.schema.yaml
+$id: https://schemas.rustscript.org/v1/checkpoint.schema.yaml
 title: RustScript workspace checkpoint
 description: >
   Public serializable checkpoint for one Native filesystem branch.

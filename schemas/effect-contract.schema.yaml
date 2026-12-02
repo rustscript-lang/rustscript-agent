@@ -1,5 +1,5 @@
 $schema: https://json-schema.org/draft/2020-12/schema
-$id: https://schemas.rustscript.local/v1/effect-contract.schema.yaml
+$id: https://schemas.rustscript.org/v1/effect-contract.schema.yaml
 title: RustScript agent effect contract
 type: object
 additionalProperties: false

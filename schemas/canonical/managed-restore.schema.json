@@ -13,7 +13,7 @@
           "type": "string"
         },
         "harness_selection": {
-          "$ref": "https://schemas.rustscript.local/v1/plugin-graph-lock.schema.yaml#/properties/harness_selection"
+          "$ref": "https://schemas.rustscript.org/v1/plugin-graph-lock.schema.yaml#/properties/harness_selection"
         },
         "pinned": {
           "type": "boolean"
@@ -67,7 +67,7 @@
           "$ref": "#/$defs/ManagedSourceCas"
         },
         "graph": {
-          "$ref": "https://schemas.rustscript.local/managed-checkpoint.schema.yaml#/$defs/ManagedCheckpointGraphRef"
+          "$ref": "https://schemas.rustscript.org/managed-checkpoint.schema.yaml#/$defs/ManagedCheckpointGraphRef"
         },
         "history_count": {
           "maximum": 9223372036854775807,
@@ -119,7 +119,7 @@
           "type": "string"
         },
         "harness_selection": {
-          "$ref": "https://schemas.rustscript.local/v1/plugin-graph-lock.schema.yaml#/properties/harness_selection"
+          "$ref": "https://schemas.rustscript.org/v1/plugin-graph-lock.schema.yaml#/properties/harness_selection"
         },
         "package_id": {
           "maxLength": 256,
@@ -407,7 +407,7 @@
       "additionalProperties": false,
       "properties": {
         "checkpoint_graph": {
-          "$ref": "https://schemas.rustscript.local/managed-checkpoint.schema.yaml#/$defs/ManagedCheckpointGraphRef"
+          "$ref": "https://schemas.rustscript.org/managed-checkpoint.schema.yaml#/$defs/ManagedCheckpointGraphRef"
         },
         "envelope": {
           "$ref": "#/$defs/ManagedRestoreExecutionEnvelope"
@@ -473,7 +473,7 @@
       "type": "object"
     }
   },
-  "$id": "https://schemas.rustscript.local/managed-restore.schema.yaml",
+  "$id": "https://schemas.rustscript.org/managed-restore.schema.yaml",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "oneOf": [
     {

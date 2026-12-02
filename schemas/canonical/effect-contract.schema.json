@@ -262,7 +262,7 @@
       "type": "object"
     }
   },
-  "$id": "https://schemas.rustscript.local/v1/effect-contract.schema.yaml",
+  "$id": "https://schemas.rustscript.org/v1/effect-contract.schema.yaml",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
