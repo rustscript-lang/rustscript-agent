@@ -212,26 +212,58 @@ fn process_table_per_owner_bound_rejects_new_children() {
     executor.shutdown();
 }
 
-fn run_parked_foreground_call(fixture: &Fixture, cancel: bool) -> rustscript_agent::ToolResult {
-    let config = McpToolExecutorConfig::new(&fixture.root);
-    // Exercise the foreground tool's cooperative cancellation receipt. An
-    // earlier VM epoch trap can leave only the already-published spawn receipt.
-    // This test configuration leaves the real call and shutdown clocks alone.
-    #[cfg(feature = "workspace-io-fault")]
-    let config = config.with_epoch_check_interval_for_test(u32::MAX);
-    let executor = McpToolExecutor::new(config).expect("construct foreground executor");
+fn warm_terminal(executor: &McpToolExecutor, background: bool) {
     let warmup = executor
         .execute_tool(
-            Some("shutdown-warmup"),
+            Some("terminal-warmup"),
             "terminal",
-            &json!({"argv": ["/bin/true"]}),
+            &json!({"argv": ["/bin/true"], "background": background}),
         )
         .expect("prepare terminal dispatch before starting the rendezvous");
     assert!(warmup.ok, "terminal warmup must complete: {warmup:?}");
+}
+
+fn child_present(pid: u32) -> std::io::Result<bool> {
+    Path::new(&format!("/proc/{pid}")).try_exists()
+}
+
+fn records_child(executor: &McpToolExecutor, pid: u32) -> bool {
+    #[cfg(feature = "workspace-io-fault")]
+    {
+        executor.processes_for_test().live_pids() == [pid]
+    }
+    #[cfg(not(feature = "workspace-io-fault"))]
+    {
+        let _ = pid;
+        executor.process_table_len() == 1
+    }
+}
+
+fn read_child_pid(path: &Path) -> std::io::Result<Option<u32>> {
+    match fs::read_to_string(path) {
+        Ok(text) if text.ends_with('\n') => text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|pid| *pid > 0)
+            .map(Some)
+            .ok_or_else(|| std::io::Error::other("invalid child PID marker")),
+        Ok(_) => Ok(None), // The shell may not have finished writing the marker.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn run_parked_foreground_call(
+    fixture: &Fixture,
+    executor: &McpToolExecutor,
+    cancel: bool,
+) -> (u32, rustscript_agent::ToolResult) {
+    warm_terminal(executor, false);
     let release = fixture.root.join("release");
+    let effect = fixture.root.join("leaked.txt");
     std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let executor = &executor;
         let worker = scope.spawn(move || {
             let result = executor.execute_tool(
                 Some("shutdown-cancel-call"),
@@ -239,7 +271,7 @@ fn run_parked_foreground_call(fixture: &Fixture, cancel: bool) -> rustscript_age
                 &json!({
                     "argv": [
                         "/bin/sh", "-ec",
-                        ": > started; while [ ! -e release ]; do sleep 0.01; done; printf leaked > leaked.txt"
+                        "printf '%s\\n' \"$$\" > started; while [ ! -e release ]; do sleep 0.01; done; printf leaked > leaked.txt"
                     ],
                     "timeout_ms": 30000,
                 }),
@@ -256,9 +288,17 @@ fn run_parked_foreground_call(fixture: &Fixture, cancel: bool) -> rustscript_age
             if remaining.is_zero() {
                 break Err("shell did not publish its startup marker before the deadline".into());
             }
-            match ready_path.try_exists() {
-                Ok(true) if !worker.is_finished() => break Ok(()),
+            match read_child_pid(&ready_path) {
                 Ok(_) if worker.is_finished() => break Err("foreground call returned early".into()),
+                Ok(Some(pid)) => match (child_present(pid), effect.try_exists()) {
+                    (Ok(true), Ok(false)) if records_child(executor, pid) => break Ok(pid),
+                    (Ok(true), Ok(false)) => {
+                        std::thread::sleep(Duration::from_millis(10).min(remaining))
+                    }
+                    (Ok(false), _) => break Err(format!("foreground child {pid} exited early")),
+                    (_, Ok(true)) => break Err("effect appeared before release".into()),
+                    (Err(error), _) | (_, Err(error)) => break Err(error.to_string()),
+                },
                 Ok(_) => std::thread::sleep(Duration::from_millis(10).min(remaining)),
                 Err(error) => break Err(format!("read shell startup marker: {error}")),
             }
@@ -279,31 +319,59 @@ fn run_parked_foreground_call(fixture: &Fixture, cancel: bool) -> rustscript_age
             let _ = fs::write(&release, b"");
         }
         worker.join().expect("foreground worker");
-        ready.expect("foreground shell must start with the release gate closed");
+        let pid = ready.expect("foreground shell must start with the release gate closed");
         advance.expect("open the foreground shell's release gate");
         let result = result.expect("foreground call must return");
         if cancel {
+            // The first shutdown can overlap call settlement. After join, ask
+            // for the final process proof under the same shutdown cutoff.
+            let proof = executor.shutdown();
+            let present = child_present(pid);
+            // Snapshot survival before releasing the shell; the fixture's
+            // release must not turn a leaked child into a passing observation.
+            let released = fs::write(&release, b"");
             assert!(
                 elapsed < Duration::from_secs(5),
                 "shutdown took {elapsed:?}"
             );
-            // The first shutdown can overlap call settlement. After join, ask
-            // for the final process proof under the same shutdown cutoff.
-            let proof = executor.shutdown();
-            // Open the gate only after teardown. An unproven cleanup still
-            // fails, and any surviving shell can leave the fixture gate.
-            let released = fs::write(&release, b"");
             assert!(proof.is_clean(), "foreground process cleanup: {proof:?}");
+            assert_eq!(
+                executor.process_table_len(),
+                0,
+                "foreground ownership remains"
+            );
+            assert_eq!(
+                executor.open_token_count(),
+                0,
+                "foreground call did not settle"
+            );
+            assert!(
+                !present.expect("observe foreground child"),
+                "foreground child {pid} survived shutdown"
+            );
             released.expect("open the release gate after cleanup");
+            assert!(
+                !effect.try_exists().expect("probe effect"),
+                "cancelled process call published a filesystem effect"
+            );
         }
-        result.expect("foreground call returns a canonical result")
+        let result = result.expect("foreground call returns a canonical result");
+        #[cfg(feature = "workspace-io-fault")]
+        assert_eq!(
+            executor
+                .durable_committed_receipt_for_test("shutdown-cancel-call")
+                .as_ref(),
+            Some(&result),
+            "the returned result must be the call's durable receipt"
+        );
+        (pid, result)
     })
 }
 
 #[test]
 fn admitted_foreground_process_publishes_when_released() {
     let fixture = Fixture::new("shutdown-release-control");
-    let result = run_parked_foreground_call(&fixture, false);
+    let (_, result) = run_parked_foreground_call(&fixture, &executor(&fixture.root), false);
     assert!(result.ok, "released call must succeed: {result:?}");
     assert_eq!(
         fs::read_to_string(fixture.root.join("leaked.txt")).expect("read published effect"),
@@ -314,7 +382,38 @@ fn admitted_foreground_process_publishes_when_released() {
 #[test]
 fn shutdown_cancels_an_admitted_foreground_process_call() {
     let fixture = Fixture::new("shutdown-cancel");
-    let result = run_parked_foreground_call(&fixture, true);
+    let executor = executor(&fixture.root);
+    let (pid, result) = run_parked_foreground_call(&fixture, &executor, true);
+    // VM preemption can settle the already-published spawn before cooperative
+    // cancellation returns its result. Check the exact foreground spawn
+    // receipt; it records publication, not command completion.
+    if result.ok {
+        assert!(
+            result.content.is_empty() && result.error.is_none(),
+            "invalid spawn receipt: {result:?}"
+        );
+        assert_eq!(
+            result.data,
+            json!({"effect": "process_spawn", "pid": pid, "background": false, "process_state": "running"})
+        );
+    } else {
+        assert_typed_cancellation(&result);
+    }
+}
+
+#[cfg(feature = "workspace-io-fault")]
+#[test]
+fn shutdown_returns_the_cooperative_foreground_cancellation_receipt() {
+    let fixture = Fixture::new("shutdown-cooperative-cancel");
+    let executor = McpToolExecutor::new(
+        McpToolExecutorConfig::new(&fixture.root).with_epoch_check_interval_for_test(u32::MAX),
+    )
+    .expect("construct cooperative foreground executor");
+    let (_, result) = run_parked_foreground_call(&fixture, &executor, true);
+    assert_typed_cancellation(&result);
+}
+
+fn assert_typed_cancellation(result: &rustscript_agent::ToolResult) {
     assert!(!result.ok, "shutdown-cancelled call must fail: {result:?}");
     let code = result
         .error
@@ -324,14 +423,6 @@ fn shutdown_cancels_an_admitted_foreground_process_call() {
     assert!(
         code == "cancelled" || code == "deadline_elapsed",
         "expected typed cancellation, got {code:?}: {result:?}"
-    );
-    assert!(
-        !fixture
-            .root
-            .join("leaked.txt")
-            .try_exists()
-            .expect("probe effect"),
-        "cancelled process call must not publish a later filesystem effect"
     );
 }
 
@@ -497,32 +588,81 @@ fn lifetime_expiry_rejects_without_retaining_a_call_identity() {
 #[test]
 fn shutdown_after_lifetime_expiry_still_reaps_owned_processes() {
     let fixture = Fixture::new("lifetime-expiry-shutdown");
+    // Do cold dispatch preparation outside the short lifetime. The timed
+    // executor must still admit and publish its own background child.
+    {
+        let warmup = executor(&fixture.root);
+        warm_terminal(&warmup, true);
+        assert!(warmup.shutdown().is_clean(), "reap the warmup child");
+    }
+    let lifetime = Duration::from_secs(5);
+    let cleanup_timeout = Duration::from_millis(500);
+    let constructing = Instant::now();
     let executor = McpToolExecutor::new(
         McpToolExecutorConfig::new(&fixture.root)
-            .with_server_lifetime(Duration::from_secs(5))
-            .with_process_cleanup_timeout(Duration::from_millis(500)),
+            .with_server_lifetime(lifetime)
+            .with_process_cleanup_timeout(cleanup_timeout),
     )
     .expect("construct executor");
+    let constructed = Instant::now();
+    let pid_path = fixture.root.join("expiry.pid");
     let spawn = executor
         .execute_tool(
             Some("expiry-live-child"),
             "terminal",
-            &json!({"argv": ["/bin/sleep", "30"], "background": true}),
+            &json!({
+                "argv": ["/bin/sh", "-ec", "printf '%s\\n' \"$$\" > expiry.pid; exec /bin/sleep 30"],
+                "background": true,
+            }),
         )
         .expect("terminal dispatch");
-    assert!(spawn.ok, "spawn result={spawn:?}");
+    assert!(
+        spawn.ok,
+        "spawn took {:?}: {spawn:?}",
+        constructed.elapsed()
+    );
+    let pid = loop {
+        let remaining = lifetime.saturating_sub(constructing.elapsed());
+        assert!(!remaining.is_zero(), "child PID not observed before expiry");
+        if let Some(pid) = read_child_pid(&pid_path).expect("read background child PID") {
+            break pid;
+        }
+        std::thread::sleep(Duration::from_millis(10).min(remaining));
+    };
     assert_eq!(executor.process_table_len(), 1);
-    std::thread::sleep(Duration::from_millis(5_500));
+    assert!(
+        records_child(&executor, pid),
+        "the timed executor must own the marked PID"
+    );
+    assert!(child_present(pid).expect("observe live background child"));
+    assert!(!executor.is_closed(), "the child must start before expiry");
+    assert!(
+        constructing.elapsed() < lifetime,
+        "live-child observation missed the lifetime"
+    );
 
+    let expiry_observation = constructed + lifetime + cleanup_timeout;
+    while !executor.is_closed() {
+        let remaining = expiry_observation.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "the lifetime watchdog must close admission"
+        );
+        std::thread::sleep(Duration::from_millis(10).min(remaining));
+    }
+    assert!(
+        constructing.elapsed() >= lifetime,
+        "executor closed before expiry"
+    );
     let expired = read(&executor, "expiry-probe").expect_err("expired lifetime rejects");
     assert!(
         matches!(expired.code(), "lifetime_elapsed" | "executor_closed"),
         "expired lifetime must close admission: {expired:?}"
     );
-    assert!(executor.is_closed());
+    assert_eq!(executor.admitted_call_count(), 1);
 
     let started = Instant::now();
-    executor.shutdown();
+    let proof = executor.shutdown();
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "post-expiry shutdown exceeded the shared deadline: {:?}",
@@ -532,6 +672,11 @@ fn shutdown_after_lifetime_expiry_still_reaps_owned_processes() {
         executor.process_table_len(),
         0,
         "shutdown after lifetime expiry must still drain owned processes"
+    );
+    assert!(proof.is_clean(), "post-expiry process cleanup: {proof:?}");
+    assert!(
+        !child_present(pid).expect("observe reaped background child"),
+        "background child {pid} survived expiry and shutdown"
     );
 }
 
