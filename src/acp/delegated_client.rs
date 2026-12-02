@@ -571,6 +571,10 @@ impl DelegatedAcpClient {
                     .terminate(Instant::now() + Duration::from_secs(1))
                     .await;
             }
+            #[cfg(target_os = "linux")]
+            if let Some(forwarding) = shared.read_forwarding.get() {
+                report.cleanup_confirmed &= forwarding.join_through(cleanup_deadline).await;
+            }
             // Publish the proof, then release the slot before the task exits.
             // `wait_for_cleanup` fences on task exit, so a returned report is
             // ordered after both steps; `latest()` may observe the report just
@@ -594,6 +598,35 @@ impl DelegatedAcpClient {
             prompted: false,
             closed: false,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_read_tools(
+        &mut self,
+        tools: crate::service::acp_session_pins::DelegatedReadTools,
+        workspace_live: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> io::Result<()> {
+        let shared = Arc::downgrade(&self.shared);
+        let live = Arc::new(move || {
+            shared
+                .upgrade()
+                .is_some_and(|shared| shared.tool_prompt_live())
+                && workspace_live()
+        });
+        let forwarding = super::read_forwarding::ReadForwarding::start(self.pid, tools, live)?;
+        self.shared
+            .read_forwarding
+            .set(forwarding)
+            .map_err(|_| io::Error::other("ACP MCP already installed"))?;
+        if self.shared.stop_tripped() || self.shared.cleanup_start().is_some() {
+            self.shared.read_forwarding.get().unwrap().stop();
+        }
+        Ok(())
     }
 
     /// OS process ID of the direct harness child.
@@ -1040,7 +1073,7 @@ impl Actor {
         if self.session_id.is_some() {
             return Err(AcpDelegationError::InvalidPhase);
         }
-        let request = NewSessionRequest::new(&self.cwd).mcp_servers(Vec::new());
+        let request = NewSessionRequest::new(&self.cwd).mcp_servers(self.shared.mcp_servers());
         let prepared = self.connection.prepare_request(request);
         let request_id = prepared.raw_id().clone();
         self.shared.expect_response(request_id.clone());
@@ -1075,7 +1108,8 @@ impl Actor {
         let session = SessionId::from(session_id.clone());
         match method {
             AcpRestoreMethod::Resume => {
-                let request = ResumeSessionRequest::new(session, &self.cwd).mcp_servers(Vec::new());
+                let request = ResumeSessionRequest::new(session, &self.cwd)
+                    .mcp_servers(self.shared.mcp_servers());
                 let prepared = self.connection.prepare_request(request);
                 let request_id = prepared.raw_id().clone();
                 self.shared.expect_response(request_id.clone());
@@ -1089,7 +1123,8 @@ impl Actor {
                 }
             }
             AcpRestoreMethod::Load => {
-                let request = LoadSessionRequest::new(session, &self.cwd).mcp_servers(Vec::new());
+                let request = LoadSessionRequest::new(session, &self.cwd)
+                    .mcp_servers(self.shared.mcp_servers());
                 let prepared = self.connection.prepare_request(request);
                 let request_id = prepared.raw_id().clone();
                 self.shared.expect_response(request_id.clone());
@@ -1423,6 +1458,8 @@ impl Stop {
 
 #[derive(Default)]
 struct Shared {
+    #[cfg(target_os = "linux")]
+    read_forwarding: std::sync::OnceLock<super::read_forwarding::ReadForwarding>,
     phase: AtomicU8,
     ingress: Mutex<Ingress>,
     session: Mutex<Option<String>>,
@@ -1454,6 +1491,28 @@ impl Shared {
             stop: Some(Stop { shutdown, deadline }),
             ..Self::default()
         }
+    }
+
+    fn mcp_servers(&self) -> Vec<agent_client_protocol::v1::schema::McpServer> {
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = self.read_forwarding.get() {
+            return vec![binding.declaration()];
+        }
+        Vec::new()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tool_prompt_live(&self) -> bool {
+        if self.phase.load(Ordering::Acquire) != PHASE_PROMPT || self.stop_tripped() {
+            return false;
+        }
+        let ingress = self.ingress.lock().unwrap();
+        !ingress.withdrawn
+            && ingress.prompt.as_ref().is_some_and(|prompt| {
+                prompt.state == PromptState::Complete
+                    && prompt.outcome == PromptOutcome::Outstanding
+                    && !prompt.cancel_requested
+            })
     }
 
     fn set_session(&self, session_id: &str) {
@@ -1526,6 +1585,10 @@ impl Shared {
     /// Repeated calls (shutdown, run deadline, prompt failure, supervisor)
     /// return the same instant, so IO cannot extend the window.
     fn mark_cleanup_start(&self) -> Instant {
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = self.read_forwarding.get() {
+            binding.stop();
+        }
         let start = {
             let mut start = self.cleanup_start.lock().unwrap();
             *start.get_or_insert_with(Instant::now)
@@ -1725,6 +1788,10 @@ impl Shared {
 
     fn finish_prompt(&self) {
         self.phase.store(PHASE_DONE, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = self.read_forwarding.get() {
+            binding.stop();
+        }
     }
 
     fn take_text(&self) -> (String, bool) {

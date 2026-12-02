@@ -826,6 +826,20 @@ fn acp_harness_table_loads_through_the_existing_entry_and_stays_host_private() {
         vec!["acp".to_string(), ACP_HARNESS_SENTINEL.to_string()]
     );
     assert!(config.acp_harness("missing").is_none());
+    assert!(!harness.forward_rss_tools);
+    assert!(!harness.forward_rss_actions);
+    let enabled = ConfigFile::from_str(&config_with_harnesses(
+        "  - id: fixture\n    command: /bin/a\n    forward_rss_tools: true\n    forward_rss_actions: true\n",
+    ))
+    .expect("boolean workspace-tool opt-in parses");
+    assert!(enabled.acp_harness("fixture").unwrap().forward_rss_tools);
+    assert!(enabled.acp_harness("fixture").unwrap().forward_rss_actions);
+    assert!(
+        serde_json::to_value(enabled)
+            .unwrap()
+            .get("acp_harnesses")
+            .is_none()
+    );
 
     // The public config snapshot must keep every existing field and never
     // project the launch definition or its argv.
@@ -863,6 +877,10 @@ fn acp_harness_table_rejects_entries_that_cannot_launch_as_an_exact_argv() {
         (
             "  - id: ok\n    command: /bin/a\n    env: {A: B}\n",
             "acp_harnesses[0].env",
+        ),
+        (
+            "  - id: ok\n    command: /bin/a\n    forward_rss_tools: [true]\n",
+            "acp_harnesses[0].forward_rss_tools",
         ),
     ];
     for (entries, field) in cases {

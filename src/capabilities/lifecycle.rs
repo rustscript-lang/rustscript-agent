@@ -495,6 +495,7 @@ impl CapabilityLifecycleBuilder {
                 cancellation: self
                     .cancellation
                     .unwrap_or_else(|| Arc::new(NeverCancelled)),
+                delegated_calls: Mutex::new(HashMap::new()),
                 call_cancellation: self
                     .call_cancellation
                     .unwrap_or_else(|| Arc::new(AllowAllCallCancellation)),
@@ -520,6 +521,8 @@ impl CapabilityLifecycleBuilder {
                 settle_unpublished_observer: Mutex::new(None),
                 #[cfg(any(test, feature = "workspace-io-fault"))]
                 publisher_copy_observer: Mutex::new(None),
+                #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+                delegated_cancel_gate: Mutex::new(None),
                 #[cfg(any(test, feature = "workspace-io-fault"))]
                 commit_attempt_observer: Mutex::new(None),
                 #[cfg(any(test, feature = "workspace-io-fault"))]
@@ -1561,6 +1564,7 @@ struct LifecycleInner {
     approval: Arc<dyn ApprovalGate>,
     cancellation: Arc<dyn CancellationFlag>,
     call_cancellation: Arc<dyn CallCancellationSource>,
+    delegated_calls: Mutex<HashMap<String, DelegatedCallBoundary>>,
     defer_lease_abort: bool,
     published_token_policy: PublishedTokenPolicy,
     generation: AtomicU64,
@@ -1613,6 +1617,8 @@ struct LifecycleInner {
     /// it. A settlement can then be proven to win the fence atomically.
     #[cfg(any(test, feature = "workspace-io-fault"))]
     publisher_copy_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+    delegated_cancel_gate: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Test-only seam at the entry of a retention-mode guest commit, before
     /// the token state is read. A test can hold a publisher permit on the
     /// exact token while the guest reaches `tool_commit`.
@@ -1756,6 +1762,25 @@ impl Drop for CallSlotReservation {
     }
 }
 
+#[derive(Clone)]
+struct DelegatedCallBoundary {
+    deadline_ms: u64,
+    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct DelegatedCallGuard {
+    inner: Arc<LifecycleInner>,
+    id: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DelegatedCallGuard {
+    fn drop(&mut self) {
+        self.inner.delegated_calls.lock().remove(&self.id);
+    }
+}
+
 /// Run-scoped generic tool lifecycle engine.
 #[derive(Clone)]
 pub struct CapabilityLifecycle {
@@ -1800,6 +1825,14 @@ impl CapabilityLifecycle {
         {
             let gates = self.inner.prepare_gates.lock();
             if gates.sealed || gates.cancelled.contains(call_id) {
+                return Err(LifecycleError::Cancelled);
+            }
+        }
+        if let Some(boundary) = self.delegated_call(call_id) {
+            if self.inner.clock.now_ms() >= boundary.deadline_ms {
+                return Err(LifecycleError::DeadlineElapsed);
+            }
+            if (boundary.cancelled)() {
                 return Err(LifecycleError::Cancelled);
             }
         }
@@ -2114,11 +2147,9 @@ impl CapabilityLifecycle {
         if self.inner.cancellation.is_cancelled() {
             return Err(LifecycleError::Cancelled);
         }
-        match self.inner.call_cancellation.call_state(&claims.call_id) {
-            CallCancellationState::Active => {}
-            CallCancellationState::Cancelled => return Err(LifecycleError::Cancelled),
-            CallCancellationState::DeadlineElapsed => return Err(LifecycleError::DeadlineElapsed),
-        }
+        // The first effect has the same per-call cancellation boundary as
+        // later effects, including a delegated stop not yet seen by its watcher.
+        self.check_call_cancellation(&claims.call_id)?;
         if claims.generation != self.inner.generation.load(Ordering::SeqCst) {
             return Err(LifecycleError::Interrupted);
         }
@@ -3307,7 +3338,13 @@ impl CapabilityLifecycle {
         }
         // Reserve the hard lifetime slot atomically before approval or any
         // effect preparation. A failed approval/started commit releases it.
-        let reservation = CallSlotReservation::reserve(&self.inner)?;
+        let delegated = self.delegated_call(&metadata.call_id);
+        let reservation = if delegated.is_none() {
+            Some(CallSlotReservation::reserve(&self.inner)?)
+        } else {
+            None // Already charged before the host registered Requested.
+        };
+        let deadline_ms = delegated.map_or(self.inner.deadline_ms, |bound| bound.deadline_ms);
         let generation = self.inner.generation.load(Ordering::SeqCst);
         let ceiling =
             self.inner
@@ -3328,10 +3365,7 @@ impl CapabilityLifecycle {
             summary: metadata.summary.clone(),
             generation,
         };
-        let remaining_ms = self
-            .inner
-            .deadline_ms
-            .saturating_sub(self.inner.clock.now_ms());
+        let remaining_ms = deadline_ms.saturating_sub(self.inner.clock.now_ms());
         let deadline = self
             .inner
             .clock
@@ -3373,7 +3407,7 @@ impl CapabilityLifecycle {
                         output_budget: self.inner.limits.max_output_bytes,
                         generation,
                         deadline,
-                        deadline_ms: self.inner.deadline_ms,
+                        deadline_ms,
                         workspace: self.inner.workspace.clone(),
                     }),
                     resources: Vec::new(),
@@ -3390,11 +3424,66 @@ impl CapabilityLifecycle {
         // The token is visible before the reservation is released, so a later
         // prepare either blocks on the reservation or observes the token.
         start.commit();
-        reservation.commit();
+        if let Some(reservation) = reservation {
+            reservation.commit();
+        }
         Ok(PrepareOutcome::Execute {
             execution_token,
-            deadline_ms: self.inner.deadline_ms,
+            deadline_ms,
         })
+    }
+
+    fn delegated_call(&self, id: &str) -> Option<DelegatedCallBoundary> {
+        self.inner.delegated_calls.lock().get(id).cloned()
+    }
+
+    /// Charge one exact forwarded call, including denials before prepare. The
+    /// same bound is consulted at native authorization and publication, not
+    /// just when an async cancellation watcher next gets scheduled.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_delegated_call(
+        &self,
+        id: &str,
+        deadline_ms: u64,
+        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<DelegatedCallGuard, LifecycleError> {
+        let deadline_ms = deadline_ms.min(self.inner.deadline_ms);
+        if cancelled() || self.inner.cancellation.is_cancelled() {
+            return Err(LifecycleError::Cancelled);
+        }
+        if self.inner.clock.now_ms() >= deadline_ms {
+            return Err(LifecycleError::DeadlineElapsed);
+        }
+        let reservation = CallSlotReservation::reserve(&self.inner)?;
+        let mut calls = self.inner.delegated_calls.lock();
+        if calls.contains_key(id) {
+            return Err(LifecycleError::UnresolvedCall);
+        }
+        calls.insert(
+            id.to_string(),
+            DelegatedCallBoundary {
+                deadline_ms,
+                cancelled,
+            },
+        );
+        reservation.commit();
+        Ok(DelegatedCallGuard {
+            inner: Arc::clone(&self.inner),
+            id: id.to_string(),
+        })
+    }
+
+    /// Debit a nested read from the same lifetime quota as ordinary run tools.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn charge_delegated_read(&self) -> Result<(), LifecycleError> {
+        if self.inner.cancellation.is_cancelled() {
+            return Err(LifecycleError::Cancelled);
+        }
+        if self.inner.clock.now_ms() >= self.inner.deadline_ms {
+            return Err(LifecycleError::DeadlineElapsed);
+        }
+        CallSlotReservation::reserve(&self.inner)?.commit();
+        Ok(())
     }
 
     pub fn monotonic_ms(&self) -> Option<u64> {
@@ -4061,6 +4150,31 @@ impl CapabilityLifecycle {
     #[cfg(any(test, feature = "workspace-io-fault"))]
     pub fn inject_publisher_copy_observer_for_test(&self, observer: Arc<dyn Fn() + Send + Sync>) {
         *self.inner.publisher_copy_observer.lock() = Some(observer);
+    }
+
+    /// Observe the next delegated watcher seeing a stop, without letting it
+    /// record cancellation on the fence. The worker aborts the parked watcher.
+    #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+    pub fn arm_delegated_cancel_gate_for_test(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (seen, receiver) = tokio::sync::oneshot::channel();
+        assert!(
+            self.inner
+                .delegated_cancel_gate
+                .lock()
+                .replace(seen)
+                .is_none()
+        );
+        receiver
+    }
+
+    #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+    pub(crate) async fn park_delegated_cancellation_for_test(&self) {
+        let gate = self.inner.delegated_cancel_gate.lock().take();
+        if let Some(seen) = gate
+            && seen.send(()).is_ok()
+        {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// Test-only observation at the entry of a retention-mode guest commit,

@@ -85,6 +85,32 @@ fn prepare(lifecycle: &CapabilityLifecycle, owner: &CapabilityOwner, call_id: &s
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn delegated_cancellation_at_the_first_publication_refuses_the_permit() {
+    let root = workspace("delegated-first-publication");
+    let owner = owner();
+    let lifecycle = lifecycle(&root, &owner, Arc::new(BoundaryDurable::default()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let call_id = "delegated-first";
+    let _binding = lifecycle
+        .bind_delegated_call(call_id, u64::MAX, {
+            let cancelled = Arc::clone(&cancelled);
+            Arc::new(move || cancelled.load(Ordering::SeqCst))
+        })
+        .expect("bind delegated call");
+    let token = prepare(&lifecycle, &owner, call_id);
+    lifecycle.inject_publisher_copy_observer_for_test(Arc::new(move || {
+        cancelled.store(true, Ordering::SeqCst);
+    }));
+    let refusal = match lifecycle.enter_publication(&token) {
+        Ok(_) => panic!("first publication admitted after delegated cancellation"),
+        Err(error) => error,
+    };
+    assert_eq!(refusal.code(), "cancelled");
+    std::fs::remove_dir_all(root).expect("remove fixture workspace");
+}
+
 fn success_receipt() -> Value {
     json!({"ok": true, "content": "receipt", "data": {}})
 }

@@ -193,6 +193,12 @@ pub struct AcpHarnessSettings {
     pub command: PathBuf,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Opt in to the run-bound RSS read tools on supported hosts.
+    #[serde(default)]
+    pub forward_rss_tools: bool,
+    /// Enables reviewed RSS write and process actions for this harness.
+    #[serde(default)]
+    pub forward_rss_actions: bool,
 }
 
 impl AcpHarnessSettings {
@@ -1226,7 +1232,29 @@ fn validate_config_shape(source: &Path, value: &Value) -> Result<(), ConfigFileE
         for (index, entry) in entries.iter().enumerate() {
             let path = format!("acp_harnesses[{index}]");
             let mapping = as_mapping(entry, source, &path)?;
-            validate_known_keys(source, &path, mapping, &["id", "command", "args"])?;
+            validate_known_keys(
+                source,
+                &path,
+                mapping,
+                &[
+                    "id",
+                    "command",
+                    "args",
+                    "forward_rss_tools",
+                    "forward_rss_actions",
+                ],
+            )?;
+            for key in ["forward_rss_tools", "forward_rss_actions"] {
+                if let Some(forward) = mapping.get(Value::String(key.to_string()))
+                    && forward.as_bool().is_none()
+                {
+                    return Err(invalid_value(
+                        source,
+                        &format!("{path}.{key}"),
+                        "must be a boolean",
+                    ));
+                }
+            }
             if let Some(args) = mapping.get(Value::String("args".to_string()))
                 && !args.is_null()
             {

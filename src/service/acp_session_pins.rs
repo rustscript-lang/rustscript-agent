@@ -300,6 +300,29 @@ pub trait AcpApprovalGateway: Send + Sync {
     /// a terminal state; that durable fact is the ownership evidence used to
     /// reclaim a lease left by a previous process.
     fn durable_run_terminal(&self, run_id: &str) -> Result<bool, &'static str>;
+
+    /// Returns only the retained owner, limits and read authority of this run.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    fn delegated_read_tools(
+        &self,
+        _scope: &AcpDelegationScope,
+        _deadline: Instant,
+        _reads: bool,
+        _actions: bool,
+    ) -> Option<DelegatedReadTools> {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub struct DelegatedReadTools {
+    pub(crate) config: crate::mcp::executor::McpToolExecutorConfig,
+    pub(crate) authority: crate::mcp::executor::DelegatedReadAuthority,
+    pub(crate) parent: Arc<crate::capabilities::CapabilityLifecycle>,
+    pub(crate) actions: Option<Arc<super::acp_actions::DelegatedActions>>,
+    pub(crate) reads: bool,
 }
 
 /// Exact durable identity of one delegation.
@@ -368,6 +391,8 @@ pub enum AcpPolicyFault {
 struct HarnessLaunch {
     command: PathBuf,
     arguments: Vec<OsString>,
+    forward_rss_tools: bool,
+    forward_rss_actions: bool,
     /// Immutable identity compared on every later call.
     fingerprint: String,
 }
@@ -668,6 +693,8 @@ impl AcpDelegationPolicy {
             &workspace.path,
             new_session,
             &request.task,
+            launch.forward_rss_tools,
+            launch.forward_rss_actions,
         )?;
         let binding = ApprovalBinding {
             run_id: scope.run_id.clone(),
@@ -1270,6 +1297,7 @@ impl AcpDelegationPolicy {
             spawned,
             cancellation.clone(),
             facts.workspace.clone(),
+            witness_facts.expires_at_ms,
             &mut snapshot,
             permit,
         )
@@ -1523,10 +1551,36 @@ impl AcpDelegationPolicy {
         mut client: DelegatedAcpClient,
         cancellation: crate::runtime::rss_runner::RunCancellation,
         workspace: Option<Arc<dyn AcpWorkspaceAuthority>>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] approval_expires_at_ms: u64,
         snapshot: &mut SessionSnapshot,
         permit: CallPermit,
     ) -> Result<AcpDelegationResult, AcpPolicyRefusal> {
         let observer = client.cleanup_observer();
+        #[cfg(target_os = "linux")]
+        if (self.inner.harnesses[&request.harness_id].forward_rss_tools
+            || self.inner.harnesses[&request.harness_id].forward_rss_actions)
+            && let Some(authority) = workspace.as_ref()
+            && let Some(tools) = self.inner.gateway.delegated_read_tools(
+                scope,
+                client.deadline(),
+                self.inner.harnesses[&request.harness_id].forward_rss_tools,
+                self.inner.harnesses[&request.harness_id].forward_rss_actions,
+            )
+        {
+            let cancellation = cancellation.clone();
+            let authority = Arc::clone(authority);
+            let gateway = Arc::clone(&self.inner.gateway);
+            let run_id = scope.run_id.clone();
+            let live = Arc::new(move || {
+                cancellation.requested().is_none()
+                    && !cancellation.deadline_passed()
+                    && !authority.revoked()
+                    && (approval_expires_at_ms == 0
+                        || crate::domain::timestamp() < approval_expires_at_ms)
+                    && gateway.run_active(&run_id)
+            });
+            let _ = client.install_read_tools(tools, live);
+        }
         let mut revocation = workspace.and_then(|authority| authority.revoked_watch());
 
         let capabilities = {
@@ -3065,14 +3119,23 @@ fn build_launch(harness: &AcpHarnessSettings) -> Result<HarnessLaunch, String> {
     if !metadata.is_file() || !executable(&metadata) {
         return Err("agent acp_harnesses command must name an executable file".to_string());
     }
-    let fingerprint = serde_json::to_string(&json!({
-        "command": command,
-        "args": harness.args,
-    }))
-    .map_err(|_| "agent acp_harnesses entry is not serializable".to_string())?;
+    if (harness.forward_rss_tools || harness.forward_rss_actions) && !cfg!(target_os = "linux") {
+        return Err("agent acp_harnesses forward_rss_tools requires Linux".into());
+    }
+    // Preserve the original identity for never-opted-in sessions only.
+    let mut identity = json!({ "command": command, "args": harness.args });
+    if harness.forward_rss_tools {
+        identity["rss_tool_forwarding"] = json!("read-only/v1");
+    }
+    if harness.forward_rss_actions {
+        identity["rss_action_forwarding"] = json!("reviewed/v1");
+    }
+    let fingerprint = identity.to_string();
     Ok(HarnessLaunch {
         command: harness.command.clone(),
         arguments: harness.args.iter().map(OsString::from).collect(),
+        forward_rss_tools: harness.forward_rss_tools,
+        forward_rss_actions: harness.forward_rss_actions,
         fingerprint,
     })
 }
@@ -3149,6 +3212,8 @@ fn build_preview(
     workspace: &str,
     new_session: bool,
     task: &str,
+    forwards_reads: bool,
+    forwards_actions: bool,
 ) -> Result<String, AcpPolicyRefusal> {
     let mode = if new_session {
         "create a new external session"
@@ -3157,11 +3222,21 @@ fn build_preview(
     };
     // The complete submitted text is shown; an approval must never cover a
     // task the operator could not read in full.
+    let read_notice = if forwards_reads {
+        "\nWhen the run allows reads, the harness may also use RSS read_file and search_files in this workspace."
+    } else {
+        ""
+    };
+    let actions_notice = if forwards_actions {
+        "\nThe harness may request RSS write and process actions under the run policy. This approval does not approve those actions."
+    } else {
+        ""
+    };
     let preview = format!(
         "Delegate to ACP harness `{harness_id}` in workspace `{workspace}` ({mode}).\n\
          Task ({bytes} bytes, complete):\n{task}\n\
          The external program runs as the local user with this gateway's file and network \
-         access; RustScript does not sandbox it or proxy its model credential.",
+         access; RustScript does not sandbox it or proxy its model credential.{read_notice}{actions_notice}",
         bytes = task.len()
     );
     if preview.len() > MAX_PREVIEW_BYTES {

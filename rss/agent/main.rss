@@ -1002,6 +1002,16 @@ fn dispatch_serial(context: map, calls: array, max_tool_calls: int, tool_calls_u
 // ---------------------------------------------------------------------------
 
 pub fn run(context: map) -> map {
+    // The outer run receives a fixed RunContext shape. Only the native relay
+    // constructs this separate envelope after durably registering the action.
+    if context.has("host_acp_action") => {
+        dispatch_reviewed(ctx_map(context, "context"), ctx_map(context, "host_acp_action"))
+    } else => {
+        run_agent(context)
+    }
+}
+
+fn run_agent(context: map) -> map {
     let config: map = ctx_map(context, "config");
     let mut decision: map = {};
     if ctx_bool(config, "parallel", false) == true {
