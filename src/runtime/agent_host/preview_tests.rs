@@ -183,6 +183,7 @@ fn probe_vm(provider: Arc<dyn AgentProviderHost>) -> Vm {
     vm.host_context().set_module_state(AgentHostState {
         child_call: None,
         child_read: None,
+        acp_tool: None,
         provider,
         cancellation: RunCancellation::with_timeout(CANCEL),
         sleeps: Arc::new(Mutex::new(SleepLog::default())),
@@ -437,6 +438,7 @@ fn main_loop_vm(provider: Arc<dyn AgentProviderHost>, fixture: &LifecycleFixture
     vm.host_context().set_module_state(AgentHostState {
         child_call: None,
         child_read: None,
+        acp_tool: None,
         provider,
         cancellation: RunCancellation::with_timeout(CANCEL),
         sleeps: Arc::new(Mutex::new(SleepLog::default())),

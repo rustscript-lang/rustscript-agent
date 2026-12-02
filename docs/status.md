@@ -48,6 +48,7 @@ project is pre-v1, and absent routes or adapters are listed explicitly.
 | Parallel tool calls | Not implemented; rejected as `unsupported_parallel`. |
 | Parallel subagents/fan-out | Not implemented and excluded from the current milestone. The interrupt compatibility route only cancels a run handle by ID. |
 | General-purpose harness beyond the implemented tool approval/pinned-tool paths | Excluded from the current product claim. |
+| ACP delegation from a gateway run (`delegate_acp`) | Development feature, off by default. The bundled coding Gateway can opt in via `acp_harnesses` with a durable store. Each new call requires explicit human approval; the same external session can be restored after a Gateway restart. The ACP proxy and MCP tool list are unchanged. See [ACP delegation](acp-delegation.md). |
 
 ## Plugin graphs and state
 

@@ -38,7 +38,26 @@ impl ToolDescriptor {
     }
 }
 
-/// The only toolsets enabled by the RSS registry.
+/// Gateway-owned opt-in descriptor. The default RSS registry does not include it.
+pub(crate) fn acp_delegation_descriptor() -> ToolDescriptor {
+    ToolDescriptor::new(
+        crate::service::acp_session_pins::DELEGATION_TOOL_NAME,
+        "Delegate a specific task to an operator-configured ACP harness. Each call requires human approval. Later calls to the same harness in this session continue its bound external session.",
+        Toolset::PROCESS,
+        "execute",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["harness_id", "task"],
+            "properties": {
+                "harness_id": {"type": "string", "minLength": 1},
+                "task": {"type": "string", "minLength": 1, "maxLength": 8192}
+            }
+        }),
+    )
+}
+
+/// The only toolsets enabled by the RSS registry policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Toolset {

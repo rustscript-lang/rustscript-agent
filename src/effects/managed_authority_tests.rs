@@ -328,6 +328,7 @@ async fn fresh_host_rejects_wrong_risk_name_arguments_and_registry_then_same_vm_
         let native = crate::runtime::agent_host::AgentHostState {
             child_call: None,
             child_read: None,
+            acp_tool: None,
             provider: Arc::new(ScriptedProvider::new()),
             cancellation: host.cancellation.clone().unwrap(),
             sleeps: Arc::clone(&host.sleeps),

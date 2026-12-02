@@ -1,0 +1,37 @@
+// The native bridge is present only for the ordinary bundled Gateway run.
+// A descriptor alone never authorizes external execution.
+use agent_runtime;
+use self::dispatch as tools;
+use self::types as types;
+
+pub fn admitted(registry: array) -> bool {
+    let mut i: int = 0;
+    let mut found: bool = false;
+    while i < registry.length && found == false {
+        let candidate: map = registry[i];
+        found = types::map_string(candidate, "name", "") == "delegate_acp";
+        i += 1;
+    }
+    found
+}
+
+pub fn invoke(call: map, canonical: string, call_id: string, run_id: string, registry_identity: string) -> map {
+    let invoked: PinnedToolInvokeResult = agent_runtime::invoke_pinned_tool({
+        tool_name: "delegate_acp",
+        call_id: call_id,
+        canonical_arguments: canonical.copy(),
+        canonical_input: "",
+        run_id: run_id,
+        registry_identity: registry_identity,
+        argument_digest: canonical,
+        risk_class: "execute",
+        summary: "delegate_acp",
+        untrusted_graph_id: ""
+    });
+    let canonical_result: string = invoked.canonical_result.copy();
+    if canonical_result.length == 0 => {
+        tools::approval_failure({ call: call }, invoked.code.copy(), invoked.message.copy())
+    } else => {
+        tools::result_envelope(call, invoked)
+    }
+}

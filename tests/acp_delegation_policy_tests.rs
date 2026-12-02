@@ -377,6 +377,18 @@ impl<'a> Runtime<'a> {
             .expect("real manual approval entry");
         AcpApprovalWitness::new(challenge.approval_id)
     }
+
+    async fn delegate_approved(
+        &self,
+        run: &AdmittedRun,
+        call_id: &str,
+        task: &str,
+    ) -> AcpDelegationResult {
+        let scope = scope(run, call_id);
+        let request = request("fixture", task);
+        let witness = self.approve(run, &scope, &request).await;
+        self.policy.delegate(&scope, &request, &witness).await
+    }
 }
 
 // Run only fixture-owned SQL against the gateway's actual SQLite database,
@@ -478,6 +490,34 @@ fn session_row(persistence: &GatewayPersistence, session_id: &str) -> Vec<Value>
         .and_then(Value::as_array)
         .cloned()
         .expect("session row")
+}
+
+fn edit_fixture_pin(
+    persistence: &GatewayPersistence,
+    session_id: &str,
+    edit: impl FnOnce(&mut Value),
+) {
+    let row = session_row(persistence, session_id);
+    let mut doc = pin_document(persistence, session_id);
+    let expected_version = doc["version"].as_i64().expect("document version");
+    let pin = &mut doc["pins"]["fixture"];
+    assert_eq!(pin["phase"], "bound");
+    assert!(pin["active"].is_null());
+    edit(pin);
+    doc["version"] = json!(expected_version + 1);
+    let cas = persistence
+        .session_acp_delegation_cas(&json!({
+            "session_id": session_id,
+            "owner": row[6],
+            "created_at_ms": row[15],
+            "expected_version": expected_version,
+            "lease_path": "",
+            "lease_call": "",
+            "document_json": serde_json::to_string(&doc).expect("document"),
+            "now_ms": now_ms(),
+        }))
+        .expect("edit fixture pin through the durable store");
+    assert_eq!(cas["applied"], true);
 }
 
 /// Delete and recreate the same session id with the same owner but a new
@@ -1011,27 +1051,9 @@ async fn workspace_change_refuses_the_old_binding() {
     // old pin still names the previous directory. This writes the private
     // document through the product CAS, not through an approval.
     let persistence = runtime.persistence();
-    let mut doc = pin_document(&persistence, &first_run.session_id);
-    let expected_version = doc["version"].as_i64().unwrap_or(-1);
-    doc["version"] = json!(expected_version + 1);
-    doc["pins"]["fixture"]["workspace"] = json!(env.workspace.join("relocated"));
-    let value = persistence
-        .session_get(&first_run.session_id)
-        .expect("session");
-    let row = value["rows"][0].as_array().expect("row").clone();
-    let cas = persistence
-        .session_acp_delegation_cas(&json!({
-            "session_id": first_run.session_id,
-            "owner": row[6],
-            "created_at_ms": row[15],
-            "expected_version": expected_version,
-            "lease_path": "",
-            "lease_call": "",
-            "document_json": serde_json::to_string(&doc).expect("document"),
-            "now_ms": now_ms(),
-        }))
-        .expect("relocate pin workspace");
-    assert_eq!(cas["applied"], true);
+    edit_fixture_pin(&persistence, &first_run.session_id, |pin| {
+        pin["workspace"] = json!(env.workspace.join("relocated"));
+    });
 
     let second_run = runtime.open_run(Some(&first_run.session_id)).await;
     let second_scope = scope(&second_run, "call-2");
@@ -1045,6 +1067,191 @@ async fn workspace_change_refuses_the_old_binding() {
     assert_eq!(result.status, AcpDelegationStatus::Denied);
     assert_eq!(result.code, Some("acp_binding_mismatch"));
     assert_eq!(env.spawn_count(), 1, "the mismatched call must not spawn");
+}
+
+#[tokio::test]
+async fn durable_pin_rejects_a_different_owner() {
+    let env = Env::new("pin-owner");
+    let runtime = Runtime::open(&env);
+    let first = runtime.open_run(None).await;
+    let result = runtime.delegate_approved(&first, "call-1", "first").await;
+    assert_eq!(result.status, AcpDelegationStatus::Completed, "{result:?}");
+    runtime.finish(&first).await;
+    assert_eq!(env.spawn_count(), 1);
+    assert_eq!(env.recorded("session/prompt"), 1);
+
+    let persistence = runtime.persistence();
+    let original = pin_document(&persistence, &first.session_id)["pins"]["fixture"].clone();
+    assert!(original["external_session_id"].is_string());
+    assert!(original["owner"].is_string());
+    assert!(original["owner"] == session_row(&persistence, &first.session_id)[6]);
+
+    // Change only the old pin's owner. The live session row and the next
+    // run's approval remain valid for the current principal.
+    let mut mismatched = original.clone();
+    mismatched["owner"] = json!("synthetic-previous-owner");
+    assert!(mismatched["owner"] != original["owner"]);
+    edit_fixture_pin(&persistence, &first.session_id, |pin| {
+        pin["owner"] = mismatched["owner"].clone();
+    });
+    let next = runtime.open_run(Some(&first.session_id)).await;
+    let scope = scope(&next, "call-2");
+    let request = request("fixture", "follow-up");
+    let witness = runtime.approve(&next, &scope, &request).await;
+    let before = pin_document(&persistence, &next.session_id);
+    assert!(before["pins"]["fixture"] == mismatched);
+    assert!(session_row(&persistence, &next.session_id)[6] == original["owner"]);
+
+    let denied = runtime.policy.delegate(&scope, &request, &witness).await;
+    assert_eq!(denied.status, AcpDelegationStatus::Denied, "{denied:?}");
+    assert_eq!(denied.code, Some("acp_binding_mismatch"));
+    assert_eq!(env.spawn_count(), 1);
+    assert_eq!(env.recorded("session/prompt"), 1);
+    assert!(pin_document(&persistence, &next.session_id) == before);
+
+    // Repair just the pin owner. The same call and approval can now resume.
+    edit_fixture_pin(&persistence, &next.session_id, |pin| {
+        pin["owner"] = original["owner"].clone();
+    });
+    let restored = runtime.policy.delegate(&scope, &request, &witness).await;
+    assert_eq!(
+        restored.status,
+        AcpDelegationStatus::Completed,
+        "{restored:?}"
+    );
+    assert_eq!(restored.text, "ctx=1;reply=policy-reply");
+    assert_eq!(env.recorded("session/new"), 1);
+    assert_eq!(env.recorded("session/resume"), 1);
+}
+
+#[tokio::test]
+async fn durable_pins_isolate_two_live_main_sessions_for_the_same_owner_and_harness() {
+    let env = Env::new("pin-main-sessions");
+    let runtime = Runtime::open(&env);
+    let first = runtime.open_run(None).await;
+    let second = runtime.open_run(None).await;
+    let persistence = runtime.persistence();
+    assert!(first.session_id != second.session_id);
+    let owner = session_row(&persistence, &first.session_id)[6].clone();
+    assert!(owner.is_string());
+    assert!(session_row(&persistence, &second.session_id)[6] == owner);
+
+    let first_result = runtime
+        .delegate_approved(&first, "call-1", "first session")
+        .await;
+    let second_result = runtime
+        .delegate_approved(&second, "call-1", "second session")
+        .await;
+    for result in [first_result, second_result] {
+        assert_eq!(result.status, AcpDelegationStatus::Completed, "{result:?}");
+        assert_eq!(result.text, "ctx=0;reply=policy-reply");
+        assert!(!result.replayed);
+    }
+    assert_eq!(env.spawn_count(), 2);
+    assert_eq!(env.recorded("session/resume"), 0);
+    assert_eq!(env.recorded("session/load"), 0);
+
+    let first_doc = pin_document(&persistence, &first.session_id);
+    let second_doc = pin_document(&persistence, &second.session_id);
+    let pin_id = |doc: &Value| {
+        let pin = &doc["pins"]["fixture"];
+        assert_eq!(pin["phase"], "bound");
+        assert!(pin["owner"] == owner);
+        let id = pin["external_session_id"]
+            .as_str()
+            .expect("bound external ID");
+        assert!(!id.is_empty());
+        id.to_owned()
+    };
+    let first_id = pin_id(&first_doc);
+    let second_id = pin_id(&second_doc);
+    assert!(
+        first_id != second_id,
+        "each main session must have its own pin"
+    );
+
+    let trace = fs::read_to_string(env.events()).expect("read ACP fixture trace");
+    let events: Vec<Value> = trace
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("parse ACP fixture event"))
+        .collect();
+    let created: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "session/new")
+        .collect();
+    let prompts: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "session/prompt")
+        .collect();
+    assert_eq!(created.len(), 2);
+    assert_eq!(prompts.len(), 2);
+    for ((created, prompt), (id, task)) in created.into_iter().zip(prompts).zip([
+        (first_id.as_str(), "first session"),
+        (second_id.as_str(), "second session"),
+    ]) {
+        assert!(created["data"]["sessionId"].as_str() == Some(id));
+        assert!(
+            prompt["data"]["sessionId"].as_str() == Some(id),
+            "prompt must use its main session's pin"
+        );
+        assert_eq!(prompt["data"]["prompt"][0]["text"], task);
+    }
+}
+
+#[tokio::test]
+async fn durable_pin_rejects_changed_launch_arguments_after_restart() {
+    let env = Env::new("pin-launch");
+    let (session_id, original_pin) = {
+        let runtime = Runtime::open(&env);
+        let first = runtime.open_run(None).await;
+        let result = runtime.delegate_approved(&first, "call-1", "first").await;
+        assert_eq!(result.status, AcpDelegationStatus::Completed, "{result:?}");
+        let doc = pin_document(&runtime.persistence(), &first.session_id);
+        let pin = &doc["pins"]["fixture"];
+        assert_eq!(pin["phase"], "bound");
+        assert!(pin["external_session_id"].is_string());
+        runtime.finish(&first).await;
+        (first.session_id, pin.clone())
+    };
+    assert_eq!(env.spawn_count(), 1);
+    assert_eq!(env.recorded("session/prompt"), 1);
+
+    let runtime = Runtime::open_with(
+        &env,
+        env.config("fixture", &["--reply", "changed-args"]),
+        "user",
+    );
+    let next = runtime.open_run(Some(&session_id)).await;
+    let scope = scope(&next, "call-2");
+    let request = request("fixture", "follow-up");
+    let witness = runtime.approve(&next, &scope, &request).await;
+    let persistence = runtime.persistence();
+    let before = pin_document(&persistence, &session_id);
+    assert!(before["pins"]["fixture"] == original_pin);
+
+    let denied = runtime.policy.delegate(&scope, &request, &witness).await;
+    assert_eq!(denied.status, AcpDelegationStatus::Denied, "{denied:?}");
+    assert_eq!(denied.code, Some("acp_binding_mismatch"));
+    assert_eq!(env.spawn_count(), 1);
+    assert_eq!(env.recorded("session/prompt"), 1);
+    assert!(pin_document(&persistence, &session_id) == before);
+
+    // The changed definition still launches for a main session without a pin.
+    let fresh = runtime.open_run(None).await;
+    let allowed = runtime
+        .delegate_approved(&fresh, "call-1", "fresh session")
+        .await;
+    assert_eq!(
+        allowed.status,
+        AcpDelegationStatus::Completed,
+        "{allowed:?}"
+    );
+    assert_eq!(allowed.text, "ctx=0;reply=changed-args");
+    assert_eq!(env.spawn_count(), 2);
+    assert_eq!(env.recorded("session/new"), 2);
+    assert_eq!(env.recorded("session/prompt"), 2);
+    assert_eq!(env.recorded("session/resume"), 0);
+    assert_eq!(env.recorded("session/load"), 0);
 }
 
 #[tokio::test]
@@ -1468,11 +1675,16 @@ async fn two_harnesses_in_one_session_keep_both_pin_updates() {
     );
     let persistence = runtime.persistence();
     let doc = pin_document(&persistence, &first_run.session_id);
+    let fixture_id = doc["pins"]["fixture"]["external_session_id"]
+        .as_str()
+        .expect("the concurrent other-harness write must not erase the fixture pin");
+    let other_id = doc["pins"]["other"]["external_session_id"]
+        .as_str()
+        .expect("the other harness must keep its pin");
     assert!(
-        doc["pins"]["fixture"]["external_session_id"].is_string(),
-        "the concurrent other-harness write must not erase the fixture pin: {doc}"
+        fixture_id != other_id,
+        "the harnesses must have distinct external IDs"
     );
-    assert!(doc["pins"]["other"]["external_session_id"].is_string());
     assert_eq!(env.recorded("session/new"), 2);
 }
 
