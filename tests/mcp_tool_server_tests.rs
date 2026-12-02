@@ -3425,6 +3425,83 @@ impl Drop for OwnedFixtureChild {
     }
 }
 
+/// Observe the exact child exit while leaving the wait status for its owner.
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+fn wait_for_owned_exit(pid: u32, deadline: Instant) -> std::io::Result<()> {
+    let timed_out = || std::io::Error::new(std::io::ErrorKind::TimedOut, "child has not exited");
+    loop {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        // SAFETY: zeroed siginfo_t is the documented input for waitid. P_PID
+        // selects this exact child and WNOWAIT leaves its exit status intact.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            // ECHILD (already reaped or not owned) is not exit evidence.
+            return Err(error);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        // SAFETY: on success, waitid filled the WEXITED result or left si_pid 0.
+        let observed = unsafe { info.si_pid() };
+        if observed > 0 && observed as u32 == pid {
+            return Ok(());
+        }
+        if observed != 0 {
+            return Err(std::io::Error::other("waitid reported a different child"));
+        }
+        std::thread::sleep(Duration::from_millis(10).min(remaining));
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[test]
+fn owned_exit_observer_leaves_the_exit_status_for_reaping() {
+    use std::os::unix::process::CommandExt;
+
+    let mut child = std::process::Command::new("/bin/cat")
+        .process_group(0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn child held by stdin");
+    let pid = child.id();
+    let mut guard = OwnedFixtureChild::new(pid);
+    let held = wait_for_owned_exit(pid, Instant::now() + Duration::from_millis(50));
+    drop(child.stdin.take().expect("close held stdin"));
+    wait_for_owned_exit(pid, Instant::now() + Duration::from_secs(5)).expect("observe child exit");
+    let status = child
+        .wait()
+        .expect("the observer must leave the child reapable");
+    guard.disarm();
+    assert!(status.success(), "child must exit on EOF: {status}");
+    assert_eq!(
+        held.expect_err("live child is not exited").kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    let reaped = wait_for_owned_exit(pid, Instant::now() + Duration::from_secs(5));
+    assert_eq!(
+        reaped
+            .expect_err("reaped child is no longer owned")
+            .raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}
+
 /// The retained reclaimer must revalidate its exact reservation.
 ///
 /// The destructor's unproven branch retains a Published record and child. The
@@ -3535,6 +3612,15 @@ fn retained_reaper_that_observed_eligibility_never_touches_a_swept_child() {
     assert!(
         registered_child_for_test(pid),
         "an unproven reap must keep the exit-sweep record: pid={pid}"
+    );
+    // The group signal can return before the kernel publishes exit. Observe
+    // exit without consuming the status the sweep must eventually reap.
+    wait_for_owned_exit(pid, Instant::now() + Duration::from_secs(5)).unwrap_or_else(|error| {
+        panic!("observe retained leader exit without reaping pid={pid}: {error}")
+    });
+    assert!(
+        registered_child_for_test(pid),
+        "the retained registration must survive exit observation: pid={pid}"
     );
     assert_eq!(
         proc_state(pid).as_deref(),
