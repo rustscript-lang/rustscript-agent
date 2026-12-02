@@ -66,8 +66,12 @@ acp_harnesses:
   inserted into `argv`.
 - At most 8 entries are accepted. Repeated IDs, relative paths, and entries
   over the size bounds are configuration errors.
-- The table only records how to start a local stdio process. It carries no
-  account, model, timeout, or storage setting for the harness, and no secret.
+- `forward_rss_tools: true` optionally offers the RSS read tools for this
+  harness on Linux. It defaults to `false`. Set it before the first delegation
+  for a binding; changing it changes the pin identity. Use a new harness ID
+  to start a separate binding rather than migrating the old session.
+- The table carries no account, model, timeout, or storage setting for the
+  harness, and no secret.
 - The table is used by the native launcher only. The public configuration
   snapshot and RSS keep their original fields; command and arguments are not
   projected into them.
@@ -266,10 +270,35 @@ session.
 ## Permissions: what RustScript does and does not constrain
 
 On the ACP connection RustScript declares no filesystem and no terminal
-capability, sends `mcpServers: []` in session setup, refuses every
-`session/request_permission`, answers with the protocol's cancel outcome, and
-refuses other unsupported server requests. Main-session approvals are never
-forwarded to the harness and raw frames are never relayed.
+capability. It refuses direct `fs/*` and `terminal/*` requests and answers
+`session/request_permission` with the protocol's cancel outcome: the request
+itself does not authenticate whether a named tool is native or MCP. A display
+name, kind, or claimed prefix never confers authority. Main-session approvals
+are not forwarded to the harness.
+
+By default each session setup sends `mcpServers: []`. With
+`forward_rss_tools: true` and a parent run whose sealed read policy is `allow`,
+Gateway can include one stdio declaration in `session/new`, `session/resume`, or
+`session/load`. The relay connects only to a short-lived local Unix endpoint;
+actual `read_file` and `search_files` calls use the retained parent workspace
+and registry, consume the parent's call budget, and stop with the delegation.
+Read policies of `ask` or `deny` do not expose the read tools.
+
+Set `forward_rss_actions: true` on a Linux harness to independently opt in to
+`write_file`, `patch`, `terminal`, and `process`. This defaults to false and
+changes the launch identity bound to the external session pin; existing
+read-only pins do not silently gain action authority. The Gateway registers
+an exact action under its parent run before entering the normal RSS tool
+approval and effect path. The delegation approval does not approve the
+individual operation. An `allow` action policy permits the action, `deny`
+keeps it out of the catalog, and `ask` is offered only with the sealed `user`
+reviewer. Neither a second model nor a standalone tool executor reviews or
+executes these actions. The `process` tool only accepts handles from this
+turn; Gateway reclaims those records using the parent run's process table.
+Managed-workspace and nested runs do not use this relay.
+
+The delegated transport is tested with a synthetic ACP peer. It does not
+establish compatibility with a particular real harness.
 
 Those are bounds on the ACP connection, not an operating-system sandbox. The
 external program still has every local and network permission of the identity
@@ -302,7 +331,7 @@ cannot detect the change itself, because it never reads third-party files.
 | Who starts the conversation | Editor or ACP client | RSS gateway run |
 | Who is the ACP client | The editor | RustScript |
 | Who owns the model loop | External harness | RSS for the main loop, harness for the delegated task |
-| RustScript tools exposed | Six MCP tools (`read_file`, `search_files`, `write_file`, `patch`, `terminal`, `process`), optionally read-only | None; `mcpServers: []` |
+| RustScript tools exposed | Six MCP tools (`read_file`, `search_files`, `write_file`, `patch`, `terminal`, `process`), optionally read-only | None by default; optional `read_file` and `search_files` |
 | Session storage | Harness only | Durable pin in the gateway; history stays in the harness |
 | Approvals | Harness's own policy | RustScript user approval for every call |
 | Effect of enabling | Unchanged | Opt-in only; default table unchanged |

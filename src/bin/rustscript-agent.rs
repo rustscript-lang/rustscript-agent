@@ -79,6 +79,14 @@ const PATH_SOURCES: &[(&str, &str)] =
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = rustscript_agent::acp::run_stdio_relay_if_requested().await {
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     // The Linux pre-exec gate re-executes this packaged binary to hold a child
     // before any tool code exists. It is parsed before the public CLI so the
     // gate argument never becomes an admitted invocation.

@@ -20,6 +20,10 @@ use rustscript_agent::{
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = rustscript_agent::acp::run_stdio_relay_if_requested().await {
+        return result.map_err(Into::into);
+    }
     let address = env_value(
         "RUSTSCRIPT_AGENT_GATEWAY_ADDR",
         "PD_EDGE_AGENT_GATEWAY_ADDR",

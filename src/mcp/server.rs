@@ -254,6 +254,12 @@ pub struct RustScriptToolServer {
     /// Latched once the reader queue overflows. The protocol input is then
     /// unusable: no further byte may be forwarded, and new calls are refused.
     input: Arc<InputTermination>,
+    #[cfg(target_os = "linux")]
+    delegated_actions: Option<Arc<crate::service::acp_actions::DelegatedActions>>,
+    delegated_read: Option<(
+        super::executor::DelegatedReadAdmission,
+        Arc<tokio::sync::Semaphore>,
+    )>,
 }
 
 impl RustScriptToolServer {
@@ -315,7 +321,36 @@ impl RustScriptToolServer {
             in_flight: Arc::new(AtomicUsize::new(0)),
             cancelled_after_grace: Arc::new(AtomicUsize::new(0)),
             input,
+            delegated_read: None,
+            #[cfg(target_os = "linux")]
+            delegated_actions: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_delegated_read_admission(
+        mut self,
+        admission: super::executor::DelegatedReadAdmission,
+        slots: Arc<tokio::sync::Semaphore>,
+        actions: Option<Arc<crate::service::acp_actions::DelegatedActions>>,
+        reads: bool,
+    ) -> Result<Self, ToolServerError> {
+        let tools = Arc::make_mut(&mut self.tools);
+        if !reads {
+            tools.clear();
+        }
+        if let Some(actions) = &actions {
+            for descriptor in actions.descriptors() {
+                tools.push(catalog::tool_from_descriptor(descriptor).map_err(|error| {
+                    ToolServerError::CatalogUnavailable {
+                        message: truncate_diagnostic(&error.to_string()),
+                    }
+                })?);
+            }
+        }
+        self.delegated_actions = actions;
+        self.delegated_read = Some((admission, slots));
+        Ok(self)
     }
 
     /// Test-only: shorten the handler grace so a held worker can prove the
@@ -728,20 +763,62 @@ impl ServerHandler for RustScriptToolServer {
             return Err(executor_error_to_mcp_error(&error));
         }
         let tool_name = request.name.to_string();
+        if self.delegated_read.is_some() && !self.tools.iter().any(|tool| tool.name == tool_name) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "tool not offered for this turn",
+                None,
+            ));
+        }
         let arguments = request
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| Value::Object(JsonObject::new()));
         let request_token = context.ct.clone();
-        let request_cancellation = AdmissionCancellation::new(move || request_token.is_cancelled());
+        let (delegated, permit) = if let Some((binding, slots)) = &self.delegated_read {
+            let permit = Arc::clone(slots).try_acquire_owned().map_err(|_| {
+                rmcp::ErrorData::new(
+                    ErrorCode(-32011),
+                    "a delegated RSS tool is already running",
+                    None,
+                )
+            })?;
+            (Some(binding.clone()), Some(permit))
+        } else {
+            (None, None)
+        };
+        let live = delegated.as_ref().map(|binding| Arc::clone(&binding.live));
+        let input = Arc::clone(&self.input);
+        let request_cancellation = AdmissionCancellation::new(move || {
+            request_token.is_cancelled()
+                || input.is_terminated()
+                || live.as_ref().is_some_and(|live| !live())
+        });
+        #[cfg(target_os = "linux")]
+        let actions = self
+            .delegated_actions
+            .as_ref()
+            .filter(|actions| {
+                actions
+                    .descriptors()
+                    .iter()
+                    .any(|tool| tool.name == tool_name)
+            })
+            .cloned();
         let executor = Arc::clone(&self.executor);
         let blocking_id = call_id.clone();
         let mut task = tokio::task::spawn_blocking(move || {
-            executor.execute_tool_with_cancellation(
+            // The worker, not the response future, owns capacity until exit.
+            let _permit = permit;
+            #[cfg(target_os = "linux")]
+            if let Some(actions) = actions {
+                return Ok(actions.execute(&tool_name, &arguments, request_cancellation));
+            }
+            executor.execute_bound_tool(
                 Some(&blocking_id),
                 &tool_name,
                 &arguments,
                 Some(request_cancellation),
+                delegated.as_ref(),
             )
         });
 

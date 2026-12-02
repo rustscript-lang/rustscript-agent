@@ -13,6 +13,14 @@
 pub mod config;
 pub mod delegated_client;
 pub mod proxy;
+#[cfg(target_os = "linux")]
+mod read_forwarding;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use read_forwarding::run_stdio_relay_if_requested;
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[doc(hidden)]
+pub use read_forwarding::set_relay_executable_for_test;
 
 pub use config::{AcpConfigError, AcpProxyConfig};
 pub use delegated_client::{

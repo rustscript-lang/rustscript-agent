@@ -185,6 +185,7 @@ pub struct ProcessSnapshot {
 }
 
 struct OwnedProcess {
+    spawn_call: String,
     owner_key: String,
     generation: u64,
     handle: BoundedProcessHandle,
@@ -952,6 +953,7 @@ impl ProcessCapability {
             .records
             .values()
             .map(|owned| OwnedProcess {
+                spawn_call: owned.spawn_call.clone(),
                 owner_key: owned.owner_key.clone(),
                 generation: owned.generation,
                 handle: owned.handle.clone(),
@@ -1280,6 +1282,7 @@ impl ProcessCapability {
                     .take()
                 {
                     let SpawnConversion { id, closing } = reservation.convert(OwnedProcess {
+                        spawn_call: claims.call_id.clone(),
                         owner_key: claims.owner.key(),
                         generation: claims.generation,
                         handle: handle.clone(),
@@ -1339,6 +1342,7 @@ impl ProcessCapability {
         let write_handle = handle.clone();
         let pid = handle.pid();
         let SpawnConversion { id, closing } = reservation.convert(OwnedProcess {
+            spawn_call: claims.call_id.clone(),
             owner_key: claims.owner.key(),
             generation: claims.generation,
             handle: handle.clone(),
@@ -1950,6 +1954,7 @@ impl ProcessCapability {
             .records
             .values()
             .map(|owned| OwnedProcess {
+                spawn_call: owned.spawn_call.clone(),
                 owner_key: owned.owner_key.clone(),
                 generation: owned.generation,
                 handle: owned.handle.clone(),
@@ -2178,6 +2183,7 @@ impl ProcessCapability {
                         (
                             id.clone(),
                             OwnedProcess {
+                                spawn_call: owned.spawn_call.clone(),
                                 owner_key: owned.owner_key.clone(),
                                 generation: owned.generation,
                                 handle: owned.handle.clone(),
@@ -2378,12 +2384,68 @@ impl ProcessCapability {
             ));
         }
         Ok(OwnedProcess {
+            spawn_call: owned.spawn_call.clone(),
             owner_key: owned.owner_key.clone(),
             generation: owned.generation,
             handle: owned.handle.clone(),
             cancel: owned.cancel.clone(),
             background: owned.background,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn delegated_handle(
+        &self,
+        handle: &str,
+        calls: &std::collections::HashSet<String>,
+    ) -> bool {
+        self.inner
+            .table
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .records
+            .get(handle)
+            .is_some_and(|owned| calls.contains(&owned.spawn_call))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn close_delegated(
+        &self,
+        calls: &std::collections::HashSet<String>,
+        cutoff: Instant,
+    ) -> bool {
+        let records = self
+            .inner
+            .table
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .records
+            .iter()
+            .filter(|(_, owned)| calls.contains(&owned.spawn_call))
+            .map(|(id, owned)| (id.clone(), owned.handle.clone(), owned.cancel.clone()))
+            .collect::<Vec<_>>();
+        for (_, _, cancel) in &records {
+            cancel.cancel();
+        }
+        let mut clean = true;
+        for (id, process, _) in records {
+            let cutoff = process
+                .cleanup_cutoff()
+                .map_or(cutoff, |previous| previous.min(cutoff));
+            if matches!(process.shutdown_within(cutoff), Ok(Some(_)))
+                && !self.inner.cleanup_proof_withheld.load(Ordering::SeqCst)
+            {
+                self.inner
+                    .table
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .records
+                    .remove(&id);
+            } else {
+                clean = false;
+            }
+        }
+        clean
     }
 
     fn remove_and_terminate(&self, handle: &str) {
@@ -2395,6 +2457,7 @@ impl ProcessCapability {
             .records
             .get(handle)
             .map(|owned| OwnedProcess {
+                spawn_call: owned.spawn_call.clone(),
                 owner_key: owned.owner_key.clone(),
                 generation: owned.generation,
                 handle: owned.handle.clone(),

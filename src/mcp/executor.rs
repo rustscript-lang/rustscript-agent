@@ -33,11 +33,12 @@ use crate::capabilities::vm_io::{
     MAX_WRITE_BYTES,
 };
 use crate::capabilities::{
-    ArtifactCapability, ArtifactLimits, CallCancellationSource, CallCancellationState, CallReceipt,
-    CallTerminalDecision, CallTerminalRequest, CapabilityLifecycle, CapabilityOwner,
-    DurableStarted, DurableToolLifecycle, FilesystemCapability, FilesystemLimits, LifecycleClock,
-    LifecycleError, LifecycleLimits, ProcessCapability, ProcessCleanupProof, ProcessLimits,
-    ProcessTableLimits, PublishedTokenPolicy, SystemClock, UuidIssuer, positive_duration_ms,
+    ApprovalGate, ArtifactCapability, ArtifactLimits, CallCancellationSource,
+    CallCancellationState, CallReceipt, CallTerminalDecision, CallTerminalRequest,
+    CapabilityLifecycle, CapabilityOwner, CapabilityRisk, DurableStarted, DurableToolLifecycle,
+    FilesystemCapability, FilesystemLimits, LifecycleClock, LifecycleError, LifecycleLimits,
+    PrepareMetadata, ProcessCapability, ProcessCleanupProof, ProcessLimits, ProcessTableLimits,
+    PublishedTokenPolicy, SystemClock, UuidIssuer, positive_duration_ms,
 };
 use crate::config::{
     DEFAULT_TOOL_OUTPUT_BYTES, FileToolConfig, MAX_TOOL_OUTPUT_BYTES, ProcessToolConfig,
@@ -876,7 +877,7 @@ struct ShutdownCore {
     shutdown_flag: Arc<ExecutorShutdownFlag>,
     admission: Mutex<AdmissionState>,
     calls: Arc<CallRegistry>,
-    processes: Arc<ProcessCapability>,
+    processes: Option<Arc<ProcessCapability>>,
     /// The settlement owner retried by shutdown for retained calls.
     lifecycle: Arc<CapabilityLifecycle>,
     cleanup_timeout: Duration,
@@ -938,7 +939,9 @@ impl ShutdownCore {
         // closing reaper, an interrupted stdin writer, a token settlement and a
         // spawn converted while closing all share this same deadline instead of
         // starting a fresh ordinary grace after the lock or after cancel_all.
-        self.processes.begin_shutdown_with(cutoff);
+        if let Some(processes) = &self.processes {
+            processes.begin_shutdown_with(cutoff);
+        }
         let Some(_teardown) = lock_until(&self.teardown, cutoff) else {
             let proof = ProcessCleanupProof::TimedOut {
                 // A contender that could not acquire the teardown gate still
@@ -964,19 +967,24 @@ impl ShutdownCore {
             admission.pre_admission_cancels.clear();
         }
         self.calls.cancel_all();
-        let process_proof = if self
-            .cleanup_proof
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .is_some_and(ProcessCleanupProof::is_clean)
-            && self.processes.table_len() == 0
-            && self.processes.active_stdin_workers() == 0
-        {
-            ProcessCleanupProof::Clean
-        } else {
-            self.processes.shutdown_all_within(cutoff)
-        };
+        let process_proof =
+            self.processes
+                .as_ref()
+                .map_or(ProcessCleanupProof::Clean, |processes| {
+                    if self
+                        .cleanup_proof
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_ref()
+                        .is_some_and(ProcessCleanupProof::is_clean)
+                        && processes.table_len() == 0
+                        && processes.active_stdin_workers() == 0
+                    {
+                        ProcessCleanupProof::Clean
+                    } else {
+                        processes.shutdown_all_within(cutoff)
+                    }
+                });
         let proof = self.finish_with_retained_settlements(process_proof);
         self.record_proof(proof)
     }
@@ -1094,7 +1102,9 @@ impl ShutdownCore {
     }
 
     fn retained_records(&self) -> usize {
-        self.processes.table_len() + self.processes.active_stdin_workers()
+        self.processes
+            .as_ref()
+            .map_or(0, |p| p.table_len() + p.active_stdin_workers())
     }
 
     /// Last typed teardown outcome, if a teardown already ran.
@@ -1244,7 +1254,6 @@ pub struct McpToolExecutor {
     #[cfg(any(test, feature = "workspace-io-fault"))]
     durable: Arc<InMemoryDurableLifecycle>,
     calls: Arc<CallRegistry>,
-    processes: Arc<ProcessCapability>,
     clock: Arc<dyn LifecycleClock>,
     deadline_ms: u64,
     max_tool_calls: u64,
@@ -1258,11 +1267,40 @@ pub struct McpToolExecutor {
     watchdog: Mutex<Option<IdleWatchdog>>,
 }
 
+// This authority is minted by AgentService from a retained run, not MCP input.
+pub(crate) struct DelegatedReadAuthority {
+    pub(crate) grant: Arc<crate::auth::host::workspace::WorkspaceGrant>,
+    pub(crate) owner: CapabilityOwner,
+    pub(crate) registry: ToolRegistrySnapshot,
+}
+
+struct DelegatedReadGate;
+
+impl ApprovalGate for DelegatedReadGate {
+    fn authorize(&self, metadata: &PrepareMetadata) -> Result<CapabilityRisk, LifecycleError> {
+        if metadata.risk_class == CapabilityRisk::Read
+            && ToolProfile::ReadOnly.admits_name(&metadata.tool_name)
+        {
+            Ok(CapabilityRisk::Read)
+        } else {
+            Err(LifecycleError::ApprovalDenied {
+                reason: "only delegated reads are allowed".into(),
+            })
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DelegatedReadAdmission {
+    pub(crate) live: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub(crate) parent: Arc<CapabilityLifecycle>,
+}
+
 impl McpToolExecutor {
     /// Validates the workspace and constructs the shared registry, dispatch
     /// program, lifecycle, and capability hosts for one server lifetime.
     pub fn new(config: McpToolExecutorConfig) -> Result<Self, McpToolExecutorError> {
-        Self::new_with_optional_workspace_hook(config, None)
+        Self::build(config, None, None)
     }
 
     /// Test seam for the workspace-adoption race: `workspace_hook` runs after
@@ -1273,19 +1311,35 @@ impl McpToolExecutor {
         config: McpToolExecutorConfig,
         workspace_hook: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, McpToolExecutorError> {
-        Self::new_with_optional_workspace_hook(config, Some(workspace_hook))
+        Self::build(config, Some(workspace_hook), None)
     }
 
-    fn new_with_optional_workspace_hook(
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new_for_delegated_reads(
+        config: McpToolExecutorConfig,
+        authority: DelegatedReadAuthority,
+    ) -> Result<Self, McpToolExecutorError> {
+        debug_assert_eq!(config.profile, ToolProfile::ReadOnly);
+        Self::build(config, None, Some(authority))
+    }
+
+    fn build(
         config: McpToolExecutorConfig,
         workspace_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+        delegated: Option<DelegatedReadAuthority>,
     ) -> Result<Self, McpToolExecutorError> {
-        let workspace = validate_workspace(&config.workspace_root)?;
+        let workspace = match &delegated {
+            Some(binding) => PathBuf::from(binding.grant.held().canonical_path()),
+            None => validate_workspace(&config.workspace_root)?,
+        };
         validate_config_numbers(&config)?;
 
-        let registry = shared_registry_snapshot()
-            .map_err(|message| McpToolExecutorError::RegistryUnavailable { message })?
-            .clone();
+        let registry = match &delegated {
+            Some(binding) => binding.registry.clone(),
+            None => shared_registry_snapshot()
+                .map_err(|message| McpToolExecutorError::RegistryUnavailable { message })?
+                .clone(),
+        };
         let runner = shared_dispatch_runner()
             .map_err(|message| McpToolExecutorError::DispatchUnavailable { message })?
             .clone();
@@ -1310,11 +1364,15 @@ impl McpToolExecutor {
                     message: bounded(&message, MAX_ERROR_BYTES),
                 })?;
 
-        let owner =
-            CapabilityOwner::new(MCP_PROFILE_LABEL, config.session_id.clone(), MCP_RUN_LABEL)
-                .map_err(|message| McpToolExecutorError::InvalidConfig {
-                    message: bounded(&message, MAX_ERROR_BYTES),
-                })?;
+        let owner = match &delegated {
+            Some(binding) => binding.owner.clone(),
+            None => {
+                CapabilityOwner::new(MCP_PROFILE_LABEL, config.session_id.clone(), MCP_RUN_LABEL)
+                    .map_err(|message| McpToolExecutorError::InvalidConfig {
+                        message: bounded(&message, MAX_ERROR_BYTES),
+                    })?
+            }
+        };
         let clock: Arc<dyn LifecycleClock> = Arc::new(SystemClock);
         let calls = Arc::new(CallRegistry::new());
         let shutdown_flag = Arc::new(ExecutorShutdownFlag(AtomicBool::new(false)));
@@ -1334,7 +1392,11 @@ impl McpToolExecutor {
             .clock(Arc::clone(&clock))
             .tokens(Arc::new(UuidIssuer))
             .durable(Arc::clone(&durable) as Arc<dyn DurableToolLifecycle>)
-            .approval(Arc::new(crate::capabilities::AllowAllApproval))
+            .approval(if delegated.is_some() {
+                Arc::new(DelegatedReadGate) as Arc<dyn ApprovalGate>
+            } else {
+                Arc::new(crate::capabilities::AllowAllApproval)
+            })
             .cancellation(
                 Arc::clone(&shutdown_flag) as Arc<dyn crate::capabilities::CancellationFlag>
             )
@@ -1359,32 +1421,45 @@ impl McpToolExecutor {
         // filesystem and process adopt this descriptor; neither reopens the
         // workspace pathname, so a replacement between the two construction
         // steps cannot split their identities.
-        let workspace_root = Arc::new(
-            ConfinedFsRoot::with_limits(
-                &workspace,
-                ConfinedFsLimits {
-                    max_read_bytes: MAX_READ_BYTES,
-                    max_write_bytes: file_config.max_write_bytes.min(MAX_WRITE_BYTES),
-                    max_entries: MAX_ENUM_ENTRIES,
-                    max_entry_name_bytes: MAX_COMPONENT_BYTES,
-                    max_temp_attempts: 32,
-                },
-            )
-            .map_err(|error| McpToolExecutorError::CapabilityUnavailable {
-                code: "workspace_denied".to_string(),
-                message: bounded(&error.to_string(), MAX_ERROR_BYTES),
-            })?,
-        );
-        let filesystem = FilesystemCapability::new_with_root(
-            lifecycle.as_ref().clone(),
-            owner.clone(),
-            FilesystemLimits {
-                max_read_bytes: file_config.max_read_bytes,
-                max_write_bytes: file_config.max_write_bytes,
-                max_list_entries: file_config.max_search_files.max(1),
-            },
-            &workspace_root,
-        )
+        let workspace_root = if delegated.is_some() {
+            None
+        } else {
+            Some(Arc::new(
+                ConfinedFsRoot::with_limits(
+                    &workspace,
+                    ConfinedFsLimits {
+                        max_read_bytes: MAX_READ_BYTES,
+                        max_write_bytes: file_config.max_write_bytes.min(MAX_WRITE_BYTES),
+                        max_entries: MAX_ENUM_ENTRIES,
+                        max_entry_name_bytes: MAX_COMPONENT_BYTES,
+                        max_temp_attempts: 32,
+                    },
+                )
+                .map_err(|error| McpToolExecutorError::CapabilityUnavailable {
+                    code: "workspace_denied".to_string(),
+                    message: bounded(&error.to_string(), MAX_ERROR_BYTES),
+                })?,
+            ))
+        };
+        let file_limits = FilesystemLimits {
+            max_read_bytes: file_config.max_read_bytes,
+            max_write_bytes: file_config.max_write_bytes,
+            max_list_entries: file_config.max_search_files.max(1),
+        };
+        let filesystem = match &delegated {
+            Some(binding) => FilesystemCapability::new_adopted(
+                lifecycle.as_ref().clone(),
+                owner.clone(),
+                file_limits,
+                Arc::clone(&binding.grant),
+            ),
+            None => FilesystemCapability::new_with_root(
+                lifecycle.as_ref().clone(),
+                owner.clone(),
+                file_limits,
+                workspace_root.as_ref().expect("standalone workspace"),
+            ),
+        }
         .map_err(|error| McpToolExecutorError::CapabilityUnavailable {
             code: error.code().to_string(),
             message: bounded(error.message(), MAX_ERROR_BYTES),
@@ -1392,37 +1467,45 @@ impl McpToolExecutor {
         if let Some(hook) = &workspace_hook {
             hook();
         }
-        let processes = Arc::new(
-            ProcessCapability::new_with_table_limits_and_root(
-                lifecycle.as_ref().clone(),
-                owner.clone(),
-                ProcessLimits {
-                    timeout_ms: u64::try_from(process_config.max_timeout.as_millis())
-                        .unwrap_or(u64::MAX),
-                    stdout_limit: process_config.max_stream_bytes,
-                    stderr_limit: process_config.max_stream_bytes,
-                    total_limit: process_config.max_stream_bytes,
-                    stdin_limit: process_config.max_stdin_bytes,
-                    log_limit: process_config.max_output_bytes.max(1),
-                    close_after_initial: false,
-                },
-                ProcessTableLimits::new(
-                    process_config.max_processes,
-                    process_config.max_processes_per_owner,
-                    process_config.cleanup_timeout,
+        let processes = if let Some(workspace_root) = &workspace_root {
+            Some(Arc::new(
+                ProcessCapability::new_with_table_limits_and_root(
+                    lifecycle.as_ref().clone(),
+                    owner.clone(),
+                    ProcessLimits {
+                        timeout_ms: u64::try_from(process_config.max_timeout.as_millis())
+                            .unwrap_or(u64::MAX),
+                        stdout_limit: process_config.max_stream_bytes,
+                        stderr_limit: process_config.max_stream_bytes,
+                        total_limit: process_config.max_stream_bytes,
+                        stdin_limit: process_config.max_stdin_bytes,
+                        log_limit: process_config.max_output_bytes.max(1),
+                        close_after_initial: false,
+                    },
+                    ProcessTableLimits::new(
+                        process_config.max_processes,
+                        process_config.max_processes_per_owner,
+                        process_config.cleanup_timeout,
+                    )
+                    .map_err(|error| {
+                        McpToolExecutorError::CapabilityUnavailable {
+                            code: error.code().to_string(),
+                            message: bounded(error.message(), MAX_ERROR_BYTES),
+                        }
+                    })?,
+                    workspace_root,
                 )
                 .map_err(|error| McpToolExecutorError::CapabilityUnavailable {
                     code: error.code().to_string(),
                     message: bounded(error.message(), MAX_ERROR_BYTES),
                 })?,
-                &workspace_root,
-            )
-            .map_err(|error| McpToolExecutorError::CapabilityUnavailable {
-                code: error.code().to_string(),
-                message: bounded(error.message(), MAX_ERROR_BYTES),
-            })?,
-        );
-        if config.exec_gate {
+            ))
+        } else {
+            None
+        };
+        if config.exec_gate
+            && let Some(processes) = &processes
+        {
             // The packaged `tools serve` process ends in `std::process::exit`,
             // so every process tool spawns through the pre-exec gate that
             // cannot run tool code before its pid is in the spawn registry.
@@ -1446,7 +1529,8 @@ impl McpToolExecutor {
             lifecycle: Some(Arc::clone(&lifecycle)),
             capability_owner: Some(owner.clone()),
             filesystem: Some(Arc::new(filesystem)),
-            processes: Some(Arc::clone(&processes)),
+            // The delegated runner never receives a process host.
+            processes: processes.clone(),
             artifacts: Some(Arc::new(artifacts)),
             ..AgentHostBridges::default()
         };
@@ -1457,7 +1541,7 @@ impl McpToolExecutor {
             shutdown_flag,
             admission: Mutex::new(AdmissionState::default()),
             calls: Arc::clone(&calls),
-            processes: Arc::clone(&processes),
+            processes: processes.clone(),
             lifecycle: Arc::clone(&lifecycle),
             cleanup_timeout: config.process_cleanup_timeout,
             cleanup_proof: Mutex::new(None),
@@ -1494,7 +1578,6 @@ impl McpToolExecutor {
             #[cfg(any(test, feature = "workspace-io-fault"))]
             durable,
             calls,
-            processes,
             clock,
             deadline_ms,
             max_tool_calls: config.max_tool_calls,
@@ -1657,14 +1740,17 @@ impl McpToolExecutor {
 
     /// Live process records currently retained by the shared process table.
     pub fn process_table_len(&self) -> usize {
-        self.processes.table_len()
+        self.core
+            .processes
+            .as_ref()
+            .map_or(0, |processes| processes.table_len())
     }
 
     /// Test-only: absolute cleanup cutoff visible to the process capability.
     #[cfg(any(test, feature = "workspace-io-fault"))]
     #[doc(hidden)]
     pub fn process_cleanup_cutoff_for_test(&self) -> Option<Instant> {
-        self.processes.cleanup_cutoff_for_test()
+        self.processes_for_test().cleanup_cutoff_for_test()
     }
 
     /// Test-only: absolute teardown cutoff fixed by the first shutdown.
@@ -1682,7 +1768,8 @@ impl McpToolExecutor {
     #[cfg(any(test, feature = "workspace-io-fault"))]
     #[doc(hidden)]
     pub fn pending_initial_stdin_writers_for_test(&self) -> usize {
-        self.processes.pending_initial_stdin_writers_for_test()
+        self.processes_for_test()
+            .pending_initial_stdin_writers_for_test()
     }
 
     /// Open native execution tokens (settlement diagnostic).
@@ -1803,14 +1890,14 @@ impl McpToolExecutor {
     #[cfg(any(test, feature = "workspace-io-fault"))]
     #[doc(hidden)]
     pub fn withhold_process_cleanup_proof_for_test(&self) {
-        self.processes.withhold_cleanup_proof_for_test();
+        self.processes_for_test().withhold_cleanup_proof_for_test();
     }
 
     /// Test-only: allow the process cleanup proof again for a retry.
     #[cfg(any(test, feature = "workspace-io-fault"))]
     #[doc(hidden)]
     pub fn allow_process_cleanup_proof_for_test(&self) {
-        self.processes.allow_cleanup_proof_for_test();
+        self.processes_for_test().allow_cleanup_proof_for_test();
     }
 
     /// Test-only: the shared filesystem capability owned by this executor.
@@ -1943,7 +2030,10 @@ impl McpToolExecutor {
     #[cfg(any(test, feature = "workspace-io-fault"))]
     #[doc(hidden)]
     pub fn processes_for_test(&self) -> &Arc<ProcessCapability> {
-        &self.processes
+        self.core
+            .processes
+            .as_ref()
+            .expect("standalone test executor")
     }
 
     /// Test-only: the absolute cutoff that the interrupted stdin worker of
@@ -1951,7 +2041,8 @@ impl McpToolExecutor {
     #[cfg(any(test, feature = "workspace-io-fault"))]
     #[doc(hidden)]
     pub fn stdin_worker_cutoff_for_test(&self, handle: &str) -> Option<Instant> {
-        self.processes.stdin_close_cutoff_for_test(handle)
+        self.processes_for_test()
+            .stdin_close_cutoff_for_test(handle)
     }
 
     /// Test-only: hold the teardown mutex to measure lock acquisition against
@@ -1993,6 +2084,17 @@ impl McpToolExecutor {
         tool_name: &str,
         arguments: &Value,
         request_cancellation: Option<AdmissionCancellation>,
+    ) -> Result<ToolResult, McpToolExecutorError> {
+        self.execute_bound_tool(call_id, tool_name, arguments, request_cancellation, None)
+    }
+
+    pub(crate) fn execute_bound_tool(
+        &self,
+        call_id: Option<&str>,
+        tool_name: &str,
+        arguments: &Value,
+        request_cancellation: Option<AdmissionCancellation>,
+        delegated: Option<&DelegatedReadAdmission>,
     ) -> Result<ToolResult, McpToolExecutorError> {
         if self.is_closed() {
             return Err(McpToolExecutorError::Closed);
@@ -2039,6 +2141,20 @@ impl McpToolExecutor {
             settled: false,
             retained: 0,
         };
+        if let Some(delegated) = delegated {
+            if !(delegated.live)() {
+                return Err(McpToolExecutorError::Closed);
+            }
+            #[cfg(target_os = "linux")]
+            delegated.parent.charge_delegated_read().map_err(|error| {
+                McpToolExecutorError::CapabilityUnavailable {
+                    code: error.code().to_string(),
+                    message: error.message().to_string(),
+                }
+            })?;
+            #[cfg(not(target_os = "linux"))]
+            return Err(McpToolExecutorError::Closed);
+        }
         let input = json!({
             "call": {
                 "id": admitted.call_id,

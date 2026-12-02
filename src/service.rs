@@ -59,6 +59,8 @@ use crate::config::{
     validate_request_hash, validate_visible_name,
 };
 use crate::config_file::CompactionSettings;
+#[cfg(target_os = "linux")]
+pub(crate) mod acp_actions;
 pub mod acp_session_pins;
 mod managed_branches;
 mod managed_checkpoints;
@@ -1835,6 +1837,81 @@ impl acp_session_pins::AcpApprovalGateway for AgentService {
             }),
             cancellation: handle.cancel.clone(),
             deadline_ms,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn delegated_read_tools(
+        &self,
+        scope: &acp_session_pins::AcpDelegationScope,
+        deadline: tokio::time::Instant,
+        forward_reads: bool,
+        forward_actions: bool,
+    ) -> Option<acp_session_pins::DelegatedReadTools> {
+        use crate::mcp::{
+            ToolProfile,
+            executor::{DelegatedReadAuthority, McpToolExecutorConfig},
+        };
+        let handle = self.handle(&scope.run_id)?;
+        let context = self.run_context(&scope.run_id)?;
+        if handle.is_terminal()
+            || handle.cancel.requested().is_some()
+            || context.parent_run_id.is_some()
+            || context.session_id != scope.session_id
+            || self.inner.config.managed_workspace.is_some()
+        {
+            return None;
+        }
+        let workspace = handle.workspace_authority.as_ref()?;
+        workspace.check().ok()?;
+        let host = self.capability_host_state(&scope.run_id, &handle).ok()??;
+        let registry = self.run_registry_snapshot(&scope.run_id)?;
+        if context.metadata["registry_identity"].as_str() != Some(registry.identity()) {
+            return None;
+        }
+        let budget = usize::try_from(context.limits["max_tool_output_bytes"].as_u64()?).ok()?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.as_millis() == 0
+            || budget < crate::mcp::executor::MIN_READ_ONLY_TOOL_OUTPUT_BYTES
+        {
+            return None;
+        }
+        let config = McpToolExecutorConfig::new(workspace.canonical_path())
+            .with_profile(ToolProfile::ReadOnly)
+            .with_max_tool_calls(context.limits["max_tool_calls"].as_u64()?)
+            .with_max_output_bytes(budget)
+            .with_server_lifetime(remaining)
+            .with_call_timeout(remaining);
+        let reads = forward_reads && context.metadata["approval_settings"]["read"] == "allow";
+        let actions = forward_actions
+            .then(|| {
+                acp_actions::DelegatedActions::new(
+                    self.clone(),
+                    scope.clone(),
+                    context,
+                    registry.clone(),
+                    Arc::clone(&host),
+                    deadline.into_std(),
+                )
+            })
+            .flatten()
+            .map(Arc::new);
+        if !reads && actions.is_none() {
+            return None;
+        }
+        // The RSS loop has already counted the outer delegation. Reserve its
+        // share in the native quota too, before a nested read can use it.
+        host.lifecycle.charge_delegated_read().ok()?;
+        Some(acp_session_pins::DelegatedReadTools {
+            config,
+            authority: DelegatedReadAuthority {
+                grant: workspace.grant(),
+                owner: host.capability_owner.clone(),
+                registry,
+            },
+            parent: Arc::clone(&host.lifecycle),
+            reads,
+            actions,
         })
     }
 
@@ -7473,14 +7550,23 @@ impl AgentService {
                 metadata: JsonValue::Null,
                 ordinal: None,
             };
-            let mut context_messages = store
+            let stored_history = store
                 .sessions
                 .get(&session_id)
-                .map(|session| session.messages.clone())
-                .unwrap_or_default();
-            if let Some(origin) = restored {
-                context_messages = origin.messages.clone();
-            }
+                .map_or(&[][..], |session| session.messages.as_slice());
+            // Revalidate the live store history, not the provider projection or
+            // the frozen history used to seed a restored session.
+            let prepared_history_ids: Vec<_> = stored_history
+                .iter()
+                .map(|message| message.id.clone())
+                .collect();
+            let provider_history =
+                restored.map_or(stored_history, |origin| origin.messages.as_slice());
+            let mut context_messages: Vec<_> = provider_history
+                .iter()
+                .filter(|message| !is_acp_action(message))
+                .cloned()
+                .collect();
             context_messages.push(context_message.clone());
             let context_input = ContextAdmissionInput {
                 run_id: run_id.clone(),
@@ -8094,26 +8180,23 @@ impl AgentService {
                 let (
                     cur_exists,
                     cur_view,
-                    cur_messages_len,
-                    cur_message_ids,
+                    cur_history_matches,
                     cur_parent_ok,
                     cur_maintenance,
                     cur_idem,
                     cur_run_exists,
                 ) = {
                     let store = self.inner.store.read();
-                    let cur_exists = store.sessions.contains_key(&session_id);
-                    let cur_view = store.sessions.get(&session_id).map(|s| s.view.clone());
-                    let (cur_len, cur_ids) = store
-                        .sessions
-                        .get(&session_id)
-                        .map(|s| {
-                            (
-                                s.messages.len(),
-                                s.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
-                            )
-                        })
-                        .unwrap_or_default();
+                    let cur_session = store.sessions.get(&session_id);
+                    let cur_exists = cur_session.is_some();
+                    let cur_view = cur_session.map(|session| session.view.clone());
+                    let cur_history_matches = cur_session.is_some_and(|session| {
+                        session
+                            .messages
+                            .iter()
+                            .map(|message| &message.id)
+                            .eq(prepared_history_ids.iter())
+                    });
                     let cur_parent_ok = match request.parent_run_id.as_deref() {
                         None => true,
                         Some(parent) => store.runs.contains_key(parent),
@@ -8128,8 +8211,7 @@ impl AgentService {
                     (
                         cur_exists,
                         cur_view,
-                        cur_len,
-                        cur_ids,
+                        cur_history_matches,
                         cur_parent_ok,
                         cur_maintenance,
                         cur_idem,
@@ -8188,17 +8270,7 @@ impl AgentService {
                         {
                             continue;
                         }
-                        let prepared_base_len = context_input.messages.len().saturating_sub(1);
-                        if cur_messages_len != prepared_base_len {
-                            continue;
-                        }
-                        let base_match = context_input
-                            .messages
-                            .iter()
-                            .take(prepared_base_len)
-                            .enumerate()
-                            .all(|(i, m)| cur_message_ids.get(i).is_some_and(|id| id == &m.id));
-                        if !base_match {
+                        if !cur_history_matches {
                             continue;
                         }
                     }
@@ -11031,6 +11103,18 @@ fn load_durable_context_snapshot(
             let role = row[3]
                 .as_str()
                 .ok_or_else(|| "compaction message role is invalid".to_string())?;
+            after_ordinal = ordinal;
+            // Both compaction.context and subsequent message.list pages use
+            // storage_message_select_sql: metadata_json precedes run_id.
+            const MESSAGE_METADATA_COLUMN: usize = 10;
+            if role == "tool"
+                && row[MESSAGE_METADATA_COLUMN]
+                    .as_str()
+                    .and_then(|raw| serde_json::from_str::<JsonValue>(raw).ok())
+                    .is_some_and(|metadata| metadata["acp_action"] == true)
+            {
+                continue;
+            }
             let content_json = row[4]
                 .as_str()
                 .ok_or_else(|| "compaction message content is invalid".to_string())?;
@@ -11069,7 +11153,6 @@ fn load_durable_context_snapshot(
                 ));
             }
             history.push(message);
-            after_ordinal = ordinal;
         }
         if page_len < 128 {
             break;
@@ -11745,7 +11828,7 @@ impl DurableToolLifecycle for ServiceDurableLifecycle {
             .ok_or(LifecycleError::MissingParent)?;
         let mut found = None;
         for message in &session.messages {
-            if message.role != "assistant" || message.run_id.as_deref() != Some(run_id) {
+            if !is_tool_parent(message) || message.run_id.as_deref() != Some(run_id) {
                 continue;
             }
             for block in decode_message_blocks(&message.content) {
@@ -11880,7 +11963,7 @@ impl DurableToolLifecycle for ServiceDurableLifecycle {
                 .messages
                 .iter()
                 .filter(|message| {
-                    message.role == "assistant"
+                    is_tool_parent(message)
                         && message.run_id.as_deref() == Some(self.run_id.as_str())
                 })
                 .flat_map(|message| decode_message_blocks(&message.content))
@@ -12093,7 +12176,7 @@ impl DurableEventCommitter for ServiceEventCommitter {
         if run_is_terminal(&run.status) {
             return Err(EventCommitError::Terminal);
         }
-        match lookup_tool_call_parent(&store, &run.session_id, tool_call_id) {
+        match lookup_run_tool_parent(&store, run, tool_call_id) {
             Some((parent_id, stored_name)) if stored_name == name => Ok((parent_id, stored_name)),
             _ => Err(EventCommitError::MissingParent),
         }
@@ -12167,7 +12250,7 @@ impl DurableEventCommitter for ServiceEventCommitter {
             }
             let session_id = run.session_id.clone();
             let (parent_message_id, tool_name) = if attach_message {
-                match lookup_tool_call_parent(&store, &session_id, &tool_call_id) {
+                match lookup_run_tool_parent(&store, run, &tool_call_id) {
                     Some(pair) => pair,
                     None => return Err(EventCommitError::MissingParent),
                 }
@@ -12210,6 +12293,18 @@ impl DurableEventCommitter for ServiceEventCommitter {
             if !event_id.is_empty() {
                 event.event_id = event_id.clone();
             }
+            let private_action = store.sessions.get(&session_id).is_some_and(|session| {
+                session
+                    .messages
+                    .iter()
+                    .any(|message| message.id == parent_message_id && is_acp_action(message))
+            });
+            let role = if private_action { "tool" } else { "user" };
+            let metadata = if private_action {
+                json!({"acp_action":true})
+            } else {
+                JsonValue::Null
+            };
             let ordinal = if attach_message {
                 store.sessions.get(&session_id).map(next_message_ordinal)
             } else {
@@ -12219,7 +12314,7 @@ impl DurableEventCommitter for ServiceEventCommitter {
                 Some(SessionMessage {
                     id: message_id.clone(),
                     session_id: session_id.clone(),
-                    role: "user".to_string(),
+                    role: role.to_string(),
                     content: content.clone().unwrap_or(JsonValue::Array(Vec::new())),
                     created_at: event.timestamp,
                     run_id: Some(self.run_id.clone()),
@@ -12236,7 +12331,7 @@ impl DurableEventCommitter for ServiceEventCommitter {
                         Some(parent_message_id.clone())
                     },
                     token_estimate: None,
-                    metadata: JsonValue::Null,
+                    metadata: metadata.clone(),
                     ordinal,
                 })
             } else {
@@ -12254,7 +12349,7 @@ impl DurableEventCommitter for ServiceEventCommitter {
                     "now_ms": event.timestamp,
                     "max_events": self.max_events_per_run,
                     "message_id": message_id,
-                    "role": "user",
+                    "role": role,
                     "content_json": serde_json::to_string(
                         content.as_ref().unwrap_or(&JsonValue::Array(Vec::new()))
                     )
@@ -12263,7 +12358,7 @@ impl DurableEventCommitter for ServiceEventCommitter {
                     "tool_call_id": tool_call_id,
                     "parent_message_id": parent_message_id,
                     "token_estimate": 0,
-                    "metadata_json": "{}",
+                    "metadata_json": if private_action { metadata.to_string() } else { "{}".into() },
                     "finish_reason": "",
                     "seq": event.seq,
                     "ordinal": ordinal.unwrap_or(0),
@@ -12463,6 +12558,52 @@ impl DurableEventCommitter for ServiceEventCommitter {
             }
         }
     }
+}
+
+fn is_acp_action(message: &SessionMessage) -> bool {
+    message.role == "tool" && message.metadata["acp_action"] == true
+}
+
+fn is_tool_parent(message: &SessionMessage) -> bool {
+    message.role == "assistant" || is_acp_action(message)
+}
+
+fn lookup_run_tool_parent(
+    store: &GatewayStore,
+    run: &RunRecord,
+    call_id: &str,
+) -> Option<(String, String)> {
+    let session = store.sessions.get(&run.session_id)?;
+    let mut parents = session
+        .messages
+        .iter()
+        .filter(|message| {
+            is_tool_parent(message) && message.run_id.as_deref() == Some(run.run_id.as_str())
+        })
+        .flat_map(|message| {
+            decode_message_blocks(&message.content)
+                .into_iter()
+                .map(move |block| (message, block))
+        })
+        .filter(|(_, block)| {
+            block.block_type == "tool_call" && block.tool_call_id.as_deref() == Some(call_id)
+        });
+    let (message, block) = parents.next()?;
+    let name = block.name?;
+    if parents.next().is_some() {
+        return None;
+    }
+    if is_acp_action(message)
+        && !run.events.iter().any(|event| {
+            event.event == "tool.requested"
+                && event.data["tool_call_id"] == call_id
+                && event.data["name"] == name
+                && event.data["outer_tool_call_id"].as_str().is_some()
+        })
+    {
+        return None;
+    }
+    Some((message.id.clone(), name))
 }
 
 fn lookup_tool_call_parent(

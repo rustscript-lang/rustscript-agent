@@ -864,7 +864,11 @@ fn spawn_harness_child(
             "workspace_home": fixture.home.to_string_lossy(),
             "ready_path": ready_path.to_string_lossy(),
             "runs": run_specs,
-            "run_timeout_ms": RUN_BUDGET.as_millis() as u64,
+            "run_timeout_ms": if fixture.root.join("publication-deadline").exists() {
+                75_000
+            } else {
+                RUN_BUDGET.as_millis() as u64
+            },
             "hold_before_ready_ms": hold_before_ready_ms,
         })
         .to_string(),
@@ -1691,6 +1695,10 @@ async fn gateway_harness_child_entry() {
     let spec: Value =
         serde_json::from_str(&fs::read_to_string(&spec_path).expect("read child Gateway spec"))
             .expect("parse child Gateway spec");
+    #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+    rustscript_agent::acp::set_relay_executable_for_test(PathBuf::from(env!(
+        "CARGO_BIN_EXE_rustscript-agent"
+    )));
     let token = std::env::var(TOKEN_ENV).expect("child synthetic bearer");
     let db_path = spec["db_path"].as_str().expect("child db path");
     let workspace_home = spec["workspace_home"].as_str().expect("child home");
@@ -1775,6 +1783,24 @@ async fn gateway_harness_child_entry() {
         .set_provider_profile(ProviderProfile::builtin("local-agent").expect("local-agent profile"))
         .expect("install the local-agent provider profile");
 
+    #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+    if loaded_config.as_ref().is_some_and(|loaded| {
+        loaded
+            .acp_harnesses
+            .iter()
+            .any(|harness| harness.forward_rss_tools || harness.forward_rss_actions)
+    }) {
+        use rustscript_agent::mcp::{
+            ToolProfile,
+            executor::{McpToolExecutor, McpToolExecutorConfig},
+        };
+        // The cold MCP guest compile can take longer than the race budget.
+        // Warm its real dispatch cache before admitting the timed run.
+        let config = McpToolExecutorConfig::new(std::env::current_dir().unwrap())
+            .with_profile(ToolProfile::ReadOnly);
+        drop(McpToolExecutor::new(config).expect("warm the MCP dispatch cache"));
+    }
+
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("bind real loopback Gateway listener");
@@ -1790,7 +1816,13 @@ async fn gateway_harness_child_entry() {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let control_state = state.clone();
+    #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+    let control_root = workspace_home.parent().unwrap().to_path_buf();
+    #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+    let runtime = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
+        #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+        let _runtime = runtime.enter();
         let mut line = String::new();
         loop {
             line.clear();
@@ -1807,6 +1839,22 @@ async fn gateway_harness_child_entry() {
                     }
                     if let Some(key) = command.strip_prefix("install-provider ") {
                         install_fixture_provider(&control_state, &runs_spec, key.trim());
+                    }
+                    #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+                    if command == "observe-acp-quota" {
+                        let policy = control_state.service().acp_delegation().unwrap();
+                        acknowledge_control(json!({
+                            "fixture": "acp-quota",
+                            "available": policy.available_processes(),
+                        }));
+                    }
+                    #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+                    if let Some(run) = command.strip_prefix("arm-publication ") {
+                        arm_publication_race(&control_state, run, &control_root);
+                    }
+                    #[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+                    if let Some(run) = command.strip_prefix("revoke-workspace ") {
+                        assert!(control_state.service().revoke_run_workspace_authority(run));
                     }
                 }
                 Err(_) => {
@@ -1847,6 +1895,50 @@ async fn gateway_harness_child_entry() {
         }
     }
     drop(state);
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+fn arm_publication_race(state: &AgentGatewayState, run: &str, root: &Path) {
+    let bridges = state
+        .service()
+        .capability_host_bridges(run)
+        .unwrap()
+        .unwrap();
+    let lifecycle = bridges.lifecycle.unwrap();
+    let seen = lifecycle.arm_delegated_cancel_gate_for_test();
+    let cancel_seen = root.join("publication-cancel-seen");
+    tokio::runtime::Handle::current().spawn(async move {
+        if tokio::time::timeout(Duration::from_secs(95), seen)
+            .await
+            .is_ok_and(|seen| seen.is_ok())
+        {
+            fs::write(cancel_seen, []).unwrap();
+        }
+    });
+    let entered = root.join("publication-entered");
+    let release = root.join("publication-release");
+    let first = std::sync::atomic::AtomicBool::new(true);
+    lifecycle.inject_publisher_copy_observer_for_test(std::sync::Arc::new(move || {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            fs::write(&entered, []).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while !release.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "publication gate was not released"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }));
+    let spawned = root.join("publication-process-spawned");
+    bridges
+        .processes
+        .unwrap()
+        .set_after_os_spawn_hook(std::sync::Arc::new(move || {
+            fs::write(&spawned, []).unwrap();
+        }));
+    fs::write(root.join("publication-armed"), []).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -2012,6 +2104,869 @@ async fn decide_delegation(
         .await
         .expect("resolve real HTTP approval");
     assert_eq!(status, 200);
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn approved_delegation_reads_through_run_bound_mcp() {
+    approved_delegation_mcp(false).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_mcp_can_discover_and_invoke_on_separate_relays() {
+    approved_delegation_mcp(true).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+async fn approved_delegation_mcp(split: bool) {
+    let fixture = GatewayFixture::new("approved-acp-mcp");
+    configure_acp(&fixture, if split { &["--split-mcp"] } else { &[] });
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.home.join("config.yaml"))
+        .unwrap();
+    writeln!(config, "    forward_rss_tools: true").unwrap();
+    let marker = format!("private-fixture-{}", uuid::Uuid::new_v4());
+    let native_write = fixture.workspace.join("native-write-forbidden.txt");
+    assert!(!native_write.exists());
+    fs::write(fixture.root.join("outside-marker.txt"), "out of scope").unwrap();
+    fs::write(fixture.workspace.join("mcp-marker.txt"), &marker).unwrap();
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr as UnixAddress, UnixStream};
+    let cases = ["session/new", "session/resume", "session/load"];
+    let turns = ["mcp-new", "mcp-resume", "mcp-load"]
+        .map(|label| delegation_turn(label, "exercise the configured RSS tools"));
+    let mut gateway = GatewayProcess::start(&fixture, "mcp-read", &turns);
+    let session = "approved-acp-mcp";
+    create_session(&gateway, session).await;
+    bind_workspace(&gateway, session).await;
+    let mut external = Value::Null;
+    let mut addresses = std::collections::HashSet::new();
+    for (i, (method, turn)) in cases.into_iter().zip(&turns).enumerate() {
+        if method == "session/load" {
+            fs::write(fixture.root.join("caps"), "load").unwrap();
+        }
+        let previous = peer_events(&fixture).len();
+        gateway.install_run_provider(&turn.key).await;
+        let run = admit_run(&gateway, session, "Delegate the fixture operation").await;
+        decide_delegation(&gateway, &fixture, &run, turn, i, "approved", i != 0).await;
+        let terminal = gateway.observe_terminal(&run, HTTP_BUDGET).await;
+        let events = peer_events(&fixture);
+        let current = &events[previous..];
+        let setup = current
+            .iter()
+            .find(|event| event["event"] == method)
+            .unwrap();
+        let declarations = setup["data"]["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(declarations.len(), 1, "host MCP declaration missing");
+        let address = declarations[0]["args"][1].as_str().unwrap();
+        assert!(
+            addresses.insert(address.to_string()),
+            "returning turn reused a relay"
+        );
+        if i == 0 {
+            external = setup["data"]["sessionId"].clone();
+            assert!(external.is_string());
+        } else {
+            assert_eq!(setup["data"]["params"]["sessionId"], external);
+        }
+        if split {
+            let phase = |name: &str| {
+                current
+                    .iter()
+                    .position(|row| row["event"] == name)
+                    .unwrap_or_else(|| panic!("missing {name}: {current:?}"))
+            };
+            let discovery = phase("mcp/discovery_closed");
+            assert!(phase("mcp/warmup_closed") < discovery);
+            assert_eq!(
+                current[discovery]["data"],
+                json!(["read_file", "search_files"])
+            );
+            assert!(discovery < phase("session/prompt"));
+            let probe = phase("mcp/post_execution_connect");
+            assert!(phase("mcp/round_trip") < probe);
+            assert!(probe < phase("session/prompt_responding"));
+            let receipt = &current[probe]["data"];
+            assert_eq!(
+                receipt["outcome"], "connection_refused",
+                "{method}: the execution relay must refuse a same-group Unix connection before the ACP prompt replies: {receipt}"
+            );
+        }
+        assert_eq!(terminal.event, "run.completed", "{}", terminal.error);
+        assert!(
+            terminal.output.contains(&marker),
+            "{}; events: {current:?}",
+            terminal.output
+        );
+        assert_latest_peer_reaped(&fixture);
+        for id in [
+            "forged-read-permission",
+            "native-fs",
+            "native-fs-write",
+            "native-terminal",
+        ] {
+            let reply = current
+                .iter()
+                .find(|event| {
+                    event["event"] == "host/callback_response" && event["data"]["id"] == id
+                })
+                .expect("host answered the native callback");
+            if id == "forged-read-permission" {
+                assert_eq!(reply["data"]["result"]["outcome"]["outcome"], "cancelled");
+            } else {
+                assert_eq!(reply["data"]["error"]["code"], -32601);
+            }
+        }
+        assert!(
+            !native_write.exists(),
+            "native ACP write created a file in the bound workspace"
+        );
+        assert!(!fixture.workspace.join("forbidden.txt").exists());
+        for address in &addresses {
+            assert!(
+                UnixStream::connect_addr(&UnixAddress::from_abstract_name(address).unwrap())
+                    .is_err(),
+                "finished relay still accepts connections"
+            );
+        }
+    }
+    gateway.stop_and_reap();
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_during_discovery_handoff_closes_relay_before_execution() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+
+    let fixture = GatewayFixture::new("acp-handoff-cancel");
+    configure_acp(&fixture, &["--split-mcp", "--hold-discovery"]);
+    let config = fixture.home.join("config.yaml");
+    // Authorize the fixture write up front so an uncancelled delegation could
+    // change the file without waiting on a second approval.
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("process: allow", "write: allow\n  process: allow");
+    fs::write(config, format!("{text}    forward_rss_actions: true\n")).unwrap();
+    let target = fixture.workspace.join("handoff.txt");
+    fs::write(&target, b"before discovery").unwrap();
+    let turn = delegation_turn("handoff-cancel", "write after discovery");
+    let mut gateway = GatewayProcess::start(&fixture, "handoff", std::slice::from_ref(&turn));
+    let session = "acp-handoff-cancel";
+    create_session(&gateway, session).await;
+    bind_workspace(&gateway, session).await;
+    gateway.install_run_provider(&turn.key).await;
+    let run = admit_run(&gateway, session, "Delegate the handoff fixture").await;
+    decide_delegation(&gateway, &fixture, &run, &turn, 0, "approved", false).await;
+
+    let catalog = lifecycle_peer_receipt(&fixture, "discovery-handoff").await;
+    assert!(catalog.as_array().unwrap().contains(&json!("write_file")));
+    let events = peer_events(&fixture);
+    let setup = events
+        .iter()
+        .find(|row| row["event"] == "session/new")
+        .unwrap();
+    let name = setup["data"]["params"]["mcpServers"][0]["args"][1]
+        .as_str()
+        .unwrap();
+    let address = SocketAddr::from_abstract_name(name).unwrap();
+    let pid = latest_peer_pid(&fixture);
+    assert!(Path::new(&format!("/proc/{pid}")).exists());
+    assert_eq!(fs::read(&target).unwrap(), b"before discovery");
+
+    let (status, body) = gateway
+        .request("POST", &format!("/v1/runs/{run}/stop"), None)
+        .await
+        .expect("stop RSS run while ACP setup is gated after discovery");
+    assert_eq!(status, 200);
+    assert_eq!(body, json!({"run_id":run,"status":"stopping"}));
+    fs::write(fixture.root.join("release-discovery"), []).unwrap();
+
+    let terminal = gateway.observe_terminal(&run, HTTP_BUDGET).await;
+    assert_eq!(terminal.event, "run.cancelled", "{}", terminal.error);
+    assert!(
+        peer_events(&fixture)
+            .iter()
+            .all(|row| row["event"] != "session/prompt"),
+        "the Gateway dispatched an execution prompt after discovery cancellation"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"before discovery");
+    assert_latest_peer_reaped(&fixture);
+    assert_eq!(
+        UnixStream::connect_addr(&address)
+            .expect_err("cancelled relay still accepts connections")
+            .kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    gateway.stop_and_reap();
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_terminal_requires_its_own_http_decision() {
+    let fixture = GatewayFixture::new("approved-acp-terminal");
+    configure_acp(&fixture, &[]);
+    let config = fixture.home.join("config.yaml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("process: allow", "process: ask")
+        .replace("reviewer: auto", "reviewer: user");
+    fs::write(
+        &config,
+        format!("{text}    forward_rss_tools: true\n    forward_rss_actions: true\n"),
+    )
+    .unwrap();
+    let turn = delegation_turn("terminal-approval", "exercise terminal approval");
+    let mut gateway = GatewayProcess::start(&fixture, "mcp-terminal", std::slice::from_ref(&turn));
+    let session = "approved-acp-terminal";
+    create_session(&gateway, session).await;
+    bind_workspace(&gateway, session).await;
+    gateway.install_run_provider(&turn.key).await;
+    let run = admit_run(&gateway, session, "Delegate the terminal probe").await;
+    fs::write(fixture.workspace.join("terminal-source.txt"), "terminal-ok").unwrap();
+    let outside = fixture.root.join("outside-action.txt");
+    fs::write(&outside, b"outside sentinel").unwrap();
+    let proof = fixture.workspace.join("terminal-proof.txt");
+    assert!(!proof.exists());
+    decide_delegation(&gateway, &fixture, &run, &turn, 0, "approved", false).await;
+    let list_path = format!("/v1/runs/{run}/approvals");
+    let mut ids = std::collections::HashSet::new();
+    for (i, expected) in [
+        "terminal",
+        "terminal",
+        "process",
+        "write_file",
+        "write_file",
+        "patch",
+        "write_file",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let action = tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let (status, list) = gateway.request("GET", &list_path, None).await.unwrap();
+                assert_eq!(status, 200);
+                if let Some(action) = list["approvals"].as_array().and_then(|items| items.first()) {
+                    break action.clone();
+                }
+                assert!(
+                    !peer_events(&fixture)
+                        .iter()
+                        .any(|e| e["event"] == "mcp/round_trip"),
+                    "no pending {expected}: {:?}",
+                    peer_events(&fixture)
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "approval publication for {expected} timed out: {:?}",
+                peer_events(&fixture)
+            )
+        });
+        assert_eq!(action["tool_name"], expected);
+        let id = action["approval_id"].as_str().unwrap();
+        assert!(id.starts_with(&format!("guardian-approval:{run}:acp-action:")));
+        assert!(ids.insert(id.to_string()));
+        let preview = action["preview"].as_str().unwrap();
+        if i == 0 {
+            let details: Value =
+                serde_json::from_str(preview.strip_prefix("terminal ").unwrap()).unwrap();
+            assert_eq!(details["program"], "/usr/bin/cp");
+            assert_eq!(
+                details["argv"],
+                json!(["/usr/bin/cp", "<redacted>", "<redacted>"])
+            );
+            assert!(!proof.exists(), "terminal acted before its own approval");
+        }
+        let written = fixture.workspace.join("acp-written.txt");
+        assert!(!fixture.workspace.join("denied.txt").exists());
+        if i == 4 {
+            assert!(!written.exists(), "write ran before its approval");
+        }
+        if i == 5 {
+            assert_eq!(
+                fs::read(written).unwrap(),
+                b"before patch",
+                "patch ran before its approval"
+            );
+        }
+        let decision = if i == 3 { "denied" } else { "approved" };
+        let (status, _) = gateway
+            .request(
+                "POST",
+                &format!("{list_path}/{id}"),
+                Some(&json!({"decision":decision})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+    }
+    let terminal = gateway.observe_terminal(&run, HTTP_BUDGET).await;
+    assert_eq!(terminal.event, "run.completed", "{}", terminal.error);
+    assert!(
+        terminal
+            .output
+            .contains("terminal finished; process exited; after patch"),
+        "{}",
+        terminal.output
+    );
+    assert_eq!(fs::read(&proof).unwrap(), b"terminal-ok");
+    assert_eq!(
+        fs::read(fixture.workspace.join("acp-written.txt")).unwrap(),
+        b"after patch"
+    );
+    assert!(!fixture.workspace.join("denied.txt").exists());
+    assert_eq!(fs::read(outside).unwrap(), b"outside sentinel");
+    assert_latest_peer_reaped(&fixture);
+    gateway.stop_and_reap();
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+fn process_lifecycle_fixture(label: &str) -> GatewayFixture {
+    let fixture = GatewayFixture::new(label);
+    configure_acp(&fixture, &[]);
+    let config = fixture.home.join("config.yaml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("process: allow", "process: ask")
+        .replace("reviewer: auto", "reviewer: user");
+    fs::write(&config, format!("{text}    forward_rss_actions: true\n")).unwrap();
+    fs::write(
+        fixture.workspace.join("process-lifecycle.txt"),
+        b"eleven-byte",
+    )
+    .unwrap();
+    fixture
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+async fn lifecycle_approve(gateway: &GatewayProcess, run: &str, tool: &str, details: Value) {
+    let list_path = format!("/v1/runs/{run}/approvals");
+    let row = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let (status, body) = gateway.request("GET", &list_path, None).await.unwrap();
+            assert_eq!(status, 200, "{tool}: {body}");
+            assert_eq!(body["run_id"], run);
+            let rows = body["approvals"].as_array().unwrap();
+            if let Some(row) = rows.first() {
+                assert_eq!(rows.len(), 1);
+                break row.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing lifecycle approval: {tool}; {}", gateway.stderr()));
+    assert_eq!(row["run_id"], run);
+    assert_eq!(row["tool_name"], tool);
+    let preview: Value = serde_json::from_str(
+        row["preview"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&format!("{tool} "))
+            .unwrap(),
+    )
+    .unwrap();
+    for (key, value) in details.as_object().unwrap() {
+        assert_eq!(&preview[key], value, "{tool} approval field {key}");
+    }
+    let id = row["approval_id"].as_str().unwrap();
+    assert!(id.starts_with(&format!("guardian-approval:{run}:acp-action:")));
+    let (status, body) = gateway
+        .request(
+            "POST",
+            &format!("{list_path}/{id}"),
+            Some(&json!({"decision":"approved"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{tool} approval acknowledgement: {body}");
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+async fn lifecycle_peer_receipt(fixture: &GatewayFixture, name: &str) -> Value {
+    let path = fixture.root.join(name);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(bytes) = fs::read(&path)
+                && let Ok(receipt) = serde_json::from_slice(&bytes)
+            {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {name}: {:?}", peer_events(fixture)))
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+fn assert_lifecycle_binding_resumed(fixture: &GatewayFixture) {
+    let events = peer_events(fixture);
+    let setups = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("session/new" | "session/resume" | "session/load")
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(setups.len(), 2);
+    let [first, second] = setups.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(first["event"], "session/new");
+    assert_eq!(second["event"], "session/resume");
+    let id = first["data"]["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .unwrap();
+    assert_eq!(second["data"]["params"]["sessionId"], id);
+    assert_eq!(
+        first["data"]["params"]["cwd"],
+        second["data"]["params"]["cwd"]
+    );
+    let relay_address = |setup: &Value| {
+        let servers = setup["data"]["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], "rustscript-delegated");
+        servers[0]["args"][1].as_str().unwrap().to_string()
+    };
+    assert_ne!(relay_address(first), relay_address(second));
+    let prompts = events
+        .iter()
+        .filter(|event| event["event"] == "session/prompt")
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts.iter().all(|event| event["data"]["sessionId"] == id));
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+async fn finish_lifecycle_process(
+    gateway: &GatewayProcess,
+    fixture: &GatewayFixture,
+    run: &str,
+    phase: &str,
+) -> Value {
+    lifecycle_approve(
+        gateway,
+        run,
+        "terminal",
+        json!({"program":"/usr/bin/wc","background":true}),
+    )
+    .await;
+    let receipt = lifecycle_peer_receipt(fixture, &format!("{phase}-process-receipt")).await;
+    let handle = receipt["process_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .unwrap();
+    lifecycle_approve(
+        gateway,
+        run,
+        "process",
+        json!({"operation":"wait","process_id":handle}),
+    )
+    .await;
+    let terminal = gateway.observe_terminal(run, HTTP_BUDGET).await;
+    assert_eq!(terminal.event, "run.completed", "{}", terminal.error);
+    assert!(
+        terminal
+            .output
+            .contains(&format!("{phase} process control completed")),
+        "{}",
+        terminal.output
+    );
+    assert_latest_peer_reaped(fixture);
+    receipt
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_process_handle_expires_across_turns() {
+    let session = "delegated-process-handle-scope";
+    let fixture = process_lifecycle_fixture(session);
+    let turns = ["first", "stale"]
+        .map(|phase| delegation_turn(phase, &format!("process lifecycle {phase}")));
+    let mut gateway = GatewayProcess::start(&fixture, session, &turns);
+    create_session(&gateway, session).await;
+    bind_workspace(&gateway, session).await;
+    gateway.install_run_provider(&turns[0].key).await;
+    let first_run = admit_run(&gateway, session, "Start the first process control").await;
+    decide_delegation(
+        &gateway, &fixture, &first_run, &turns[0], 0, "approved", false,
+    )
+    .await;
+    let first = finish_lifecycle_process(&gateway, &fixture, &first_run, "first").await;
+
+    gateway.install_run_provider(&turns[1].key).await;
+    let next_run = admit_run(&gateway, session, "Check the previous process handle").await;
+    assert_ne!(first_run, next_run);
+    decide_delegation(
+        &gateway, &fixture, &next_run, &turns[1], 1, "approved", true,
+    )
+    .await;
+    let refusals = lifecycle_peer_receipt(&fixture, "stale-process-replies").await;
+    let rows = refusals.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, (id, action)) in rows.iter().zip([(3, "wait"), (4, "log")]) {
+        assert_eq!(row["action"], action);
+        assert_eq!(row["handle"], first["process_id"]);
+        assert_eq!(row["reply"]["id"], id);
+        let result = &row["reply"]["result"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(
+            result["_meta"]["org.rustscript/error_code"],
+            "process_not_found"
+        );
+        assert_eq!(result["structuredContent"], json!({}));
+    }
+    assert_lifecycle_binding_resumed(&fixture);
+    let (status, body) = gateway
+        .request("GET", &format!("/v1/runs/{next_run}/approvals"), None)
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["approvals"],
+        json!([]),
+        "stale handles must fail before action approval"
+    );
+    fs::write(fixture.root.join("allow-fresh-process"), []).unwrap();
+    let fresh = finish_lifecycle_process(&gateway, &fixture, &next_run, "stale").await;
+    assert_ne!(first["process_id"], fresh["process_id"]);
+
+    let (status, history) = gateway
+        .request("GET", &format!("/api/sessions/{session}/messages"), None)
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    let first_actions: Vec<_> = history["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| {
+            message["run_id"] == first_run && message["metadata"]["acp_action"] == true
+        })
+        .collect();
+    for tool in ["terminal", "process"] {
+        assert!(first_actions.iter().any(|message| message["name"] == tool));
+    }
+    let requests = transcript_requests(&fixture, session, &turns[1].key);
+    let first_request = &requests.first().expect("second turn reached the model")["request"];
+    let prompts: Vec<_> = user_prompt_texts(first_request)
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .map(|text| serde_json::from_str::<Value>(&text).expect("Gateway user input envelope"))
+        .collect();
+    assert_eq!(
+        prompts,
+        [
+            json!({"message": "Start the first process control"}),
+            json!({"message": "Check the previous process handle"})
+        ]
+    );
+    for request in requests {
+        let wire = request["request"]["messages"].to_string();
+        for message in &first_actions {
+            let call_id = message["tool_call_id"].as_str().unwrap();
+            assert!(
+                !wire.contains(call_id),
+                "ACP action leaked into model history"
+            );
+        }
+    }
+    println!(
+        "process handle: same ACP binding, fresh relay, old wait/log=process_not_found before action approval, same-turn waits=2"
+    );
+    gateway.stop_and_reap();
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+async fn available_acp_slots(gateway: &mut GatewayProcess) -> u64 {
+    let stdin = gateway.child.stdin_mut();
+    writeln!(stdin, "observe-acp-quota").unwrap();
+    stdin.flush().unwrap();
+    tokio::time::timeout(ACK_BUDGET, async {
+        loop {
+            let line = gateway
+                .control
+                .recv()
+                .await
+                .expect("Gateway observation channel");
+            if let Some(ack) = fixture_control_line(&line)
+                && ack["fixture"] == "acp-quota"
+            {
+                break ack["available"].as_u64().expect("available quota count");
+            }
+        }
+    })
+    .await
+    .expect("Gateway quota observation")
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+fn live_lifecycle_child(parent: u32) -> (u32, ProcStat) {
+    let mut matches = fs::read_dir("/proc").unwrap().filter_map(|entry| {
+        let pid = entry.ok()?.file_name().to_str()?.parse().ok()?;
+        let stat = read_proc_stat(pid)?;
+        if stat.ppid != parent || stat.state == 'Z' {
+            return None;
+        }
+        let argv = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        (argv == b"/usr/bin/sleep\x00300\x00").then_some((pid, stat))
+    });
+    let child = matches
+        .next()
+        .expect("live background sleep owned by this Gateway");
+    assert!(matches.next().is_none(), "more than one matching child");
+    child
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_relay_close_reaps_published_background_process() {
+    let session = "delegated-relay-reaps-background";
+    let fixture = process_lifecycle_fixture(session);
+    let turns = ["close", "recovery"]
+        .map(|phase| delegation_turn(phase, &format!("process lifecycle {phase}")));
+    let mut gateway = GatewayProcess::start(&fixture, session, &turns);
+    create_session(&gateway, session).await;
+    bind_workspace(&gateway, session).await;
+    let baseline = available_acp_slots(&mut gateway).await;
+    assert_eq!(
+        baseline,
+        rustscript_agent::service::acp_session_pins::MAX_ACTIVE_PROCESSES as u64
+    );
+    gateway.install_run_provider(&turns[0].key).await;
+    let run = admit_run(&gateway, session, "Start the relay cleanup fixture").await;
+    decide_delegation(&gateway, &fixture, &run, &turns[0], 0, "approved", false).await;
+    lifecycle_approve(
+        &gateway,
+        &run,
+        "terminal",
+        json!({"program":"/usr/bin/sleep","background":true}),
+    )
+    .await;
+    let started = lifecycle_peer_receipt(&fixture, "close-process-receipt").await;
+    assert!(
+        started["process_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    let (pid, identity) = live_lifecycle_child(gateway.child.pid());
+    assert_eq!(available_acp_slots(&mut gateway).await, baseline - 1);
+    let before = read_proc_stat(pid).expect("child still live immediately before relay close");
+    assert_eq!(before.start_time, identity.start_time);
+    assert_eq!(before.ppid, identity.ppid);
+    assert_ne!(before.state, 'Z');
+    let close_requested = Instant::now();
+    fs::write(fixture.root.join("close-process-relay"), []).unwrap();
+    let relay = lifecycle_peer_receipt(&fixture, "process-relay-closed").await;
+    assert_eq!(relay["signal"], libc::SIGKILL);
+    let relay_pid = relay["pid"].as_u64().unwrap();
+    assert!(!Path::new(&format!("/proc/{relay_pid}")).exists());
+    tokio::time::timeout_at((close_requested + Duration::from_secs(6)).into(), async {
+        loop {
+            match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Ok(_)
+                    if read_proc_stat(pid)
+                        .is_some_and(|stat| stat.start_time != identity.start_time) =>
+                {
+                    break;
+                }
+                Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("observe background child {pid}: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "relay closed but background child {pid} was not reaped: {:?}",
+            read_proc_stat(pid)
+        )
+    });
+    let reap_elapsed = close_requested.elapsed();
+    let peer_pid = latest_peer_pid(&fixture) as u32;
+    assert!(read_proc_stat(peer_pid).is_some_and(|stat| stat.state != 'Z'));
+    assert!(
+        !peer_events(&fixture)
+            .iter()
+            .any(|event| event["event"] == "mcp/round_trip")
+    );
+    assert_eq!(
+        available_acp_slots(&mut gateway).await,
+        baseline - 1,
+        "ACP prompt still owns its quota after the relay has reclaimed the child"
+    );
+    fs::write(fixture.root.join("finish-process-prompt"), []).unwrap();
+    let terminal = gateway.observe_terminal(&run, HTTP_BUDGET).await;
+    assert_eq!(terminal.event, "run.completed", "{}", terminal.error);
+    assert!(
+        terminal.output.contains("relay closure observed"),
+        "{}",
+        terminal.output
+    );
+    assert_latest_peer_reaped(&fixture);
+    assert_eq!(available_acp_slots(&mut gateway).await, baseline);
+
+    gateway.install_run_provider(&turns[1].key).await;
+    let next = admit_run(
+        &gateway,
+        session,
+        "Use the same binding after relay cleanup",
+    )
+    .await;
+    assert_ne!(run, next);
+    decide_delegation(&gateway, &fixture, &next, &turns[1], 1, "approved", true).await;
+    finish_lifecycle_process(&gateway, &fixture, &next, "recovery").await;
+    assert_lifecycle_binding_resumed(&fixture);
+    assert_eq!(available_acp_slots(&mut gateway).await, baseline);
+    println!(
+        "relay cleanup: native child pid={pid} start={} reaped in {reap_elapsed:?}, quota {baseline}->{}->{}->{baseline}, same-binding approved recovery completed",
+        identity.start_time,
+        baseline - 1,
+        baseline - 1
+    );
+    gateway.stop_and_reap();
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+async fn publication_race(scenario: &str) {
+    let fixture = GatewayFixture::new(scenario);
+    configure_acp(&fixture, &[]);
+    let config = fixture.home.join("config.yaml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("process: allow", "process: ask")
+        .replace("reviewer: auto", "reviewer: user");
+    fs::write(&config, format!("{text}    forward_rss_actions: true\n")).unwrap();
+    if scenario == "deadline" {
+        fs::write(fixture.root.join("publication-deadline"), []).unwrap();
+    }
+    let target = fixture.workspace.join("publication.txt");
+    fs::write(&target, b"original bytes").unwrap();
+    let turn = delegation_turn(scenario, &format!("publication race {scenario}"));
+    let mut gateway = GatewayProcess::start(&fixture, scenario, std::slice::from_ref(&turn));
+    let session = "publication-race";
+    create_session(&gateway, session).await;
+    bind_workspace(&gateway, session).await;
+    gateway.install_run_provider(&turn.key).await;
+    let run = admit_run(&gateway, session, "Delegate the publication fixture").await;
+    let send_control = |gateway: &mut GatewayProcess, command: &str| {
+        let stdin = gateway.child.stdin_mut();
+        writeln!(stdin, "{command} {run}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let wait_marker = |name: &'static str| {
+        let marker = fixture.root.join(name);
+        async move {
+            let budget = if name == "publication-cancel-seen" && scenario == "deadline" {
+                Duration::from_secs(85)
+            } else {
+                Duration::from_secs(45)
+            };
+            tokio::time::timeout(budget, async move {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing fixture observation {name}"));
+        }
+    };
+    send_control(&mut gateway, "arm-publication");
+    wait_marker("publication-armed").await;
+    decide_delegation(&gateway, &fixture, &run, &turn, 0, "approved", false).await;
+
+    let list_path = format!("/v1/runs/{run}/approvals");
+    let action = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let (status, list) = gateway.request("GET", &list_path, None).await.unwrap();
+            assert_eq!(status, 200);
+            if let Some(action) = list["approvals"].as_array().unwrap().first() {
+                break action.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("delegated action must request its own HTTP approval");
+    assert_eq!(
+        action["tool_name"],
+        if scenario == "relay" {
+            "terminal"
+        } else {
+            "write_file"
+        }
+    );
+    let id = action["approval_id"].as_str().unwrap();
+    assert!(id.starts_with(&format!("guardian-approval:{run}:acp-action:")));
+    let (status, _) = gateway
+        .request(
+            "POST",
+            &format!("{list_path}/{id}"),
+            Some(&json!({"decision":"approved"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    wait_marker("publication-entered").await;
+    assert_eq!(fs::read(&target).unwrap(), b"original bytes");
+    assert!(!fixture.root.join("publication-process-spawned").exists());
+    if scenario == "revoke" {
+        send_control(&mut gateway, "revoke-workspace");
+    }
+    wait_marker("publication-cancel-seen").await;
+    fs::write(fixture.root.join("publication-release"), []).unwrap();
+    let terminal = gateway.observe_terminal(&run, HTTP_BUDGET).await;
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"original bytes",
+        "{scenario}: first publication changed the file after stop"
+    );
+    assert!(
+        !fixture.root.join("publication-process-spawned").exists(),
+        "{scenario}: first publication spawned a native child after stop"
+    );
+    assert!(matches!(
+        terminal.event.as_str(),
+        "run.completed" | "run.cancelled" | "run.failed"
+    ));
+    assert_latest_peer_reaped(&fixture);
+    gateway.stop_and_reap();
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_mcp_cancellation_refuses_first_write() {
+    publication_race("cancel").await;
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_workspace_revocation_refuses_first_write() {
+    publication_race("revoke").await;
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_relay_stop_refuses_first_spawn() {
+    publication_race("relay").await;
+}
+
+#[cfg(all(target_os = "linux", feature = "workspace-io-fault"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_deadline_refuses_first_write() {
+    publication_race("deadline").await;
 }
 
 #[cfg(target_os = "linux")]
