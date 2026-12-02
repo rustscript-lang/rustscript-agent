@@ -212,38 +212,109 @@ fn process_table_per_owner_bound_rejects_new_children() {
     executor.shutdown();
 }
 
-#[test]
-fn shutdown_cancels_an_admitted_foreground_process_call() {
-    let fixture = Fixture::new("shutdown-cancel");
-    let executor = Arc::new(executor(&fixture.root));
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let worker = {
-        let executor = Arc::clone(&executor);
-        std::thread::spawn(move || {
+fn run_parked_foreground_call(fixture: &Fixture, cancel: bool) -> rustscript_agent::ToolResult {
+    let config = McpToolExecutorConfig::new(&fixture.root);
+    // Exercise the foreground tool's cooperative cancellation receipt. An
+    // earlier VM epoch trap can leave only the already-published spawn receipt.
+    // This test configuration leaves the real call and shutdown clocks alone.
+    #[cfg(feature = "workspace-io-fault")]
+    let config = config.with_epoch_check_interval_for_test(u32::MAX);
+    let executor = McpToolExecutor::new(config).expect("construct foreground executor");
+    let warmup = executor
+        .execute_tool(
+            Some("shutdown-warmup"),
+            "terminal",
+            &json!({"argv": ["/bin/true"]}),
+        )
+        .expect("prepare terminal dispatch before starting the rendezvous");
+    assert!(warmup.ok, "terminal warmup must complete: {warmup:?}");
+    let release = fixture.root.join("release");
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let executor = &executor;
+        let worker = scope.spawn(move || {
             let result = executor.execute_tool(
                 Some("shutdown-cancel-call"),
                 "terminal",
                 &json!({
-                    "argv": ["/bin/sh", "-c", "sleep 2; printf leaked > leaked.txt"],
+                    "argv": [
+                        "/bin/sh", "-ec",
+                        ": > started; while [ ! -e release ]; do sleep 0.01; done; printf leaked > leaked.txt"
+                    ],
                     "timeout_ms": 30000,
                 }),
             );
             let _ = sender.send(result);
-        })
-    };
-    std::thread::sleep(Duration::from_millis(300));
-    let started = Instant::now();
-    executor.shutdown();
-    let result = receiver
-        .recv_timeout(Duration::from_secs(10))
-        .expect("shutdown must cancel the admitted call");
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "shutdown took {:?}",
-        started.elapsed()
+        });
+
+        let ready_path = fixture.root.join("started");
+        // Fixture startup has its own bound; the five-second shutdown clock
+        // starts only after the shell has reported readiness.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ready = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err("shell did not publish its startup marker before the deadline".into());
+            }
+            match ready_path.try_exists() {
+                Ok(true) if !worker.is_finished() => break Ok(()),
+                Ok(_) if worker.is_finished() => break Err("foreground call returned early".into()),
+                Ok(_) => std::thread::sleep(Duration::from_millis(10).min(remaining)),
+                Err(error) => break Err(format!("read shell startup marker: {error}")),
+            }
+        };
+
+        let started = Instant::now();
+        let advance = if cancel || ready.is_err() {
+            executor.shutdown();
+            Ok(())
+        } else {
+            fs::write(&release, b"")
+        };
+        let result = receiver.recv_timeout(Duration::from_secs(10));
+        let elapsed = started.elapsed();
+        if ready.is_err() || advance.is_err() || result.is_err() {
+            // Release a surviving shell before joining on a fixture failure.
+            executor.shutdown();
+            let _ = fs::write(&release, b"");
+        }
+        worker.join().expect("foreground worker");
+        ready.expect("foreground shell must start with the release gate closed");
+        advance.expect("open the foreground shell's release gate");
+        let result = result.expect("foreground call must return");
+        if cancel {
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "shutdown took {elapsed:?}"
+            );
+            // The first shutdown can overlap call settlement. After join, ask
+            // for the final process proof under the same shutdown cutoff.
+            let proof = executor.shutdown();
+            // Open the gate only after teardown. An unproven cleanup still
+            // fails, and any surviving shell can leave the fixture gate.
+            let released = fs::write(&release, b"");
+            assert!(proof.is_clean(), "foreground process cleanup: {proof:?}");
+            released.expect("open the release gate after cleanup");
+        }
+        result.expect("foreground call returns a canonical result")
+    })
+}
+
+#[test]
+fn admitted_foreground_process_publishes_when_released() {
+    let fixture = Fixture::new("shutdown-release-control");
+    let result = run_parked_foreground_call(&fixture, false);
+    assert!(result.ok, "released call must succeed: {result:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("leaked.txt")).expect("read published effect"),
+        "leaked"
     );
-    worker.join().expect("worker");
-    let result = result.expect("cancelled call returns a canonical result");
+}
+
+#[test]
+fn shutdown_cancels_an_admitted_foreground_process_call() {
+    let fixture = Fixture::new("shutdown-cancel");
+    let result = run_parked_foreground_call(&fixture, true);
     assert!(!result.ok, "shutdown-cancelled call must fail: {result:?}");
     let code = result
         .error
@@ -254,9 +325,12 @@ fn shutdown_cancels_an_admitted_foreground_process_call() {
         code == "cancelled" || code == "deadline_elapsed",
         "expected typed cancellation, got {code:?}: {result:?}"
     );
-    std::thread::sleep(Duration::from_millis(2_200));
     assert!(
-        !fixture.root.join("leaked.txt").exists(),
+        !fixture
+            .root
+            .join("leaked.txt")
+            .try_exists()
+            .expect("probe effect"),
         "cancelled process call must not publish a later filesystem effect"
     );
 }
