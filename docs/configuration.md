@@ -271,6 +271,43 @@ provider settings. Configure authentication, model selection, and permissions
 in the external harness. See [ACP mode](acp-mode.md) for editor launch examples,
 compatibility, and troubleshooting.
 
+## ACP delegation harnesses (`config.yaml`)
+
+The current development tree accepts this optional table in the existing
+agent-home `config.yaml`. A non-empty table enables the `delegate_acp` tool
+for the bundled coding Gateway with a durable store. It introduces no new
+file, flag, or environment variable and does not change the default catalog,
+the ACP proxy, or the MCP six-tool list.
+
+```yaml
+version: 1
+agent:
+  source: bundled:coding
+acp_harnesses:
+  - id: opencode
+    command: /opt/bin/opencode
+    args: [acp]
+```
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `acp_harnesses` | list, absent or empty by default | no | Local stdio harnesses eligible for `delegate_acp`. Empty or absent registers no delegation tool. |
+| `id` | string | yes | Unique logical ID shown in the tool input and approval preview; not a model or credential. |
+| `command` | absolute path | yes | Executable started directly, without a shell. |
+| `args` | list of strings | no | At most 32 literal arguments, 8 KiB in total. The task text is never inserted here. |
+
+At most 8 entries are accepted. Duplicate IDs, a relative `command`, more than
+32 arguments, or more than 8 KiB of arguments are configuration errors. The
+table carries no account, model, timeout, or storage setting for the harness
+and no secret; the program's own configuration and credentials stay its own.
+Only the native launcher reads the table. The public configuration snapshot
+and RSS keep their original fields and do not receive `command` or `args`.
+
+Delegation itself is opt-in per run and off by default. See
+[ACP delegation](acp-delegation.md) for the tool input and result, approval
+requirements, durable session pin and resume rules, restart behavior, and the
+operating-system permissions that remain with a trusted local harness.
+
 ## CLI arguments (runner binary)
 
 In single-run mode, `rustscript-agent` compiles one script and drives its

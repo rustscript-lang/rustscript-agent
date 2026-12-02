@@ -3697,3 +3697,193 @@ fn known_code(code: &str) -> Option<&'static str> {
     ];
     CODES.iter().copied().find(|known| *known == code)
 }
+
+/// Adapter between the bundled RSS pinned invocation and the delegation policy.
+/// Scope and registry come from the service's retained run, never the guest.
+pub(crate) async fn run_rss_delegation(
+    policy: &AcpDelegationPolicy,
+    persistence: &Arc<GatewayPersistence>,
+    context: &crate::domain::RunContext,
+    facts: &AcpRunFacts,
+    registry: &crate::registry::ToolRegistrySnapshot,
+    call_id: &str,
+    arguments: &Value,
+) -> Value {
+    use crate::effects::DelegationSettlement;
+    use crate::runtime::agent_host::pinned_outcome;
+
+    let bare_refusal = |code| pinned_outcome(false, "", "", code, code, "");
+    if context.metadata["registry_identity"].as_str() != Some(registry.identity())
+        || registry
+            .validate_arguments(DELEGATION_TOOL_NAME, arguments)
+            .is_err()
+    {
+        return bare_refusal("acp_arguments_invalid");
+    }
+    let Some(harness_id) = arguments["harness_id"].as_str() else {
+        return bare_refusal("acp_arguments_invalid");
+    };
+    let Some(task) = arguments["task"].as_str() else {
+        return bare_refusal("acp_arguments_invalid");
+    };
+    let Some(budget) = context.limits["max_tool_output_bytes"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return bare_refusal("acp_delegation_budget");
+    };
+    // Refuse before an approval or process when the canonical minimum cannot
+    // fit. No oversized failure result is emitted either.
+    let smallest = AcpDelegationResult::settled(
+        harness_id,
+        AcpDelegationStatus::Completed,
+        String::new(),
+        Some(AcpStopReason::EndTurn),
+        true,
+        None,
+        false,
+    );
+    if encode_rss_result(&smallest, call_id, budget).is_none() {
+        return bare_refusal("acp_delegation_budget");
+    }
+    let refusal = |status, code| AcpDelegationResult::refusal(harness_id, status, code);
+    let request = AcpDelegationRequest {
+        harness_id: harness_id.to_owned(),
+        task: task.to_owned(),
+    };
+    let scope = AcpDelegationScope {
+        run_id: context.run_id.clone(),
+        session_id: context.session_id.clone(),
+        tool_call_id: call_id.to_owned(),
+    };
+    let outcome = async {
+        let key = approval_id(&scope.run_id, &scope.tool_call_id)?;
+        let witness = AcpApprovalWitness::new(key);
+        match policy.call_settlement(&scope.session_id, call_id).await? {
+            DelegationSettlement::Settled => {
+                return Ok(policy.delegate(&scope, &request, &witness).await);
+            }
+            DelegationSettlement::Indeterminate => {
+                return Ok(refusal(
+                    AcpDelegationStatus::Indeterminate,
+                    "acp_call_indeterminate",
+                ));
+            }
+            DelegationSettlement::NotStarted => {}
+        }
+        if !matches!(
+            context.metadata["approval_settings"]["process"].as_str(),
+            Some("ask" | "allow")
+        ) {
+            return Err(AcpPolicyRefusal::Denied("approval_policy_denied"));
+        }
+        let challenge = policy.request_approval(&scope, &request).await?;
+        wait_for_rss_approval(persistence, &scope, facts, &challenge).await?;
+        Ok(policy.delegate(&scope, &request, &witness).await)
+    }
+    .await;
+    let result =
+        outcome.unwrap_or_else(|error: AcpPolicyRefusal| refusal(error.status(), error.code()));
+    encode_rss_result(&result, call_id, budget)
+        .unwrap_or_else(|| bare_refusal("acp_delegation_budget"))
+}
+
+async fn wait_for_rss_approval(
+    persistence: &Arc<GatewayPersistence>,
+    scope: &AcpDelegationScope,
+    facts: &AcpRunFacts,
+    challenge: &AcpApprovalChallenge,
+) -> Result<(), AcpPolicyRefusal> {
+    loop {
+        if facts.cancellation.requested().is_some() {
+            return Err(AcpPolicyRefusal::Denied("acp_delegation_cancelled"));
+        }
+        if crate::domain::timestamp() >= challenge.expires_at_ms {
+            return Err(AcpPolicyRefusal::TimedOut("acp_approval_expired"));
+        }
+        let store = Arc::clone(persistence);
+        let id = challenge.approval_id.clone();
+        let stored = tokio::select! {
+            biased;
+            _ = facts.cancellation.cancelled() => return Err(AcpPolicyRefusal::Denied("acp_delegation_cancelled")),
+            stored = blocking_gateway(move || store.approval_get(&id).map_err(|_| "acp_storage_unavailable")) => stored?,
+        };
+        let row = sqlite_storage_first_row(&stored)
+            .ok_or(AcpPolicyRefusal::Denied("acp_approval_unavailable"))?;
+        if row.first().and_then(Value::as_str) != Some(challenge.approval_id.as_str())
+            || row.get(1).and_then(Value::as_str) != Some(scope.run_id.as_str())
+            || row.get(2).and_then(Value::as_str) != Some(scope.session_id.as_str())
+            || row.get(3).and_then(Value::as_str) != Some(scope.tool_call_id.as_str())
+            || row.get(4).and_then(Value::as_str) != Some(DELEGATION_TOOL_NAME)
+        {
+            return Err(AcpPolicyRefusal::Denied("acp_approval_invalid"));
+        }
+        match row.get(7).and_then(Value::as_str) {
+            Some("approved") => return Ok(()), // policy independently verifies the human resolver
+            Some("pending") => tokio::select! {
+                biased;
+                _ = facts.cancellation.cancelled() => return Err(AcpPolicyRefusal::Denied("acp_delegation_cancelled")),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+            },
+            _ => return Err(AcpPolicyRefusal::Denied("acp_approval_denied")),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AcpPublicResult<'a> {
+    harness_id: &'a str,
+    status: AcpDelegationStatus,
+    text: &'a str,
+    stop_reason: Option<&'static str>,
+    truncated: bool,
+}
+
+/// Bound the actual projected block, including both the fallback display text
+/// and the typed canonical result. This counts JSON escapes and UTF-8 bytes.
+fn encode_rss_result(result: &AcpDelegationResult, call_id: &str, budget: usize) -> Option<Value> {
+    let ok = result.status == AcpDelegationStatus::Completed;
+    let code = result.code.unwrap_or("");
+    let error = if ok {
+        json!({})
+    } else {
+        json!({"code": code, "message": code})
+    };
+    let encode = |text: &str, truncated: bool| {
+        let data = serde_json::to_value(AcpPublicResult {
+            harness_id: &result.harness_id,
+            status: result.status,
+            text,
+            stop_reason: result.stop_reason.map(stop_reason_code),
+            truncated,
+        })
+        .ok()?;
+        let block = json!({
+            "type": "tool_result", "tool_call_id": call_id, "name": DELEGATION_TOOL_NAME,
+            "content": text, "is_error": !ok, "result": data, "error": error, "truncated": truncated,
+        });
+        (block.to_string().len() <= budget).then(|| {
+            crate::runtime::agent_host::pinned_outcome(ok, text, "", code, code, &data.to_string())
+        })
+    };
+    if let Some(full) = encode(&result.text, result.truncated) {
+        return Some(full);
+    }
+    let mut prefix = encode("", true)?;
+    let mut low = 1;
+    let mut high = result.text.len();
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        let mut end = middle;
+        while !result.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if let Some(encoded) = encode(&result.text[..end], true) {
+            prefix = encoded;
+            low = middle + 1;
+        } else {
+            high = middle - 1;
+        }
+    }
+    Some(prefix)
+}

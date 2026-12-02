@@ -95,6 +95,23 @@ fn catalog_matches_the_registry_exactly_in_deterministic_order() {
 }
 
 #[test]
+fn mixed_gateway_catalog_does_not_export_delegate_acp() {
+    let default = snapshot();
+    let mut descriptors = default.descriptors().to_vec();
+    descriptors.push(descriptor("delegate_acp", "execute", Toolset::PROCESS));
+    let mixed = rustscript_agent::registry::ToolRegistry::from_descriptors(descriptors)
+        .expect("mixed registry")
+        .snapshot();
+    assert!(mixed.descriptor("delegate_acp").is_some());
+    for profile in [ToolProfile::Coding, ToolProfile::ReadOnly] {
+        assert_eq!(
+            serde_json::to_value(catalog_from_registry(&mixed, profile).unwrap()).unwrap(),
+            serde_json::to_value(catalog_from_registry(&default, profile).unwrap()).unwrap(),
+        );
+    }
+}
+
+#[test]
 fn read_only_catalog_exports_only_the_two_read_tools() {
     let catalog =
         catalog_from_registry(&snapshot(), ToolProfile::ReadOnly).expect("read-only catalog");

@@ -12,6 +12,7 @@ use agent;
 use agent_runtime;
 use json;
 use super::tools::dispatch as tools;
+use super::tools::delegate_acp as delegate_acp;
 use super::agent::guardian as guardian;
 use super::agent::provider_body;
 use super::llm::tool_descriptor;
@@ -817,7 +818,12 @@ fn dispatch_reviewed(context: map, call: map) -> map {
     };
     let facts: map = tools::approval_context(dispatch_input);
     let mut result: map = {};
-    if ctx_bool(facts, "ok", false) == false {
+    if ctx_string(call, "name", "") == "delegate_acp" && delegate_acp::admitted(native_tools_from_context(context)) {
+        result = delegate_acp::invoke(
+            call, call_arguments_json(call), ctx_string(call, "id", ""),
+            ctx_string(context, "run_id", ""), identity
+        );
+    } else if ctx_bool(facts, "ok", false) == false {
         result = tools::dispatch(dispatch_input);
     } else {
         let tool_metadata: map = ctx_map(facts, "metadata");

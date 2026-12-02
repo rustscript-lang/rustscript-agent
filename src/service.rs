@@ -6742,9 +6742,8 @@ impl AgentService {
     /// Installs the optional ACP delegation policy built from the existing
     /// `config.yaml` launch table.
     ///
-    /// Installing twice replaces the table for later calls only; an already
-    /// admitted call keeps the policy it started with. A `None` policy leaves
-    /// the capability disabled, which is the default.
+    /// Install during Gateway startup, before runs are admitted. Only the
+    /// immutable bundled coding harness receives the opt-in tool catalog.
     pub fn install_acp_delegation(
         &self,
         policy: Option<Arc<acp_session_pins::AcpDelegationPolicy>>,
@@ -6755,12 +6754,138 @@ impl AgentService {
                     .to_string(),
             );
         }
-        *self
-            .inner
-            .acp_delegation
-            .lock()
-            .expect("acp delegation policy") = policy;
+        let mut installed = self.inner.acp_delegation.lock().expect("ACP policy lock");
+        if installed.is_some() {
+            return Err("ACP delegation policy is already installed".into());
+        }
+        if policy.is_some() && self.acp_bundled_entry() {
+            let mut registry = self.inner.tool_registry.write();
+            let mut descriptors = registry.descriptors().to_vec();
+            descriptors.push(crate::tool_schema::acp_delegation_descriptor());
+            *registry =
+                ToolRegistry::from_descriptors(descriptors).map_err(|error| error.to_string())?;
+        }
+        *installed = policy;
         Ok(())
+    }
+
+    fn acp_bundled_entry(&self) -> bool {
+        matches!(
+            self.inner.agent_entry.lock().expect("agent entry lock").as_ref(),
+            Some(AgentEntry::Bundled(key)) if key == "rss/agent/main.rss"
+        )
+    }
+
+    fn acp_tool_for_run(
+        &self,
+        run_id: &str,
+    ) -> Option<Arc<crate::runtime::agent_host::AcpToolInvoke>> {
+        if !self.acp_bundled_entry() {
+            return None;
+        }
+        let policy = self.acp_delegation()?;
+        let registry = self
+            .inner
+            .context_registries
+            .lock()
+            .expect("context registries lock")
+            .get(run_id)?
+            .clone();
+        let descriptor = crate::tool_schema::acp_delegation_descriptor();
+        if registry.descriptor(&descriptor.name) != Some(&descriptor) {
+            return None;
+        }
+        let context = self
+            .inner
+            .contexts
+            .lock()
+            .expect("contexts lock")
+            .get(run_id)?
+            .clone();
+        if context.parent_run_id.is_some() {
+            return None;
+        }
+        let facts = acp_session_pins::AcpApprovalGateway::run_facts(self, run_id)?;
+        let persistence = self.persistence_handle()?;
+        let service = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        Some(Arc::new(move |call_id, arguments| {
+            let result = runtime.block_on(acp_session_pins::run_rss_delegation(
+                &policy,
+                &persistence,
+                &context,
+                &facts,
+                &registry,
+                call_id,
+                arguments,
+            ));
+            service.publish_acp_observation(&context.run_id, call_id, result)
+        }))
+    }
+
+    // Persist the observation before RSS refreshes context from durable
+    // history. The policy's earlier settlement remains the effect authority:
+    // publication failure can never authorize a repeat of the external work.
+    fn publish_acp_observation(
+        &self,
+        run_id: &str,
+        call_id: &str,
+        invoked: JsonValue,
+    ) -> JsonValue {
+        use crate::runtime::agent_host::pinned_outcome;
+        let canonical = invoked["canonical_result"].as_str().unwrap_or_default();
+        if canonical.is_empty()
+            || self
+                .handle(run_id)
+                .is_some_and(|handle| handle.cancel.requested().is_some())
+        {
+            return invoked;
+        }
+        let Ok(data) = serde_json::from_str::<JsonValue>(canonical) else {
+            return pinned_outcome(
+                false,
+                "",
+                "",
+                "acp_result_invalid",
+                "ACP result was not valid",
+                "",
+            );
+        };
+        let text = invoked["content"].as_str().unwrap_or_default();
+        let truncated = invoked["truncated"].as_bool().unwrap_or(false);
+        let code = invoked["code"].as_str().unwrap_or_default();
+        let mut result = if invoked["ok"].as_bool() == Some(true) {
+            ToolResult::success(text, data)
+        } else {
+            ToolResult::failure_with(code, code, text, data, truncated)
+        };
+        result.truncated = truncated;
+        let event = if result.ok {
+            "tool.completed"
+        } else {
+            "tool.failed"
+        };
+        let mut public = json!({
+            "tool_call_id": call_id, "name": acp_session_pins::DELEGATION_TOOL_NAME,
+            "ok": result.ok, "truncated": truncated,
+        });
+        if !result.ok {
+            public["error_code"] = json!(code);
+        }
+        if self
+            .commit_tool_step(run_id, event, public, Some(&result))
+            .is_err()
+        {
+            return pinned_outcome(
+                false,
+                "",
+                "",
+                "event_persist_failed",
+                "ACP observation could not be published",
+                "",
+            );
+        }
+        invoked
     }
 
     /// Installed delegation policy, if the capability is enabled.
@@ -9978,14 +10103,14 @@ impl AgentService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
+            let acp_tool = self.acp_tool_for_run(&run_id);
             let mut worker = tokio::task::spawn_blocking(move || {
                 #[cfg(test)]
                 let _worker_probe = worker_probe.map(|probe| probe.install());
-                runner.with_host(host).run_with_context_and_events(
-                    context,
-                    &mut sink,
-                    &run_cancellation,
-                )
+                runner
+                    .with_host(host)
+                    .with_acp_tool(acp_tool)
+                    .run_with_context_and_events(context, &mut sink, &run_cancellation)
             });
             let remaining = cancellation
                 .remaining_deadline()
@@ -12023,9 +12148,12 @@ impl DurableEventCommitter for ServiceEventCommitter {
         } else {
             String::new()
         };
-        let content = result
-            .filter(|_| attach_message)
-            .map(|result| tool_result_content_json(&tool_call_id, result));
+        let content = result.filter(|_| attach_message).map(|result| {
+            let include_failure_data = data.get("name").and_then(JsonValue::as_str)
+                == Some(acp_session_pins::DELEGATION_TOOL_NAME)
+                && result.data.get("status").is_some();
+            tool_result_content_json_with_data(&tool_call_id, result, include_failure_data)
+        });
         let reserved = {
             let store = self.store.read();
             let Some(run) = store.runs.get(&self.run_id) else {
@@ -12612,6 +12740,14 @@ fn apply_terminal(
 }
 
 pub(crate) fn tool_result_content_json(tool_call_id: &str, result: &ToolResult) -> JsonValue {
+    tool_result_content_json_with_data(tool_call_id, result, false)
+}
+
+fn tool_result_content_json_with_data(
+    tool_call_id: &str,
+    result: &ToolResult,
+    include_failure_data: bool,
+) -> JsonValue {
     let (content, cut) = truncate_utf8_chars(&result.content, MAX_DURABLE_TEXT_CHARS);
     let truncated = result.truncated || cut;
     let error = result.error.as_ref().map(|error| {
@@ -12630,7 +12766,7 @@ pub(crate) fn tool_result_content_json(tool_call_id: &str, result: &ToolResult) 
         tool_call_id: Some(tool_call_id.to_string()),
         content: Some(content),
         is_error: Some(!result.ok),
-        result: if result.ok {
+        result: if result.ok || include_failure_data {
             Some(result.data.clone())
         } else {
             None

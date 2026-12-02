@@ -63,6 +63,7 @@ rss/storage/plugins.rss
 rss/storage/runs.rss
 rss/storage/schema.rss
 rss/storage/sessions.rss
+rss/tools/delegate_acp.rss
 rss/tools/dispatch.rss
 rss/tools/dispatch_entry.rss
 rss/tools/patch.rss

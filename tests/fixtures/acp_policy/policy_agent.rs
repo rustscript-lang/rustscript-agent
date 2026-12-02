@@ -36,6 +36,7 @@ struct Config {
     init_delay_ms: u64,
     restore_delay_ms: u64,
     hold: bool,
+    hold_task: Option<String>,
 }
 
 struct Harness {
@@ -231,7 +232,7 @@ impl Harness {
         self.record("session/prompt", params.clone());
         let prior = self.history_len(&session_id);
         self.remember(&session_id, &task);
-        if self.config.hold {
+        if self.config.hold || self.config.hold_task.as_deref() == Some(task.as_str()) {
             self.pending
                 .lock()
                 .expect("fixture pending")
@@ -362,6 +363,7 @@ fn main() {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0),
         hold: args.iter().any(|arg| arg == "--hold"),
+        hold_task: args.windows(2).find(|pair| pair[0] == "--hold-task").map(|pair| pair[1].clone()),
     };
     if let Some(path) = config.spawn_log.as_ref()
         && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
@@ -375,6 +377,7 @@ fn main() {
         pending: Arc::new(Mutex::new(HashMap::new())),
         next_session: AtomicU64::new(0),
     };
+    harness.record("process/spawn", json!({"pid": std::process::id()}));
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -405,8 +408,8 @@ fn main() {
             _ => {}
         }
     }
+    harness.record("stdin/eof", json!({"pid": std::process::id()}));
     if let Some(release) = argument(&args, "--eof-release") {
-        harness.record("stdin/eof", json!({"pid": std::process::id()}));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while !release.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));

@@ -121,6 +121,19 @@ harness grandchildren or other processes started outside RustScript's control.
 Keep protocol frames on stdout and diagnostics on stderr for both the ACP and
 MCP stdio connections.
 
+## Delegation from a gateway run
+
+This page describes the editor-facing direction: an ACP client starts the
+proxy, and the harness calls RustScript's tools. The reverse direction is a
+separate, opt-in feature: a normal bundled coding Gateway run can
+hand one task to a configured local harness with `delegate_acp`, keep its own
+main session and model, and resume the same external ACP session on later
+calls. That path sends `mcpServers: []`, exposes no RustScript tools to the
+harness, and owns its own approval and durable session pin. It does not change
+this proxy, its tool profile, or the MCP six-tool list. See
+[ACP delegation](acp-delegation.md) for its configuration, recovery, and
+permission rules.
+
 ## Troubleshooting
 
 | Symptom | What to check |

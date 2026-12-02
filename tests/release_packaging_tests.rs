@@ -321,7 +321,7 @@ fn expected_file_bytes(binary_dir: &Path) -> BTreeMap<String, Vec<u8>> {
 fn explicit_release_classification_is_complete_and_import_closed() {
     let rss_production = plain_inventory("rss-production.txt");
     let rss_support = plain_inventory("rss-support.txt");
-    assert_eq!(rss_production.len(), 82, "production RSS count changed");
+    assert_eq!(rss_production.len(), 83, "production RSS count changed");
     assert_eq!(
         rss_support,
         BTreeSet::from([

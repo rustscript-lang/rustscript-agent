@@ -1102,6 +1102,7 @@ pub struct AgentRunner {
     /// legacy `from_source`/`from_file` runners.
     bundled_origin: Option<BundledOrigin>,
     expected_call: Option<ExpectedCallGrant>,
+    acp_tool: Option<Arc<super::agent_host::AcpToolInvoke>>,
     /// Crate-private caller-side child plumbing for the one captured
     /// stateless delegation. Install before the caller VM can run.
     pub(crate) child_call: Option<Arc<super::agent_host::ChildCallRuntime>>,
@@ -1418,6 +1419,7 @@ impl AgentRunner {
             child_call: None,
             child_read: None,
             child_state: None,
+            acp_tool: None,
         })
     }
 
@@ -1502,6 +1504,14 @@ impl AgentRunner {
     }
 
     /// Replaces the full host-bridge bundle for one run.
+    pub(crate) fn with_acp_tool(
+        mut self,
+        tool: Option<Arc<super::agent_host::AcpToolInvoke>>,
+    ) -> Self {
+        self.acp_tool = tool;
+        self
+    }
+
     pub fn with_host(mut self, host: AgentHostBridges) -> Self {
         if self.provider_mode == ProviderMode::Enabled
             && host.provider.is_none()
@@ -1799,6 +1809,7 @@ impl AgentRunner {
                 .and_then(|grant| grant.plugin_state_call.clone())
                 .or_else(|| self.child_state.clone()),
             provider_arguments: Default::default(),
+            acp_tool: self.acp_tool.clone(),
             child_call: self.child_call.clone(),
             child_read: self.child_read.clone(),
         });
@@ -2419,6 +2430,7 @@ pub(crate) fn invoke_retained_tool_with_child(
         bundled_origin: None,
         expected_call,
         child_call,
+        acp_tool: None,
         child_read: None,
         child_state: None,
     };
@@ -2460,6 +2472,7 @@ pub(crate) fn invoke_retained_child(
         bundled_origin: None,
         expected_call: None,
         child_call: None,
+        acp_tool: None,
         child_read: Some(adapter),
         child_state,
     };

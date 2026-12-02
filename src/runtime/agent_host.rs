@@ -2231,6 +2231,8 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) type AcpToolInvoke = dyn Fn(&str, &JsonValue) -> JsonValue + Send + Sync;
+
 /// Per-VM state installed before `run(context)`.
 #[derive(Clone)]
 pub struct AgentHostState {
@@ -2253,6 +2255,7 @@ pub struct AgentHostState {
     pub(crate) expected_call: Option<ExpectedCallGrant>,
     pub plugin_state_call: Option<PluginStateCall>,
     pub(crate) provider_arguments: Arc<Mutex<HashMap<(String, String), JsonValue>>>,
+    pub(crate) acp_tool: Option<Arc<AcpToolInvoke>>,
     /// Crate-private caller-side plumbing for the one captured child call.
     pub(crate) child_call: Option<Arc<ChildCallRuntime>>,
     /// Crate-private child-side adapter; only child-role closures see it.
@@ -3030,6 +3033,34 @@ impl AgentHostState {
         // only execution is refused here.
         if let Err(code) = pinned.check_execution_authority(Some(&self.cancellation)) {
             return pinned_outcome(false, "", "", code, code, "");
+        }
+        if tool_name == crate::service::acp_session_pins::DELEGATION_TOOL_NAME {
+            // The ACP tool uses its own external-effect settlement. Unlike
+            // stateless development mode it requires a durable provider parent.
+            let durable_parent = self
+                .lifecycle
+                .as_ref()
+                .zip(self.capability_owner.as_ref())
+                .and_then(|(lifecycle, owner)| {
+                    lifecycle
+                        .parent_arguments(owner, &call_id, &tool_name)
+                        .ok()
+                        .flatten()
+                });
+            if durable_parent.as_ref() != Some(&arguments) {
+                return pinned_call_mismatch();
+            }
+            return match &self.acp_tool {
+                Some(invoke) => invoke(&call_id, &arguments),
+                None => pinned_outcome(
+                    false,
+                    "",
+                    "",
+                    "acp_delegation_disabled",
+                    "ACP delegation is not enabled for this run",
+                    "",
+                ),
+            };
         }
         if let Some(binding) = &pinned.managed {
             let replay = if pinned.child.is_some() {
@@ -5403,7 +5434,7 @@ fn invoke_pinned_plugin_child_adapter(vm: &mut Vm, args: &[Value]) -> VmResult<C
     )
 }
 
-fn pinned_outcome(
+pub(crate) fn pinned_outcome(
     ok: bool,
     content: &str,
     kind: &str,
@@ -6755,6 +6786,7 @@ pub fn b1_send(
             expected_call: None,
             plugin_state_call: None,
             provider_arguments: Default::default(),
+            acp_tool: None,
         });
         let context = auth_host.bind_vm(&mut vm).expect("bind genuine auth owner");
         let home = field(&context, "host_home").clone();
@@ -7586,6 +7618,7 @@ pub fn run() -> map {
             expected_call: None,
             plugin_state_call: None,
             provider_arguments: Default::default(),
+            acp_tool: None,
         });
         assert!(matches!(vm.run().expect("RSS root"), VmStatus::Halted));
         vm
@@ -7744,6 +7777,7 @@ mod guardian_real_entry_tests {
             expected_call: None,
             plugin_state_call: None,
             provider_arguments: Default::default(),
+            acp_tool: None,
         });
         assert!(matches!(vm.run().expect("RSS root"), VmStatus::Halted));
         vm
