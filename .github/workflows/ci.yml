@@ -27,11 +27,12 @@ env:
   # Cargo.lock refresh).
 
 jobs:
-  quality:
-    name: fmt, clippy, tests
+  lint:
+    name: fmt and clippy
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout rustscript-agent
+      - &checkout
+        name: Checkout rustscript-agent
         # Full-SHA pin, matching the rustscript-lang/rustscript CI policy
         # (actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5).
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -39,7 +40,8 @@ jobs:
       # Native helpers and integration fixtures use three assigned scratch
       # aliases; keep them on one runner-owned root. Fixtures create private
       # directories beneath it, and the root must exist before tests start.
-      - name: Configure test temp root
+      - &test-temp
+        name: Configure test temp root
         run: |
           test_tmp="${RUNNER_TEMP}/rustscript-agent-tests"
           mkdir -p "$test_tmp"
@@ -63,6 +65,11 @@ jobs:
         # pinned core revision (cargo git db) plus registry and build
         # target, so `cargo fetch`/test runs stay correct and fast.
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: lint
+
+      - name: Verify test sharding
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_rust_test_shard.py'
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -70,18 +77,13 @@ jobs:
       - name: Clippy (warnings denied)
         run: cargo clippy --locked --all-features --all-targets -- -D warnings
 
-      # The default suite runs all non-ignored tests; child-only re-execution
-      # helpers, manual live-network cases and not-implemented adapter
-      # placeholder references stay explicitly ignored. The core repro driver
-      # and all OpenAI Chat suites run by default.
-      - name: Test (workspace, all features, all targets)
-        run: cargo test --locked --all-features --all-targets
-
       # Whitespace diagnostic: `git diff --check` reports trailing-whitespace
       # errors in any tracked-file change a step leaves. On a fresh checkout
       # with no drift it is a no-op, which is the point — the authoritative
       # gate below is what actually fails on drift.
-      - name: No whitespace errors in tracked changes
+      - &whitespace
+        name: No whitespace errors in tracked changes
+        if: ${{ !cancelled() }}
         run: git diff --check
 
       # Fail on real drift instead: every step above must leave the working
@@ -90,11 +92,63 @@ jobs:
       # reports both tracked changes and untracked/generated files — it
       # catches tests writing state into the checkout instead of
       # $RUSTSCRIPT_AGENT_TEST_TMP, and any file a step leaves behind.
-      - name: Working tree must stay clean (tracked and untracked)
+      - &clean-tree
+        name: Working tree must stay clean (tracked and untracked)
+        if: ${{ !cancelled() }}
         run: |
           status="$(git status --porcelain)"
           if [[ -n "$status" ]]; then
             echo "::error::working tree is not clean after CI steps:"
             printf '%s\n' "$status"
+            exit 1
+          fi
+
+  rust-tests:
+    name: Rust tests (${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - *checkout
+      - *test-temp
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
+        with:
+          toolchain: '1.99'
+
+      - name: Cache Cargo dependencies and shard build target
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: test-shard-${{ matrix.shard }}
+
+      # Leave libtest's default selection intact, including the ignored
+      # status of child-only re-execution helpers and manual live-network cases.
+      - name: Run Cargo test shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ strategy.job-total }}
+        run: python3 -B .github/scripts/rust-test-shard.py "$SHARD" "$SHARD_COUNT"
+
+      - *whitespace
+      - *clean-tree
+
+  quality:
+    # Preserve the required check name; a skipped gate would be treated as passing.
+    name: fmt, clippy, tests
+    needs: [lint, rust-tests]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful lint and all four test shards
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          TEST_RESULT: ${{ needs.rust-tests.result }}
+        run: |
+          printf 'Lint: %s\nTest matrix: %s\n' "$LINT_RESULT" "$TEST_RESULT"
+          if [[ "$LINT_RESULT" != success || "$TEST_RESULT" != success ]]; then
+            echo '::error::lint and the full test matrix must both succeed'
             exit 1
           fi

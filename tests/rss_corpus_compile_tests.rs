@@ -8,11 +8,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "config-fixture")]
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
+#[cfg(feature = "config-fixture")]
+use rustscript_vm::host_api::HostApiCatalog;
 use rustscript_vm::{
     CompileSourceFileOptions, SourceFlavor, compile_source_at_path_with_flavor_and_options,
-    host_api::HostApiCatalog,
 };
 
 /// Exact fixture entry paths, relative to the crate root. Only these use
@@ -70,21 +74,16 @@ fn catalog_for(relative: &str) -> Arc<HostApiCatalog> {
     }
 }
 
-fn compile_with_catalog(path: &Path, relative: &str, catalog: Arc<HostApiCatalog>) {
-    let source = fs::read_to_string(path).unwrap_or_else(|error| {
-        panic!("read {relative}: {error}");
-    });
+fn compile_rss(path: &Path, relative: &str) -> Result<(), String> {
+    let source = fs::read_to_string(path).map_err(|error| format!("read {relative}: {error}"))?;
+    #[cfg(feature = "config-fixture")]
+    let catalog = catalog_for(relative);
+    #[cfg(not(feature = "config-fixture"))]
+    let catalog = rustscript_agent::agent_host_catalog();
     let options = CompileSourceFileOptions::default().with_host_api_catalog(catalog);
-    compile_source_at_path_with_flavor_and_options(
-        path,
-        &source,
-        SourceFlavor::RustScript,
-        options,
-    )
-    .unwrap_or_else(|error| {
-        panic!("{relative} must compile: {error}");
-    });
-    println!("compiled {relative}");
+    compile_source_at_path_with_flavor_and_options(path, &source, SourceFlavor::RustScript, options)
+        .map(|_| ())
+        .map_err(|error| format!("{relative} must compile: {error}"))
 }
 
 #[test]
@@ -92,32 +91,65 @@ fn bundled_rss_corpus_compiles() {
     let files = all_rss_files();
     assert!(!files.is_empty(), "bundled RSS corpus must not be empty");
 
-    let mut compiled = 0usize;
+    let discovered = files.len();
+    let mut entries = Vec::new();
     #[cfg(not(feature = "config-fixture"))]
-    let mut omitted: Vec<String> = Vec::new();
-
-    for path in &files {
-        let relative = relative_rss(path);
-        #[cfg(feature = "config-fixture")]
-        {
-            compile_with_catalog(path, &relative, catalog_for(&relative));
-            compiled += 1;
-        }
+    let mut omitted = Vec::new();
+    for path in files {
+        let relative = relative_rss(&path);
         #[cfg(not(feature = "config-fixture"))]
-        {
-            if is_fixture_entry(&relative) {
-                omitted.push(relative);
-                continue;
-            }
-            compile_with_catalog(path, &relative, rustscript_agent::agent_host_catalog());
-            compiled += 1;
+        if is_fixture_entry(&relative) {
+            omitted.push(relative);
+            continue;
         }
+        entries.push((path, relative));
     }
 
+    // The test thread and at most one scoped peer share the same queue so a
+    // large source cannot leave the peer waiting on a fixed partition.
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut outcomes = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some((path, relative)) = entries.get(index) else {
+                break;
+            };
+            let result = std::panic::catch_unwind(|| compile_rss(path, relative))
+                .unwrap_or_else(|_| Err(format!("{relative}: compiler worker panicked")));
+            outcomes.push((index, result));
+        }
+        outcomes
+    };
+    let mut outcomes = if thread::available_parallelism().is_ok_and(|count| count.get() >= 2) {
+        thread::scope(|scope| {
+            let peer = scope.spawn(worker);
+            let mut outcomes = worker();
+            outcomes.extend(
+                peer.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+            outcomes
+        })
+    } else {
+        worker()
+    };
+
+    // Verify every index and report successes in discovery order after joining.
+    outcomes.sort_unstable_by_key(|(index, _)| *index);
+    let mut outcomes = outcomes.into_iter();
+    for (expected, (_, relative)) in entries.iter().enumerate() {
+        let (index, result) = outcomes
+            .next()
+            .unwrap_or_else(|| panic!("missing compile result for {relative}"));
+        assert_eq!(index, expected, "wrong compile result index for {relative}");
+        result.unwrap_or_else(|error| panic!("{error}"));
+        println!("compiled {relative}");
+    }
+    assert!(outcomes.next().is_none(), "unexpected extra compile result");
     println!(
-        "rss corpus discovered={} compiled={}",
-        files.len(),
-        compiled
+        "rss corpus discovered={discovered} compiled={}",
+        entries.len()
     );
     #[cfg(not(feature = "config-fixture"))]
     println!("rss corpus fixture-only omitted={omitted:?}");

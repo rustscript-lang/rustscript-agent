@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustscript_vm::{ImportClause, SharedParserOptions, UsePathSegment, parse_source_with_dialect};
 
@@ -1753,7 +1753,7 @@ impl PackageStore {
                     }
                     (callable, program)
                 }
-                _ => compile_package(package)?,
+                _ => compile_package(package, cancel)?,
             };
             check_cancel(cancel)?;
             let imports: Vec<_> = program
@@ -2814,15 +2814,19 @@ fn check_library_string_interface(leaf: &InstalledPackage) -> Result<(), PluginE
     Ok(())
 }
 
+type CompiledPackageExport = (String, Arc<rustscript_vm::Program>);
+
+// Only the current executable's verified builtin can populate this one slot.
+// The full payload (manifest and module bytes) is identified by its verified
+// artifact ID. This path fixes the root/export, dialect, options and exact host
+// catalog for the life of the executable. No store or graph data is retained.
+static BUILTIN_DISPATCH: Mutex<Option<(String, CompiledPackageExport)>> = Mutex::new(None);
+
 fn compile_package(
     package: &InstalledPackage,
-) -> Result<(String, Arc<rustscript_vm::Program>), PluginError> {
-    compile_package_export(package, &package.manifest.entry.export)
-}
-fn compile_package_export(
-    package: &InstalledPackage,
-    export: &str,
-) -> Result<(String, Arc<rustscript_vm::Program>), PluginError> {
+    cancel: Option<&crate::RunCancellation>,
+) -> Result<CompiledPackageExport, PluginError> {
+    let export = package.manifest.entry.export.as_str();
     let host_roots = host_roots();
     let catalog = agent_host_catalog();
     let owned: Vec<(String, String)> = package
@@ -2845,7 +2849,9 @@ fn compile_package_export(
         .iter()
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect();
-    let compiled = closed_bundle::compile_bundled_closed_bundle(
+    // Repeat the closed-tree, catalog parse context and source-budget checks
+    // even when the semantic analysis and code generation can be reused.
+    let bundle = closed_bundle::preflight_bundled_closed_bundle(
         &package.manifest.entry.path,
         &sources,
         ClosedBundleOptions {
@@ -2863,6 +2869,31 @@ fn compile_package_export(
         },
     )
     .map_err(|_| PluginError::new(PluginErrorKind::CompileFailed, package.manifest.id.clone()))?;
+
+    // prepare_inner only hands us verified captures. In particular, the store
+    // assigns executable builtin trust only after matching the embedded payload.
+    let mut slot = (package.trust == PackageTrust::EmbeddingOwnedBuiltin
+        && package.manifest.id == crate::runtime::native_tools::EMBEDDING_PACKAGE_ID
+        && package.manifest.entry.path == "rss/tools/dispatch.rss"
+        && export == "invoke_prepared")
+        .then(|| {
+            BUILTIN_DISPATCH
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+        });
+    check_cancel(cancel)?;
+    if let Some((artifact_id, compiled)) = slot.as_deref().and_then(Option::as_ref)
+        && artifact_id == &package.artifact_id
+    {
+        charge_program(package, &compiled.1)?;
+        return Ok(compiled.clone());
+    }
+
+    #[cfg(test)]
+    policy_tests::PACKAGE_COMPILATIONS.with(|count| count.set(count.get() + 1));
+    let compiled = closed_bundle::compile_preflighted_bundle(bundle).map_err(|_| {
+        PluginError::new(PluginErrorKind::CompileFailed, package.manifest.id.clone())
+    })?;
     let entry = compiled.entry_name.ok_or_else(|| {
         PluginError::new(
             PluginErrorKind::UncoveredExport,
@@ -2870,7 +2901,13 @@ fn compile_package_export(
         )
     })?;
     charge_program(package, &compiled.program)?;
-    Ok((entry, Arc::new(compiled.program)))
+    let compiled = (entry, Arc::new(compiled.program));
+    if let Some(slot) = slot.as_deref_mut()
+        && slot.is_none()
+    {
+        *slot = Some((package.artifact_id.clone(), compiled.clone()));
+    }
+    Ok(compiled)
 }
 
 /// Compile the tool entry together with every verified leaf. All packages
@@ -3162,7 +3199,162 @@ fn host_roots() -> BTreeSet<String> {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+    use crate::runtime::native_tools::EMBEDDING_PACKAGE_ID;
     use ring::signature::KeyPair;
+
+    thread_local! {
+        pub(super) static PACKAGE_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn independent_stores_reuse_only_the_compiled_builtin_dispatcher() {
+        let root = open_root("builtin-compile-reuse");
+        let prepare = |name| {
+            let store = PackageStore::open(root.join(name)).unwrap();
+            store.bind_policy(&super::super::store::InstallAuthorization {
+                admin: false,
+                accepted_publishers: vec![],
+                unsigned_dev_space: None,
+            });
+            store.install_embedding_owned().unwrap();
+            let lock = resolve_tool(&store, EMBEDDING_PACKAGE_ID);
+            assert!(store.prepared_embedding_lock().is_none());
+            let prepared = store.prepare(&lock).unwrap();
+            assert_eq!(store.prepared_embedding_lock(), Some(lock));
+            prepared
+        };
+
+        let first = prepare("first");
+        let first_count = PACKAGE_COMPILATIONS.with(|count| count.get());
+        let second = prepare("second");
+        let total_count = PACKAGE_COMPILATIONS.with(|count| count.get());
+        // Another case can have populated the process-wide slot before this one.
+        assert_eq!(total_count, first_count, "the second store compiled again");
+        assert!(total_count <= 1);
+        assert!(Arc::ptr_eq(
+            &first.program(EMBEDDING_PACKAGE_ID).unwrap(),
+            &second.program(EMBEDDING_PACKAGE_ID).unwrap(),
+        ));
+        assert_eq!(
+            first.entry_callable(EMBEDDING_PACKAGE_ID),
+            second.entry_callable(EMBEDDING_PACKAGE_ID),
+        );
+        assert!(!Arc::ptr_eq(
+            &first.registry(EMBEDDING_PACKAGE_ID).unwrap().unwrap(),
+            &second.registry(EMBEDDING_PACKAGE_ID).unwrap().unwrap(),
+        ));
+        assert!(!Arc::ptr_eq(
+            &first.managed_policy_catalog(EMBEDDING_PACKAGE_ID).unwrap(),
+            &second.managed_policy_catalog(EMBEDDING_PACKAGE_ID).unwrap(),
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn warm_builtin_does_not_admit_corrupt_or_cancelled_captures() {
+        let root = open_root("builtin-cache-verification");
+        let auth = super::super::store::InstallAuthorization {
+            admin: false,
+            accepted_publishers: vec![],
+            unsigned_dev_space: None,
+        };
+        let open = |name| {
+            let store = PackageStore::open(root.join(name)).unwrap();
+            store.bind_policy(&auth);
+            store
+        };
+        let first = open("first");
+        let revision = first.install_embedding_owned().unwrap();
+        let lock = resolve_tool(&first, EMBEDDING_PACKAGE_ID);
+        first.prepare(&lock).unwrap();
+
+        let second = open("second");
+        second.install_embedding_owned().unwrap();
+        let cancel = crate::RunCancellation::with_deadline(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        cancel.request(crate::CancellationReason::Requested);
+        assert_eq!(
+            second
+                .prepare_harness_graph(&lock, &cancel)
+                .unwrap_err()
+                .kind,
+            PluginErrorKind::CompileFailed,
+        );
+        assert!(second.prepared_embedding_lock().is_none());
+
+        let source = root
+            .join("second/artifacts")
+            .join(&revision.artifact_id)
+            .join("sources/rss/tools/dispatch.rss");
+        let mut content = std::fs::read(&source).unwrap();
+        content.push(b'\n');
+        std::fs::write(source, content).unwrap();
+        assert_eq!(
+            second.prepare(&lock).unwrap_err().kind,
+            PluginErrorKind::PathEscape
+        );
+        assert!(second.prepared_embedding_lock().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn warm_builtin_leaves_same_name_signed_tool_and_its_publisher_policy_store_local() {
+        let root = open_root("builtin-cache-signed-control");
+        let first = PackageStore::open(root.join("builtin")).unwrap();
+        first.bind_policy(&super::super::store::InstallAuthorization {
+            admin: false,
+            accepted_publishers: vec![],
+            unsigned_dev_space: None,
+        });
+        let current = first.install_embedding_owned().unwrap();
+        let builtin = first
+            .prepare(&resolve_tool(&first, EMBEDDING_PACKAGE_ID))
+            .unwrap();
+
+        let path = "rss/tools/dispatch.rss";
+        std::fs::create_dir_all(root.join("package/rss/tools")).unwrap();
+        let manifest = stateless_manifest(EMBEDDING_PACKAGE_ID)
+            .replace("run.rss", path)
+            .replace("export: run", "export: invoke_prepared")
+            .replace("    run:", "    invoke_prepared:");
+        let (store, mut auth, revision) = sign_install(
+            &root,
+            EMBEDDING_PACKAGE_ID,
+            &manifest,
+            &[(
+                path,
+                b"pub fn invoke_prepared(context: map) -> int { 73 }\n",
+            )],
+            true,
+        );
+        assert_ne!(revision.artifact_id, current.artifact_id);
+        let lock = resolve_tool(&store, EMBEDDING_PACKAGE_ID);
+        let prepared = store.prepare(&lock).unwrap();
+        assert_eq!(
+            prepared.trust(EMBEDDING_PACKAGE_ID),
+            Some(PackageTrust::AcceptedPublisher)
+        );
+        let program = prepared.program(EMBEDDING_PACKAGE_ID).unwrap();
+        assert!(!Arc::ptr_eq(
+            &program,
+            &builtin.program(EMBEDDING_PACKAGE_ID).unwrap()
+        ));
+        let value = crate::runtime::rss_runner::eval_captured_pure_export(
+            program,
+            prepared.entry_callable(EMBEDDING_PACKAGE_ID).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(value, rustscript_vm::Value::Int(73)));
+
+        auth.accepted_publishers.clear();
+        store.bind_policy(&auth);
+        assert_eq!(
+            store.prepare(&lock).unwrap_err().kind,
+            PluginErrorKind::PublisherUnauthorized
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn captured_policy_closure_is_exact_and_role_and_capture_bound() {
@@ -3312,7 +3504,7 @@ mod policy_tests {
                 );
                 package.trust = trust;
                 assert_eq!(
-                    compile_package(&package).unwrap_err().kind,
+                    compile_package(&package, None).unwrap_err().kind,
                     PluginErrorKind::UnauthorizedHostImport
                 );
             }
@@ -3330,7 +3522,7 @@ mod policy_tests {
         );
         package.trust = PackageTrust::EmbeddingOwnedBuiltin;
         assert_eq!(
-            compile_package(&package).unwrap_err().kind,
+            compile_package(&package, None).unwrap_err().kind,
             PluginErrorKind::UndeclaredDirectEffect
         );
     }

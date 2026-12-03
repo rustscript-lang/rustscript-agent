@@ -100,6 +100,13 @@ pub(crate) struct CompiledClosedBundle {
     pub entry_name: Option<String>,
 }
 
+/// Inputs already checked against the closed module tree and host catalog.
+pub(crate) struct PreflightedClosedBundle<'a> {
+    bundle: BTreeMap<String, String>,
+    entry_path: &'a str,
+    options: ClosedBundleOptions<'a>,
+}
+
 struct BundleImport {
     path: Vec<UsePathSegment>,
     clause: ImportClause,
@@ -116,7 +123,9 @@ pub(crate) fn compile_closed_bundle(
     sources: &[(&str, &str)],
     options: ClosedBundleOptions<'_>,
 ) -> Result<CompiledClosedBundle, ClosedBundleError> {
-    compile_closed_bundle_impl(entry_path, sources, options, false)
+    compile_preflighted_bundle(preflight_closed_bundle(
+        entry_path, sources, options, false,
+    )?)
 }
 
 /// Bundled-resource entry: the SAME shared compiler/admission body, but each
@@ -129,21 +138,29 @@ pub(crate) fn compile_bundled_closed_bundle(
     sources: &[(&str, &str)],
     options: ClosedBundleOptions<'_>,
 ) -> Result<CompiledClosedBundle, ClosedBundleError> {
-    compile_closed_bundle_impl(entry_path, sources, options, true)
+    compile_preflighted_bundle(preflight_bundled_closed_bundle(
+        entry_path, sources, options,
+    )?)
 }
 
-fn compile_closed_bundle_impl(
-    entry_path: &str,
+pub(crate) fn preflight_bundled_closed_bundle<'a>(
+    entry_path: &'a str,
     sources: &[(&str, &str)],
-    options: ClosedBundleOptions<'_>,
+    options: ClosedBundleOptions<'a>,
+) -> Result<PreflightedClosedBundle<'a>, ClosedBundleError> {
+    preflight_closed_bundle(entry_path, sources, options, true)
+}
+
+fn preflight_closed_bundle<'a>(
+    entry_path: &'a str,
+    sources: &[(&str, &str)],
+    options: ClosedBundleOptions<'a>,
     catalog_parse_context: bool,
-) -> Result<CompiledClosedBundle, ClosedBundleError> {
+) -> Result<PreflightedClosedBundle<'a>, ClosedBundleError> {
     if !options.virtual_root.is_absolute() {
         return Err(ClosedBundleError::ImportDenied);
     }
     let limits = options.limits;
-    let virtual_root = options.virtual_root;
-    let entry_export = options.entry_export;
 
     if sources.len() > limits.max_files {
         return Err(ClosedBundleError::SourceTooLarge);
@@ -169,9 +186,9 @@ fn compile_closed_bundle_impl(
             return Err(ClosedBundleError::ImportDenied);
         }
     }
-    let entry = bundle
-        .get(entry_path)
-        .ok_or(ClosedBundleError::ImportDenied)?;
+    if !bundle.contains_key(entry_path) {
+        return Err(ClosedBundleError::ImportDenied);
+    }
     reject_host_collisions(bundle.keys(), options.host_roots)?;
     // The original entry scans modules with their own imports untouched. The
     // bundled entry additionally parses each module under the catalog-derived
@@ -191,7 +208,25 @@ fn compile_closed_bundle_impl(
         );
     }
     preflight_bundle(&bundle, &imports, options.host_roots, limits.max_depth)?;
+    Ok(PreflightedClosedBundle {
+        bundle,
+        entry_path,
+        options,
+    })
+}
 
+pub(crate) fn compile_preflighted_bundle(
+    PreflightedClosedBundle {
+        bundle,
+        entry_path,
+        options,
+    }: PreflightedClosedBundle<'_>,
+) -> Result<CompiledClosedBundle, ClosedBundleError> {
+    let entry = bundle
+        .get(entry_path)
+        .ok_or(ClosedBundleError::ImportDenied)?;
+    let virtual_root = options.virtual_root;
+    let entry_export = options.entry_export;
     let catalog = options.catalog;
     let mut compile_options =
         CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));

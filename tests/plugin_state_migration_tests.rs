@@ -5891,45 +5891,76 @@ struct R2ASetup {
 }
 
 #[cfg(feature = "workspace-io-fault")]
-async fn r2a_setup(label: &str) -> R2ASetup {
+struct R2ABase {
+    fixture: Fixture,
+    http: Arc<Http>,
+    persistence: Arc<GatewayPersistence>,
+    store: PluginStateStore,
+}
+
+#[cfg(feature = "workspace-io-fault")]
+async fn r2a_base(label: &str) -> R2ABase {
     let fixture = open_managed_run_state_fixture(label);
     let http = Arc::new(Http::bind(fixture.state.clone()).await);
-    let _graph1 = run_state_plugin(&http, &fixture.token).await;
-    let session_id = create_session(&http, &fixture.token).await;
-    let other_session = create_session(&http, &fixture.token).await;
-    let q_session = create_session(&http, &fixture.token).await;
-    for sid in [&session_id, &other_session, &q_session] {
-        let provider = rustscript_agent::ScriptedProvider::new();
-        script_state_turns(&provider);
-        fixture
-            .state
-            .service()
-            .inject_provider_host(Arc::new(provider.clone()));
-        let run = admit_state_run(&http, &fixture.token, sid, &provider).await;
-        assert_eq!(
-            wait_run_any_terminal(&fixture.state, &run).await,
-            "completed",
-            "baseline schema1 run"
-        );
+    run_state_plugin(&http, &fixture.token).await;
+    let persistence = fixture.state.persistence().unwrap();
+    let store = PluginStateStore::open(Arc::clone(&persistence));
+    R2ABase {
+        fixture,
+        http,
+        persistence,
+        store,
     }
-    let (graph2, _) =
-        activate_state_package(&http, &fixture.token, "package-staterun2", "2.0.0").await;
-    // Move the controlled session to schema 2 before the target run so its
-    // admission has no migration candidate of its own.
+}
+
+#[cfg(feature = "workspace-io-fault")]
+async fn r2a_seed_session(base: &R2ABase, session: &str, expected_schema: u32) -> (String, u64) {
     let provider = rustscript_agent::ScriptedProvider::new();
     script_state_turns(&provider);
-    fixture
+    base.fixture
         .state
         .service()
         .inject_provider_host(Arc::new(provider.clone()));
-    let schema2_run = admit_state_run(&http, &fixture.token, &session_id, &provider).await;
+    let run = admit_state_run(&base.http, &base.fixture.token, session, &provider).await;
     assert_eq!(
-        wait_run_any_terminal(&fixture.state, &schema2_run).await,
+        wait_run_any_terminal(&base.fixture.state, &run).await,
         "completed",
-        "schema2 baseline run"
+        "baseline schema {expected_schema} run"
     );
-    let persistence = fixture.state.persistence().unwrap();
-    let store = PluginStateStore::open(Arc::clone(&persistence));
+    (run, provider.call_count())
+}
+
+#[cfg(feature = "workspace-io-fault")]
+async fn r2a_activate_graph2(base: &R2ABase) -> String {
+    let (graph2, _) = activate_state_package(
+        &base.http,
+        &base.fixture.token,
+        "package-staterun2",
+        "2.0.0",
+    )
+    .await;
+    graph2
+}
+
+#[cfg(feature = "workspace-io-fault")]
+async fn r2a_setup(label: &str) -> R2ASetup {
+    let base = r2a_base(label).await;
+    let session_id = create_session(&base.http, &base.fixture.token).await;
+    let other_session = create_session(&base.http, &base.fixture.token).await;
+    let q_session = create_session(&base.http, &base.fixture.token).await;
+    for sid in [&session_id, &other_session, &q_session] {
+        r2a_seed_session(&base, sid, 1).await;
+    }
+    let graph2 = r2a_activate_graph2(&base).await;
+    // Move the controlled session to schema 2 before the target run so its
+    // admission has no migration candidate of its own.
+    let (schema2_run, _) = r2a_seed_session(&base, &session_id, 2).await;
+    let R2ABase {
+        fixture,
+        http,
+        persistence,
+        store,
+    } = base;
     R2ASetup {
         fixture,
         http,
@@ -5938,6 +5969,56 @@ async fn r2a_setup(label: &str) -> R2ASetup {
         q_session,
         graph2,
         schema2_run,
+        persistence,
+        store,
+    }
+}
+
+#[cfg(feature = "workspace-io-fault")]
+struct R2BAdmissionSetup {
+    fixture: Fixture,
+    http: Arc<Http>,
+    q_session: String,
+    graph2: String,
+    persistence: Arc<GatewayPersistence>,
+    store: PluginStateStore,
+}
+
+#[cfg(feature = "workspace-io-fault")]
+async fn r2b_admission_setup(label: &str) -> R2BAdmissionSetup {
+    let base = r2a_base(label).await;
+    let q_session = create_session(&base.http, &base.fixture.token).await;
+    let (_, provider_calls) = r2a_seed_session(&base, &q_session, 1).await;
+    assert_eq!(
+        provider_calls, 2,
+        "schema-1 seed must run the tool and finish"
+    );
+    let graph2 = r2a_activate_graph2(&base).await;
+    let key = base
+        .store
+        .session_root_key(&q_session, "org.rustscript.test.staterun")
+        .expect("schema-1 seed root lookup")
+        .expect("schema-1 seed root key");
+    let root = base
+        .store
+        .root(&key)
+        .expect("seed lookup")
+        .expect("seed root");
+    assert_eq!(
+        root.schema, 1,
+        "the tracked session must still need migration"
+    );
+    let R2ABase {
+        fixture,
+        http,
+        persistence,
+        store,
+    } = base;
+    R2BAdmissionSetup {
+        fixture,
+        http,
+        q_session,
+        graph2,
         persistence,
         store,
     }
@@ -6374,7 +6455,7 @@ async fn r2a_guest_prepared_state_object_survives_collector() {
 async fn r2b_queued_admission_owner_survives_caller_timeout() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let env = r2a_setup("r2b-queued").await;
+    let env = r2b_admission_setup("r2b-queued").await;
     let candidate_id = Arc::new(std::sync::Mutex::new(None::<String>));
     let candidate_slot = Arc::clone(&candidate_id);
     env.fixture
@@ -6542,7 +6623,7 @@ async fn r2b_queued_admission_owner_survives_caller_timeout() {
 async fn r2b_inflight_candidate_put_owner_covers_unknown_caller() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let env = r2a_setup("r2b-inflight").await;
+    let env = r2b_admission_setup("r2b-inflight").await;
     let reserved_id = Arc::new(std::sync::Mutex::new(None::<String>));
     let reserved_slot = Arc::clone(&reserved_id);
     env.persistence

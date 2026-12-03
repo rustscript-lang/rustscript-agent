@@ -1942,15 +1942,14 @@ fn arm_publication_race(state: &AgentGatewayState, run: &str, root: &Path) {
 }
 
 #[cfg(target_os = "linux")]
-#[path = "fixtures/acp_policy/build.rs"]
+#[path = "fixtures/acp_policy/gateway_build.rs"]
 mod acp_fixture;
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn configured_acp_is_exposed_to_the_admitted_rss_model() {
     let fixture = GatewayFixture::new("acp");
-    let peer = fixture.root.join("acp-peer");
-    acp_fixture::compile_policy_agent(&peer);
+    let peer = acp_fixture::install_policy_agent(&fixture.root);
     let config = fixture.home.join("config.yaml");
     writeln!(
         fs::OpenOptions::new().append(true).open(config).unwrap(),
@@ -1999,8 +1998,7 @@ fn model_tool_schema(tool: &Value) -> Value {
 
 #[cfg(target_os = "linux")]
 fn configure_acp(fixture: &GatewayFixture, extra: &[&str]) {
-    let peer = fixture.root.join("acp-peer");
-    acp_fixture::compile_policy_agent(&peer);
+    let peer = acp_fixture::install_policy_agent(&fixture.root);
     let mut args = vec![
         json!("--spawn-log"),
         json!(fixture.root.join("spawns")),
