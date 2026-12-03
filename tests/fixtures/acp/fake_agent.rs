@@ -79,9 +79,12 @@ struct Harness {
 impl Harness {
     fn record(&mut self, event: &str, data: Value) {
         if let Some(file) = self.events.as_mut() {
-            let line = json!({ "event": event, "data": data });
-            let _ = writeln!(file, "{line}");
-            let _ = file.flush();
+            // Tests read the log while this peer is running and may terminate
+            // it during shutdown. Append the JSON and delimiter together.
+            let mut line = serde_json::to_vec(&json!({ "event": event, "data": data }))
+                .expect("serialize fixture event");
+            line.push(b'\n');
+            file.write_all(&line).expect("append fixture event");
         }
     }
 
