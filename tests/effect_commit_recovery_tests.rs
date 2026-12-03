@@ -53,7 +53,11 @@ fn assert_managed_canonical_readback(state: &AgentGatewayState, run: &str) {
 }
 
 fn response(call: Option<Value>) -> Value {
-    json!({"text":if call.is_some() { "" } else { "done" },"tool_calls":call.into_iter().collect::<Vec<_>>(),"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"reasoning":"","stop_reason":"stop"})
+    response_with_calls(call.into_iter().collect())
+}
+
+fn response_with_calls(calls: Vec<Value>) -> Value {
+    json!({"text":if calls.is_empty() { "done" } else { "" },"tool_calls":calls,"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"reasoning":"","stop_reason":"stop"})
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -928,11 +932,22 @@ impl ManagedFixture {
         }
     }
     async fn calls(&self, calls: Vec<Value>) -> rustscript_agent::AdmittedRun {
+        self.run_with_provider(Self::serial_provider(calls)).await
+    }
+
+    fn serial_provider(calls: Vec<Value>) -> Arc<ScriptedProvider> {
         let provider = Arc::new(ScriptedProvider::new());
         for call in calls {
             provider.push_ok(response(Some(call)));
         }
         provider.push_ok(response(None));
+        provider
+    }
+
+    async fn run_with_provider(
+        &self,
+        provider: Arc<ScriptedProvider>,
+    ) -> rustscript_agent::AdmittedRun {
         self.state.service().inject_provider_host(provider);
         let run = self
             .state

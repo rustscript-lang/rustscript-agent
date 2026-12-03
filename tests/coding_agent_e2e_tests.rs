@@ -947,9 +947,43 @@ async fn default_gateway_file_path_dispatches_read_file_through_main() {
     fs::write(workspace.join("notes.txt"), "alpha-e2e\n").expect("notes");
     let state = AgentGatewayState::new(AgentGatewayConfig::default())
         .expect("default gateway must compile bundled main.rss");
+    assert_builtin_file_read(&state, &workspace, "alpha-e2e").await;
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn independent_durable_gateways_dispatch_builtin_reads_in_their_own_workspaces() {
+    let root = test_temp_root().join(format!(
+        "arch-durable-file-{}-{}",
+        std::process::id(),
+        FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed),
+    ));
+    // Hold the first Gateway alive during the second independent initialization.
+    let first = root.join("first");
+    let second = root.join("second");
+    for (workspace, marker) in [(&first, "first-workspace"), (&second, "second-workspace")] {
+        fs::create_dir_all(workspace).expect("workspace");
+        fs::write(workspace.join("notes.txt"), marker).expect("notes");
+    }
+    let open = |workspace: &Path| {
+        AgentGatewayState::with_sqlite_path(
+            AgentGatewayConfig::default(),
+            workspace.join("gateway.sqlite"),
+        )
+        .expect("independent durable Gateway")
+    };
+    let first_state = open(&first);
+    let second_state = open(&second);
+    assert_builtin_file_read(&first_state, &first, "first-workspace").await;
+    assert_builtin_file_read(&second_state, &second, "second-workspace").await;
+    drop((first_state, second_state));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+async fn assert_builtin_file_read(state: &AgentGatewayState, workspace: &Path, marker: &str) {
     let service = state.service();
     service
-        .set_run_limits(RunLimits::new(8, 8, 64 * 1024, &workspace).expect("limits"))
+        .set_run_limits(RunLimits::new(8, 8, 64 * 1024, workspace).expect("limits"))
         .expect("limits");
     service
         .set_provider_profile(ProviderProfile::builtin("local-agent").expect("profile"))
@@ -1008,10 +1042,9 @@ async fn default_gateway_file_path_dispatches_read_file_through_main() {
         .expect("read_file tool_result must be durable");
     let text = format!("{tool_result}");
     assert!(
-        text.contains("alpha-e2e"),
+        text.contains(marker),
         "durable read result must contain file bytes: {text}"
     );
-    let _ = std::fs::remove_dir_all(&workspace);
 }
 
 #[tokio::test(flavor = "multi_thread")]
