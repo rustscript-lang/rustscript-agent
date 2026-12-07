@@ -113,6 +113,33 @@ test('both documents expose the same complete three-pillar content contract', as
   assert.deepEqual(externalHrefs(pages.zh), externalHrefs(pages.en));
 });
 
+test('both routes omit the limitations section and pre-release copy while retaining the closing actions', async () => {
+  const pages = await readPages();
+  const forbiddenCopy = {
+    en: [/What doesn't work yet/i, /\bKnown limits\b/i, /\bpre-v1\b/i, /Full list in docs\/status\.md/i],
+    zh: [/已知限制/, /这些还没做完/, /v1\s*之前/, /完整列表见 docs\/status\.md/],
+  };
+  const closingLinks = [
+    'https://github.com/rustscript-lang/rustscript-agent',
+    'https://github.com/rustscript-lang/rustscript-agent/tree/master/docs',
+    'https://rustscript.org/blog',
+  ].sort();
+
+  for (const [locale, html] of Object.entries(pages)) {
+    assert.ok(!ids(html).has('limits'), `${locale} retains the former limitations anchor`);
+    assert.ok(!ids(html).has('limits-title'), `${locale} retains the former limitations heading`);
+    for (const pattern of forbiddenCopy[locale]) {
+      assert.doesNotMatch(textContent(html), pattern, `${locale} retains obsolete copy: ${pattern}`);
+    }
+    const closing = html.match(/<section class="closing"[\s\S]*?<\/section>/)?.[0];
+    assert.ok(closing, `${locale} must retain its closing section`);
+    assert.deepEqual(externalHrefs(closing), closingLinks, `${locale} closing actions changed`);
+  }
+
+  assert.match(pages.en, /<h2 id="closing-title">Open source\.<br><em>Try it now\.<\/em><\/h2>/);
+  assert.match(pages.zh, /<h2 id="closing-title">开源。<br><em>现在试用。<\/em><\/h2>/);
+});
+
 test('both documents have complete normalized ID and interaction-hook parity', async () => {
   const pages = await readPages();
   assert.deepEqual(idList(pages.zh), idList(pages.en));
@@ -243,7 +270,7 @@ test('every visible descriptive paragraph uses concise single-line presentation'
   for (const [locale, html] of Object.entries(pages)) {
     const paragraphs = [...html.matchAll(/<p\b([^>]*)>([\s\S]*?)<\/p>/gi)];
     const visibleDescriptions = paragraphs.filter(match => !/\bclass="[^"]*\bsr-only\b/i.test(match[1]));
-    assert.equal(visibleDescriptions.length, 22, `${locale} descriptive paragraph inventory changed`);
+    assert.equal(visibleDescriptions.length, 19, `${locale} descriptive paragraph inventory changed`);
     for (const match of visibleDescriptions) {
       assert.match(match[1], /\bclass="[^"]*\bdescription-line\b/i, `${locale} description lacks the shared line contract`);
       assert.ok(textContent(match[2]).length <= limits[locale], `${locale} description is too long: ${textContent(match[2])}`);
@@ -262,11 +289,9 @@ test('every visible descriptive paragraph uses concise single-line presentation'
     'New runs pick up the active graph at admission.',
     'Commit with a receipt, or keep the conflict.',
     'Running sessions keep their version.',
-    'Repaired on restart; terminal retries stop.',
   ]) {
     assert.match(pages.en, new RegExp(copy.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   }
-  assert.match(pages.zh, /重启时修复；已终止的不再重试。/);
   assert.match(pages.zh, /提交得到收据，冲突则保留。/);
   assert.match(pages.zh, /进行中的会话保持原版本。/);
 });
