@@ -8,7 +8,9 @@
 
 use super::*;
 use crate::AgentGatewayState;
-use crate::plugins::InstallAuthorization;
+use crate::plugins::{InstallAuthorization, PackageTrust, PluginControlStore, PublisherKey};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -21,6 +23,9 @@ struct ColdExtensionRun {
     service: Arc<AgentService>,
     provider: crate::ScriptedProvider,
     run_id: String,
+    graph_id: String,
+    wordcount_artifact: String,
+    store_root: PathBuf,
 }
 
 fn phase_root(label: &str) -> PathBuf {
@@ -183,12 +188,16 @@ lifecycle: '{}'\n",
     let provider = crate::ScriptedProvider::new();
     provider.push_ok(stop_turn());
     service.inject_provider_host(Arc::new(provider.clone()));
-    service
+    let installed = service
         .install_controlled_plugin(&json!({
             "package": "dev/wordcount",
             "deployment_space": "owner-space"
         }))
         .expect("install extension");
+    let wordcount_artifact = installed["artifact_id"]
+        .as_str()
+        .expect("captured wordcount artifact id")
+        .to_string();
     let resolved = service
         .resolve_controlled_graph(&json!({
             "roots": [
@@ -234,7 +243,289 @@ lifecycle: '{}'\n",
         service,
         provider,
         run_id,
+        graph_id,
+        wordcount_artifact,
+        store_root: crate::plugins::trusted_tool_package_root(&root.join("gateway.sqlite")),
     }
+}
+
+fn artifact_revocation_phase_root(phase: &str) -> PathBuf {
+    let root =
+        PathBuf::from(std::env::var_os("RUSTSCRIPT_AGENT_TEST_TMP").expect("assigned test temp"))
+            .join("restore-artifact-and-revocation-fixtures")
+            .join(phase)
+            .join(Uuid::new_v4().simple().to_string());
+    std::fs::create_dir_all(&root).expect("artifact revocation phase fixture");
+    root
+}
+
+fn signed_fixture_config(workspace: &Path) -> String {
+    format!(
+        "version: 1\n\
+model:\n  \
+provider: local-test\n  \
+model: synthetic\n\
+providers:\n  \
+local-test:\n    \
+protocol: codex-responses\n    \
+base_url: https://127.0.0.1:1\n\
+workspaces:\n  \
+allowed_roots:\n    \
+- '{}'\n  \
+default: '{}'\n  \
+named:\n    \
+lifecycle: '{}'\n",
+        workspace.display(),
+        workspace.display(),
+        workspace.display()
+    )
+}
+
+/// Admits one signed, solo stateless tool graph. The production `revoke_graph`
+/// API accepts exactly this supported topology, so a real signed deployment can
+/// be revoked without weakening any verification.
+async fn signed_tool_only_run_at(root: PathBuf) -> ColdExtensionRun {
+    let home = root.join("workspace-home");
+    let workspace = root.join("workspace");
+    let source = root.join("controlled-source");
+    let package = source.join("signed").join("wordcount");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    write_package(&package);
+    // The signed stateless ToolOnly topology revokes through the production
+    // API only when the package captures the managed catalog export. Declare
+    // the read effect that established signed fixtures use; the wordcount body
+    // itself stays pure and imports no host capability.
+    std::fs::write(
+        package.join("manifest.yaml"),
+        format!(
+            "format: rustscript.plugin/v1\n\
+id: {WORDCOUNT_ID}\n\
+version: 1.0.0\n\
+kind: tool\n\
+runtime: \">=0.1.0, <0.2.0\"\n\
+contract: agent.tool/v1\n\
+host_abi: agent.cap/v1\n\
+entry:\n  \
+path: run.rss\n  \
+export: run\n\
+dependencies: []\n\
+capabilities:\n  \
+- workspace.read\n\
+effects:\n  \
+contract: agent.effects/v1\n  \
+entries:\n    \
+run:\n      \
+direct:\n        \
+- kind: workspace.fs.read\n          \
+scope: bound_workspace\n          \
+recovery: none\n      \
+delegated: []\n"
+        ),
+    )
+    .expect("signed manifest");
+    std::fs::write(
+        package.join("catalog.rss"),
+        include_bytes!("../../rss/tools/types.rss"),
+    )
+    .expect("signed catalog");
+    // A signed stateless ToolOnly package is compiled through the closed typed
+    // bundle path. The revocation case only needs a genuinely signed, admitted
+    // deployment; use the established identity entry so no fixture-only dialect
+    // differs from that path.
+    std::fs::write(
+        package.join("run.rss"),
+        "pub fn run(context: map) -> map { context }\n",
+    )
+    .expect("signed entry");
+    // The signed ToolOnly bundle compiles every source file as RSS, so the
+    // extension-only tool descriptor must not remain in this package.
+    std::fs::remove_file(package.join("tool.yaml")).expect("remove extension descriptor");
+    std::fs::write(home.join("config.yaml"), signed_fixture_config(&workspace))
+        .expect("workspace config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let signed = source.join("signed");
+        for path in [&root, &home, &workspace, &source, &signed, &package] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .expect("private fixture mode");
+        }
+    }
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).expect("publisher key");
+    let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).expect("publisher key");
+    let auth = InstallAuthorization {
+        admin: true,
+        accepted_publishers: vec![PublisherKey {
+            publisher: "org.example".to_string(),
+            verifying_key: pair.public_key().as_ref().to_vec(),
+        }],
+        unsigned_dev_space: None,
+    };
+    let config = AgentGatewayConfig {
+        bearer_token: Some("owner-control-token".into()),
+        ..AgentGatewayConfig::default()
+    };
+    let state = AgentGatewayState::with_sqlite_path(config, root.join("gateway.sqlite"))
+        .expect("sqlite state")
+        .with_workspace_home(&home)
+        .with_plugin_control(auth, source, "owner-space")
+        .expect("plugin control");
+    let service = state.service();
+    let store = service.tool_store().expect("signed tool store");
+    let payload = store
+        .signature_payload(&package)
+        .expect("signed package payload");
+    std::fs::write(
+        package.join("signature.ed25519"),
+        pair.sign(&payload).as_ref(),
+    )
+    .expect("publisher signature");
+    let installed = service
+        .install_controlled_plugin(&json!({
+            "package": "signed/wordcount",
+            "deployment_space": "owner-space"
+        }))
+        .expect("install signed wordcount");
+    assert_eq!(installed["trust"], "accepted_publisher", "{installed}");
+    let wordcount_artifact = installed["artifact_id"]
+        .as_str()
+        .expect("captured signed artifact id")
+        .to_string();
+    let resolved = service
+        .resolve_controlled_graph(&json!({
+            "roots": [
+                {"id": WORDCOUNT_ID, "version": "1.0.0"}
+            ],
+            "tool_package": WORDCOUNT_ID,
+            "extensions": [],
+            "deployment_space": "owner-space"
+        }))
+        .expect("resolve signed tool-only graph");
+    let graph_id = resolved["graph_id"].as_str().expect("graph id").to_string();
+    let prepared = service
+        .prepare_controlled_graph(&graph_id)
+        .expect("prepare signed tool-only graph");
+    assert_eq!(prepared["executable"], true, "{prepared}");
+    service
+        .activate_controlled_graph(&json!({
+            "graph_id": graph_id,
+            "deployment_space": "owner-space",
+            "expected_generation": 0
+        }))
+        .expect("activate signed tool-only graph");
+    let provider = crate::ScriptedProvider::new();
+    provider.push_ok(stop_turn());
+    service.inject_provider_host(Arc::new(provider.clone()));
+    let admitted = service
+        .admit_external_with_workspace_selector(
+            AdmitRunRequest {
+                input: json!({"message": "count restore"}),
+                session_id: None,
+                platform: "late-recovery-cancel".to_string(),
+                ..AdmitRunRequest::default()
+            },
+            Some("name:lifecycle".to_string()),
+        )
+        .await
+        .expect("admit original signed run");
+    let run_id = admitted.run_id.clone();
+    assert!(
+        service.run_registry_snapshot(&run_id).is_some(),
+        "admission must publish the original executable snapshot"
+    );
+    ColdExtensionRun {
+        state,
+        service,
+        provider,
+        run_id,
+        graph_id,
+        wordcount_artifact,
+        store_root: crate::plugins::trusted_tool_package_root(&root.join("gateway.sqlite")),
+    }
+}
+
+fn persisted_deadline_at_ms(service: &AgentService, run_id: &str) -> u64 {
+    let context = service.run_context(run_id).expect("frozen run context");
+    context
+        .metadata
+        .get("deadline_at_ms")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })
+        .expect("persisted run deadline")
+}
+
+fn assert_persisted_clock_open(service: &AgentService, run_id: &str) {
+    let deadline_at_ms = persisted_deadline_at_ms(service, run_id);
+    let cancel = RunCancellation::from_wall_deadline_ms(deadline_at_ms, timestamp());
+    assert!(
+        clock_still_open(&cancel),
+        "the original clock must still be open at the restore entry"
+    );
+}
+
+fn assert_restore_rejected_without_execution(
+    service: &AgentService,
+    provider: &crate::ScriptedProvider,
+    run_id: &str,
+    expected_message: &str,
+) {
+    let events = service.run_events(run_id);
+    let terminal = events.iter().rev().find(|event| {
+        matches!(
+            event["event"].as_str(),
+            Some("run.cancelled" | "run.failed" | "run.completed")
+        )
+    });
+    assert_eq!(
+        terminal.and_then(|event| event["event"].as_str()),
+        Some("run.failed"),
+        "an open-clock missing artifact or revocation must fail closed, not execute: {events:?}"
+    );
+    let terminal = terminal.expect("terminal event");
+    assert_eq!(
+        terminal["data"]["error_code"], "tool_pin_unavailable",
+        "the restore rejection keeps the existing pin failure code: {events:?}"
+    );
+    assert_eq!(
+        terminal["data"]["error_message"], expected_message,
+        "the restore rejection must preserve its typed category: {events:?}"
+    );
+    assert!(
+        events.iter().all(|event| event["event"] != "run.cancelled"),
+        "a missing artifact or revocation must not be rewritten as cancellation: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| { !event["event"].as_str().unwrap_or("").starts_with("tool.") }),
+        "no tool lifecycle may run after a rejected restore: {events:?}"
+    );
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "a rejected restore must not publish a provider request"
+    );
+    assert!(
+        service.handle(run_id).is_none(),
+        "a rejected restore must not publish a run handle or executable pin"
+    );
+    assert!(
+        service.run_registry_snapshot(run_id).is_none(),
+        "a rejected restore must not install an executable registry"
+    );
+    let status = service
+        .inner
+        .store
+        .read()
+        .runs
+        .get(run_id)
+        .map(|run| run.status.clone());
+    assert_eq!(status.as_deref(), Some("failed"));
 }
 
 fn evict_for_cold_restore(service: &AgentService, run_id: &str) {
@@ -389,8 +680,9 @@ fn drop_admission_registry(service: &AgentService, run_id: &str) {
         .remove(run_id);
 }
 
-// `revoke_graph` rejects this unsigned extension lock, so revocation is not
-// forced through a store mutation.
+// `revoke_graph` rejects this unsigned extension lock, so the deadline case
+// below does not force revocation through a store mutation. The signed ToolOnly
+// negative control further down exercises the production mutation API directly.
 
 #[tokio::test]
 async fn already_expired_original_restores_as_deadline() {
@@ -794,6 +1086,159 @@ async fn restore_cache_ownership_loser_and_resume_do_not_replace_winner_snapshot
             .is_some_and(|handle| handle.pinned_tool.is_some()),
         "resume must not delete the winner handle"
     );
+    fixture.service.shutdown().await.expect("shutdown");
+    drop(fixture.state);
+}
+
+/// Negative control: a cold original run whose captured extension artifact was
+/// removed from the store must fail closed. The lock, the surviving builtin
+/// trust, and the original clock are unchanged, so the refusal is the missing
+/// artifact category, not revocation or a closed clock.
+#[tokio::test]
+async fn restore_missing_artifact_rejects_without_executable_registry() {
+    let fixture = extension_run_at(artifact_revocation_phase_root("missing-artifact")).await;
+    let persistence = fixture.state.persistence().expect("persistence");
+    let control = PluginControlStore::new(&persistence);
+    let lock_before = control
+        .load_lock(&fixture.graph_id)
+        .expect("graph lock before removal")
+        .lock;
+    let activation_before = control.activation().expect("activation before removal");
+    let store = fixture.service.tool_store().expect("tool store");
+    let wordcount_before = store
+        .read_installed(&fixture.wordcount_artifact)
+        .expect("wordcount artifact before removal");
+    assert_eq!(wordcount_before.manifest.id, WORDCOUNT_ID);
+    assert_eq!(
+        wordcount_before.trust,
+        PackageTrust::DevUnsigned,
+        "the unsigned dev artifact must be recorded as dev-unsigned before removal"
+    );
+    let embedding_artifact = lock_before
+        .packages
+        .iter()
+        .find(|package| package.id == EMBEDDING_PACKAGE)
+        .expect("embedding package in the lock")
+        .artifact_id
+        .clone();
+    let embedding_before = store
+        .read_installed(&embedding_artifact)
+        .expect("embedding artifact before removal");
+
+    evict_for_cold_restore(&fixture.service, &fixture.run_id);
+    assert_persisted_clock_open(&fixture.service, &fixture.run_id);
+
+    let artifact_dir = fixture
+        .store_root
+        .join("artifacts")
+        .join(&fixture.wordcount_artifact);
+    std::fs::remove_dir_all(&artifact_dir).expect("remove the captured wordcount artifact");
+    assert!(!artifact_dir.exists(), "the captured artifact must be gone");
+    assert!(
+        store.read_installed(&fixture.wordcount_artifact).is_err(),
+        "the store must observe the missing captured artifact before restore"
+    );
+
+    Arc::clone(&fixture.service)
+        .run_worker(fixture.run_id.clone(), String::new())
+        .await;
+    assert_restore_rejected_without_execution(
+        &fixture.service,
+        &fixture.provider,
+        &fixture.run_id,
+        "plugin_artifact_unavailable",
+    );
+
+    let lock_after = control
+        .load_lock(&fixture.graph_id)
+        .expect("graph lock after rejection")
+        .lock;
+    assert_eq!(
+        lock_after, lock_before,
+        "a missing artifact must not rewrite the persisted graph lock"
+    );
+    assert_eq!(
+        control.activation().expect("activation after rejection"),
+        activation_before,
+        "a missing artifact must not move the activation pointer"
+    );
+    let embedding_after = store
+        .read_installed(&embedding_artifact)
+        .expect("surviving embedding artifact after rejection");
+    assert_eq!(
+        embedding_after.trust, embedding_before.trust,
+        "a missing extension artifact must not change the surviving builtin trust"
+    );
+
+    fixture.service.shutdown().await.expect("shutdown");
+    drop(fixture.state);
+}
+
+/// Negative control: after the durable run pin, the production revocation API
+/// tombstones the signed supported graph. Recovery must refuse with the
+/// revocation category, distinct from both missing artifacts and a closed
+/// clock, and must publish no executable authority.
+#[tokio::test]
+async fn restore_revoked_graph_rejects_without_executable_registry() {
+    let fixture = signed_tool_only_run_at(artifact_revocation_phase_root("revoked-graph")).await;
+    let persistence = fixture.state.persistence().expect("persistence");
+    let control = PluginControlStore::new(&persistence);
+    let lock_before = control
+        .load_lock(&fixture.graph_id)
+        .expect("graph lock before revocation")
+        .lock;
+    let activation_before = control.activation().expect("activation before revocation");
+    let store = fixture.service.tool_store().expect("tool store");
+    assert!(
+        fixture
+            .service
+            .run_registry_snapshot(&fixture.run_id)
+            .is_some(),
+        "the admitted signed run must start with an executable snapshot"
+    );
+
+    evict_for_cold_restore(&fixture.service, &fixture.run_id);
+    assert_persisted_clock_open(&fixture.service, &fixture.run_id);
+
+    let revocation = control
+        .revoke_graph(store.as_ref(), &fixture.graph_id)
+        .expect("production graph revocation");
+    assert_eq!(revocation.graph_id, fixture.graph_id);
+    assert_eq!(
+        control
+            .graph_revocation(&fixture.graph_id)
+            .expect("durable revocation read")
+            .expect("revocation row")
+            .graph_id,
+        fixture.graph_id,
+        "the production API must durably tombstone the signed graph"
+    );
+    assert_persisted_clock_open(&fixture.service, &fixture.run_id);
+
+    Arc::clone(&fixture.service)
+        .run_worker(fixture.run_id.clone(), String::new())
+        .await;
+    assert_restore_rejected_without_execution(
+        &fixture.service,
+        &fixture.provider,
+        &fixture.run_id,
+        "plugin_graph_revoked",
+    );
+
+    let lock_after = control
+        .load_lock(&fixture.graph_id)
+        .expect("graph lock after rejection")
+        .lock;
+    assert_eq!(
+        lock_after, lock_before,
+        "revocation tombstones the graph id only and must not rewrite the lock"
+    );
+    assert_eq!(
+        control.activation().expect("activation after rejection"),
+        activation_before,
+        "revocation must not move the activation pointer"
+    );
+
     fixture.service.shutdown().await.expect("shutdown");
     drop(fixture.state);
 }
