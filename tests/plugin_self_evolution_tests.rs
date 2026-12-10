@@ -314,6 +314,34 @@ fn m4_tool_block_text(messages: &Value, call_id: &str) -> String {
     panic!("missing persisted tool_result block {call_id}: {messages}");
 }
 
+/// Model-visible text of one tool result: the `content` string the agent
+/// replays into the next provider request. The durable `result` field is not
+/// enough for a live model, so assertions about model visibility use this.
+fn tool_result_content(messages: &Value, call_id: &str) -> String {
+    let rows = messages
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| messages.as_array())
+        .unwrap_or_else(|| panic!("messages have no rows: {messages}"));
+    for message in rows {
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                && block.get("tool_call_id").and_then(Value::as_str) == Some(call_id)
+            {
+                return block
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+            }
+        }
+    }
+    panic!("missing persisted tool_result content {call_id}: {messages}");
+}
+
 fn run_pin(config: &AgentGatewayConfig, db: &Path, run_id: &str) -> Value {
     let persistence =
         rustscript_agent::GatewayPersistence::open(config, db).expect("reopen pin store");
@@ -7251,6 +7279,19 @@ async fn m5_deterministic_full_chain_acceptance() {
     );
     let approval_id = approval_ids[0].clone();
 
+    // The model-visible tool content must carry the staged binding: a live
+    // model only continues the chain when it can read the approval id and the
+    // generation facts from the tool result itself.
+    let staged_content = tool_result_content(&after_stage["messages"], "m5-stage");
+    assert!(
+        staged_content.contains(&approval_id),
+        "staged tool content must name the approval id: {staged_content}"
+    );
+    assert!(
+        staged_content.contains("\"target_generation\""),
+        "staged tool content must carry the generation facts: {staged_content}"
+    );
+
     // -- Step 2: staging froze a `human_pending` approval whose binding is
     // server-computed and whose preview names the whole change.
     let binding = service
@@ -7397,6 +7438,11 @@ async fn m5_deterministic_full_chain_acceptance() {
     assert!(
         after_activate_text.contains(&graph_a),
         "activation receipt must bind the staged candidate graph: {after_activate_text}"
+    );
+    let activation_content = tool_result_content(&after_activate["messages"], "m5-act");
+    assert!(
+        activation_content.contains("\"generation\"") && activation_content.contains(&graph_a),
+        "activation tool content must carry the receipt to the model: {activation_content}"
     );
     // Replaying the same approval in its owning run returns the original
     // receipt and creates no second generation.
