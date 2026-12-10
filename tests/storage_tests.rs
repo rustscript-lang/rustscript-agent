@@ -1876,9 +1876,9 @@ fn migrations_are_transactional_idempotent_and_upgrade_from_released_versions() 
 /// A v6 store with legacy activation rows opens at v7 with empty-space
 /// rows; the first bind to the configured space backfills the pointer
 /// and every history row to that space inside the bind transaction.
-/// History reads stay space-filtered (a missing space is a mismatch
-/// error, never an unfiltered scan), and a later bind to another space
-/// is refused with zero writes.
+/// History reads stay space-filtered (once bound, a missing or foreign
+/// space is a mismatch error, never an unfiltered scan), and a later
+/// bind to another space is refused with zero writes.
 #[test]
 fn v6_legacy_activation_rows_backfill_on_first_space_bind() {
     let root = temporary_root("v6-space-backfill");
@@ -1964,10 +1964,12 @@ fn v6_legacy_activation_rows_backfill_on_first_space_bind() {
         json!({"deployment_space": "other-space"}),
         6,
     );
-    assert!(
-        query_rows(&foreign).is_empty(),
-        "history reads never return another space's rows: {foreign}"
+    assert_eq!(
+        foreign["ok"],
+        json!(false),
+        "a foreign space must refuse once bound: {foreign}"
     );
+    assert_eq!(foreign["code"], json!("plugin_deployment_space_mismatch"));
 
     let unspaced = run_storage(
         &runner,
@@ -2020,6 +2022,722 @@ fn v6_legacy_activation_rows_backfill_on_first_space_bind() {
         first_query_row(&pointer_after)["deployment_space"],
         json!("owner-space")
     );
+
+    fs::remove_dir_all(root).expect("temporary storage root should be removed");
+}
+
+/// An unbound store (no `plugin_deployment_binding` row) reads its own
+/// empty-space activation history through all three history entries;
+/// a foreign non-empty space returns no rows before the first bind and
+/// is refused after it. The first bind backfills the empty-space rows
+/// to the bound space, after which the same empty-space reads are
+/// refused with `plugin_deployment_space_mismatch` inside the storage
+/// layer, and every refusal writes nothing.
+#[test]
+fn unbound_store_reads_empty_space_history_until_first_bind() {
+    let root = temporary_root("unbound-history-read");
+    let db_name = "unbound-history.db";
+    let runner = storage_runner(&root);
+
+    let migrated = run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
+    assert_eq!(result_data(&migrated)["schema_version"], json!(7));
+
+    let packages_json = json!([{
+        "package_id": "org.example.tools",
+        "version": "1.0.0",
+        "kind": "tool",
+        "artifact_id": "artifact-unbound-history",
+    }])
+    .to_string();
+    let stored = run_storage(
+        &runner,
+        db_name,
+        "lock-put-1",
+        "plugin.lock_put",
+        json!({
+            "graph_id": "graph-unbound-history",
+            "lock_json": "{\"graph_id\":\"graph-unbound-history\"}",
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 2,
+            "failpoint": "",
+        }),
+        2,
+    );
+    assert_eq!(stored["ok"], json!(true), "lock put: {stored}");
+
+    // Legacy unconfigured activation: no deployment space anywhere and
+    // no binding row, so the history row carries the empty space.
+    let activated = run_storage(
+        &runner,
+        db_name,
+        "activate-unspaced",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-unbound-history",
+            "expected_generation": 0,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 3,
+            "failpoint": "",
+        }),
+        3,
+    );
+    assert_eq!(
+        activated["ok"],
+        json!(true),
+        "unspaced activation: {activated}"
+    );
+    assert_eq!(result_data(&activated)["deployment_space"], json!(""));
+
+    let history = |request_id: &str, payload: JsonValue, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_history",
+            payload,
+            now_ms,
+        )
+    };
+    let entry = |request_id: &str, payload: JsonValue, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_history_entry",
+            payload,
+            now_ms,
+        )
+    };
+    let recent = |request_id: &str, payload: JsonValue, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_history_recent",
+            payload,
+            now_ms,
+        )
+    };
+    let assert_refused = |result: &JsonValue, label: &str| {
+        assert_eq!(result["ok"], json!(false), "{label} must refuse: {result}");
+        assert_eq!(
+            result["code"],
+            json!("plugin_deployment_space_mismatch"),
+            "{label} must name the space mismatch: {result}"
+        );
+    };
+
+    // Before any bind, empty-space reads succeed through every entry
+    // and return only the store's own empty-space row.
+    let empty_history = history("history-empty-before-bind", json!({}), 4);
+    assert_eq!(
+        empty_history["ok"],
+        json!(true),
+        "empty read: {empty_history}"
+    );
+    let empty_rows = query_rows(&empty_history);
+    assert_eq!(empty_rows.len(), 1, "one empty-space row: {empty_history}");
+    assert_eq!(empty_rows[0]["graph_id"], json!("graph-unbound-history"));
+    assert_eq!(empty_rows[0]["generation"], json!(1));
+    assert_eq!(empty_rows[0]["deployment_space"], json!(""));
+
+    let empty_entry = entry(
+        "history-entry-empty-before-bind",
+        json!({ "generation": 1 }),
+        5,
+    );
+    assert_eq!(
+        empty_entry["ok"],
+        json!(true),
+        "empty entry read: {empty_entry}"
+    );
+    assert_eq!(
+        first_query_row(&empty_entry)["deployment_space"],
+        json!(""),
+        "exact-generation entry returns the empty-space row: {empty_entry}"
+    );
+
+    let empty_recent = recent(
+        "history-recent-empty-before-bind",
+        json!({ "limit": 10 }),
+        6,
+    );
+    assert_eq!(
+        empty_recent["ok"],
+        json!(true),
+        "empty recent read: {empty_recent}"
+    );
+    let empty_recent_rows = query_rows(&empty_recent);
+    assert_eq!(
+        empty_recent_rows.len(),
+        1,
+        "one empty-space row: {empty_recent}"
+    );
+    assert_eq!(empty_recent_rows[0]["deployment_space"], json!(""));
+
+    // A foreign non-empty space never returns the empty-space row
+    // before the first bind: every entry comes back empty.
+    let foreign_history = history(
+        "history-foreign-before-bind",
+        json!({ "deployment_space": "other-space" }),
+        7,
+    );
+    assert_eq!(
+        foreign_history["ok"],
+        json!(true),
+        "foreign probe before bind: {foreign_history}"
+    );
+    assert!(
+        query_rows(&foreign_history).is_empty(),
+        "foreign probe returns no rows before bind: {foreign_history}"
+    );
+    let foreign_entry = entry(
+        "history-entry-foreign-before-bind",
+        json!({ "generation": 1, "deployment_space": "other-space" }),
+        8,
+    );
+    assert_eq!(
+        foreign_entry["ok"],
+        json!(true),
+        "foreign entry probe before bind: {foreign_entry}"
+    );
+    assert!(
+        query_rows(&foreign_entry).is_empty(),
+        "foreign entry probe returns no rows before bind: {foreign_entry}"
+    );
+    let foreign_recent = recent(
+        "history-recent-foreign-before-bind",
+        json!({ "limit": 10, "deployment_space": "other-space" }),
+        9,
+    );
+    assert_eq!(
+        foreign_recent["ok"],
+        json!(true),
+        "foreign recent probe before bind: {foreign_recent}"
+    );
+    assert!(
+        query_rows(&foreign_recent).is_empty(),
+        "foreign recent probe returns no rows before bind: {foreign_recent}"
+    );
+
+    // An arbitrary non-empty space (not just `other-space`) is equally
+    // empty before the first bind through every entry.
+    let arbitrary_history = history(
+        "history-arbitrary-before-bind",
+        json!({ "deployment_space": "any-space" }),
+        10,
+    );
+    assert_eq!(
+        arbitrary_history["ok"],
+        json!(true),
+        "arbitrary probe before bind: {arbitrary_history}"
+    );
+    assert!(
+        query_rows(&arbitrary_history).is_empty(),
+        "arbitrary probe returns no rows before bind: {arbitrary_history}"
+    );
+    let arbitrary_entry = entry(
+        "history-entry-arbitrary-before-bind",
+        json!({ "generation": 1, "deployment_space": "any-space" }),
+        11,
+    );
+    assert_eq!(
+        arbitrary_entry["ok"],
+        json!(true),
+        "arbitrary entry probe before bind: {arbitrary_entry}"
+    );
+    assert!(
+        query_rows(&arbitrary_entry).is_empty(),
+        "arbitrary entry probe returns no rows before bind: {arbitrary_entry}"
+    );
+    let arbitrary_recent = recent(
+        "history-recent-arbitrary-before-bind",
+        json!({ "limit": 10, "deployment_space": "any-space" }),
+        12,
+    );
+    assert_eq!(
+        arbitrary_recent["ok"],
+        json!(true),
+        "arbitrary recent probe before bind: {arbitrary_recent}"
+    );
+    assert!(
+        query_rows(&arbitrary_recent).is_empty(),
+        "arbitrary recent probe returns no rows before bind: {arbitrary_recent}"
+    );
+
+    // Those probes wrote nothing: the empty-space row is unchanged.
+    let after_refusals = history("history-after-refusals", json!({}), 10);
+    assert_eq!(query_rows(&after_refusals).len(), 1, "{after_refusals}");
+
+    let bound = run_storage(
+        &runner,
+        db_name,
+        "bind-owner",
+        "plugin.deployment_space_bind",
+        json!({ "deployment_space": "owner-space", "now_ms": 11 }),
+        11,
+    );
+    assert_eq!(bound["ok"], json!(true), "first bind: {bound}");
+
+    // The bind backfills the row, and the bound space reads it back.
+    let owner_history = history(
+        "history-owner-after-bind",
+        json!({ "deployment_space": "owner-space" }),
+        12,
+    );
+    assert_eq!(
+        owner_history["ok"],
+        json!(true),
+        "owner read: {owner_history}"
+    );
+    let owner_rows = query_rows(&owner_history);
+    assert_eq!(owner_rows.len(), 1, "backfilled row: {owner_history}");
+    assert_eq!(owner_rows[0]["deployment_space"], json!("owner-space"));
+
+    // After the first bind, the same empty-space calls are refused.
+    assert_refused(
+        &history("history-empty-after-bind", json!({}), 13),
+        "empty history read after bind",
+    );
+    assert_refused(
+        &entry(
+            "history-entry-empty-after-bind",
+            json!({ "generation": 1 }),
+            14,
+        ),
+        "empty history entry after bind",
+    );
+    assert_refused(
+        &recent(
+            "history-recent-empty-after-bind",
+            json!({ "limit": 10 }),
+            15,
+        ),
+        "empty recent history after bind",
+    );
+
+    // A foreign non-empty space stays refused after the bind.
+    assert_refused(
+        &history(
+            "history-foreign-after-bind",
+            json!({ "deployment_space": "other-space" }),
+            16,
+        ),
+        "foreign history read after bind",
+    );
+    assert_refused(
+        &entry(
+            "history-entry-foreign-after-bind",
+            json!({ "generation": 1, "deployment_space": "other-space" }),
+            17,
+        ),
+        "foreign history entry after bind",
+    );
+    assert_refused(
+        &recent(
+            "history-recent-foreign-after-bind",
+            json!({ "limit": 10, "deployment_space": "other-space" }),
+            18,
+        ),
+        "foreign recent history after bind",
+    );
+
+    // Every refusal above wrote nothing.
+    let final_history = history(
+        "history-owner-final",
+        json!({ "deployment_space": "owner-space" }),
+        19,
+    );
+    assert_eq!(query_rows(&final_history).len(), 1, "{final_history}");
+    assert_eq!(
+        first_query_row(&final_history)["deployment_space"],
+        json!("owner-space")
+    );
+
+    fs::remove_dir_all(root).expect("temporary storage root should be removed");
+}
+
+/// Regression: an unbound store that already carries a non-empty
+/// `other-space` history row must not leak that row to a non-empty
+/// read. That state is unreachable through the production activation
+/// entrypoint today, because the first spaced activation creates the
+/// binding in the same transaction (see
+/// `first_nonempty_activation_binds_deployment_space_atomically`); it
+/// can only arise from legacy or crafted rows. The generation 2 row
+/// below is therefore written with the test-only raw SQL runner, not
+/// through `plugin.activate`, purely to exercise the suppression
+/// defense directly. Before the first bind only the empty-space read
+/// returns rows, and only the empty-space ones; `other-space` and any
+/// other non-empty space return an empty `ok` result through every
+/// history entry. Binding to `other-space` afterwards backfills the
+/// empty row, after which empty and foreign reads are refused with
+/// `plugin_deployment_space_mismatch`, and every refusal writes
+/// nothing.
+#[test]
+fn unbound_nonempty_space_history_is_invisible_to_nonempty_reads() {
+    let root = temporary_root("unbound-nonempty-history");
+    let db_name = "unbound-nonempty-history.db";
+    let runner = storage_runner(&root);
+
+    let migrated = run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
+    assert_eq!(result_data(&migrated)["schema_version"], json!(7));
+
+    let packages_json = json!([{
+        "package_id": "org.example.tools",
+        "version": "1.0.0",
+        "kind": "tool",
+        "artifact_id": "artifact-unbound-nonempty-history",
+    }])
+    .to_string();
+    let stored = run_storage(
+        &runner,
+        db_name,
+        "lock-put-1",
+        "plugin.lock_put",
+        json!({
+            "graph_id": "graph-unbound-nonempty-history",
+            "lock_json": "{\"graph_id\":\"graph-unbound-nonempty-history\"}",
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 2,
+            "failpoint": "",
+        }),
+        2,
+    );
+    assert_eq!(stored["ok"], json!(true), "lock put: {stored}");
+
+    // Legacy unconfigured activation first: the generation 1 history
+    // row carries the empty space and no binding row exists.
+    let activated_empty = run_storage(
+        &runner,
+        db_name,
+        "activate-unspaced",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-unbound-nonempty-history",
+            "expected_generation": 0,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 3,
+            "failpoint": "",
+        }),
+        3,
+    );
+    assert_eq!(
+        activated_empty["ok"],
+        json!(true),
+        "unspaced activation: {activated_empty}"
+    );
+    assert_eq!(result_data(&activated_empty)["deployment_space"], json!(""));
+
+    // Craft the production-unreachable generation 2 row: a spaced
+    // history row and pointer with still no binding row. A production
+    // `plugin.activate` with `other-space` would create the binding
+    // atomically instead (covered by
+    // `first_nonempty_activation_binds_deployment_space_atomically`),
+    // so only this test-only raw write can manufacture the defense
+    // state exercised below.
+    let crafter = raw_sql_runner(
+        &root,
+        "craft-unbound-other-space-history",
+        &[
+            "INSERT INTO plugin_activation_history (generation, graph_id, previous_graph_id, activated_at_ms, deployment_space) VALUES (2, 'graph-unbound-nonempty-history', 'graph-unbound-nonempty-history', 4, 'other-space')",
+            "UPDATE plugin_activation SET generation = 2, deployment_space = 'other-space' WHERE id = 1",
+        ],
+    );
+    run_raw_sql(&crafter, db_name);
+
+    // No binding row exists yet, even though a non-empty-space history
+    // row is present.
+    let binding_before = run_storage(
+        &runner,
+        db_name,
+        "binding-before-bind",
+        "plugin.deployment_space_get",
+        json!({}),
+        5,
+    );
+    assert!(
+        query_rows(&binding_before).is_empty(),
+        "no binding row before the first bind: {binding_before}"
+    );
+
+    let history = |request_id: &str, payload: JsonValue, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_history",
+            payload,
+            now_ms,
+        )
+    };
+    let entry = |request_id: &str, payload: JsonValue, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_history_entry",
+            payload,
+            now_ms,
+        )
+    };
+    let recent = |request_id: &str, payload: JsonValue, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_history_recent",
+            payload,
+            now_ms,
+        )
+    };
+    let assert_empty_ok = |result: &JsonValue, label: &str| {
+        assert_eq!(result["ok"], json!(true), "{label} must succeed: {result}");
+        assert!(
+            query_rows(result).is_empty(),
+            "{label} must return no rows: {result}"
+        );
+    };
+    let assert_refused = |result: &JsonValue, label: &str| {
+        assert_eq!(result["ok"], json!(false), "{label} must refuse: {result}");
+        assert_eq!(
+            result["code"],
+            json!("plugin_deployment_space_mismatch"),
+            "{label} must name the space mismatch: {result}"
+        );
+    };
+
+    // Before any bind, the empty-space read returns only the
+    // empty-space row through every entry, never the `other-space` row.
+    let empty_history = history("history-empty-before-bind", json!({}), 6);
+    assert_eq!(
+        empty_history["ok"],
+        json!(true),
+        "empty read: {empty_history}"
+    );
+    let empty_rows = query_rows(&empty_history);
+    assert_eq!(empty_rows.len(), 1, "one empty-space row: {empty_history}");
+    assert_eq!(
+        empty_rows[0]["graph_id"],
+        json!("graph-unbound-nonempty-history")
+    );
+    assert_eq!(empty_rows[0]["generation"], json!(1));
+    assert_eq!(empty_rows[0]["deployment_space"], json!(""));
+
+    let empty_entry = entry(
+        "history-entry-empty-before-bind",
+        json!({ "generation": 1 }),
+        7,
+    );
+    assert_eq!(
+        empty_entry["ok"],
+        json!(true),
+        "empty entry read: {empty_entry}"
+    );
+    assert_eq!(
+        first_query_row(&empty_entry)["deployment_space"],
+        json!(""),
+        "exact-generation entry returns the empty-space row: {empty_entry}"
+    );
+    assert_empty_ok(
+        &entry(
+            "history-entry-other-generation-empty-read",
+            json!({ "generation": 2 }),
+            8,
+        ),
+        "empty entry read of the other-space generation",
+    );
+
+    let empty_recent = recent(
+        "history-recent-empty-before-bind",
+        json!({ "limit": 10 }),
+        9,
+    );
+    assert_eq!(
+        empty_recent["ok"],
+        json!(true),
+        "empty recent read: {empty_recent}"
+    );
+    let empty_recent_rows = query_rows(&empty_recent);
+    assert_eq!(
+        empty_recent_rows.len(),
+        1,
+        "one empty-space row: {empty_recent}"
+    );
+    assert_eq!(empty_recent_rows[0]["generation"], json!(1));
+    assert_eq!(empty_recent_rows[0]["deployment_space"], json!(""));
+
+    // Every non-empty read before the first bind returns an empty `ok`
+    // result, for the space that has a row (`other-space`) and for an
+    // arbitrary space alike, through every entry.
+    let mut stamp = 10;
+    for space in ["other-space", "any-space"] {
+        let spaced_history = history(
+            &format!("history-{space}-before-bind"),
+            json!({ "deployment_space": space }),
+            stamp,
+        );
+        stamp += 1;
+        assert_empty_ok(
+            &spaced_history,
+            &format!("{space} history read before bind"),
+        );
+        let spaced_entry = entry(
+            &format!("history-entry-{space}-before-bind"),
+            json!({ "generation": 2, "deployment_space": space }),
+            stamp,
+        );
+        stamp += 1;
+        assert_empty_ok(
+            &spaced_entry,
+            &format!("{space} history entry read before bind"),
+        );
+        let spaced_recent = recent(
+            &format!("history-recent-{space}-before-bind"),
+            json!({ "limit": 10, "deployment_space": space }),
+            stamp,
+        );
+        stamp += 1;
+        assert_empty_ok(
+            &spaced_recent,
+            &format!("{space} recent history read before bind"),
+        );
+    }
+
+    // Those suppressed reads wrote nothing: still no binding row, the
+    // pointer is unchanged, and the empty-space row is still the only
+    // row an empty read returns.
+    let binding_after_probes = run_storage(
+        &runner,
+        db_name,
+        "binding-after-probes",
+        "plugin.deployment_space_get",
+        json!({}),
+        stamp,
+    );
+    stamp += 1;
+    assert!(
+        query_rows(&binding_after_probes).is_empty(),
+        "suppressed reads create no binding row: {binding_after_probes}"
+    );
+    let pointer = run_storage(
+        &runner,
+        db_name,
+        "pointer-after-probes",
+        "plugin.activation_get",
+        json!({}),
+        stamp,
+    );
+    stamp += 1;
+    let pointer_row = first_query_row(&pointer);
+    assert_eq!(pointer_row["generation"], json!(2));
+    assert_eq!(pointer_row["deployment_space"], json!("other-space"));
+    let empty_after_probes = history("history-empty-after-probes", json!({}), stamp);
+    stamp += 1;
+    assert_eq!(
+        query_rows(&empty_after_probes).len(),
+        1,
+        "{empty_after_probes}"
+    );
+
+    // Binding to the space the non-empty row already carries succeeds
+    // and backfills the empty-space row to that space.
+    let bound = run_storage(
+        &runner,
+        db_name,
+        "bind-other-space",
+        "plugin.deployment_space_bind",
+        json!({ "deployment_space": "other-space", "now_ms": stamp }),
+        stamp,
+    );
+    stamp += 1;
+    assert_eq!(bound["ok"], json!(true), "first bind: {bound}");
+    assert_eq!(
+        result_data(&bound)["deployment_space"],
+        json!("other-space")
+    );
+
+    let owner_history = history(
+        "history-other-after-bind",
+        json!({ "deployment_space": "other-space" }),
+        stamp,
+    );
+    stamp += 1;
+    assert_eq!(
+        owner_history["ok"],
+        json!(true),
+        "other-space read after bind: {owner_history}"
+    );
+    let owner_rows = query_rows(&owner_history);
+    assert_eq!(owner_rows.len(), 2, "backfilled rows: {owner_history}");
+    assert_eq!(owner_rows[0]["generation"], json!(1));
+    assert_eq!(owner_rows[0]["deployment_space"], json!("other-space"));
+    assert_eq!(owner_rows[1]["generation"], json!(2));
+    assert_eq!(owner_rows[1]["deployment_space"], json!("other-space"));
+
+    // After the bind, empty reads and foreign reads are hard refusals
+    // through every entry.
+    assert_refused(
+        &history("history-empty-after-bind", json!({}), stamp),
+        "empty history read after bind",
+    );
+    stamp += 1;
+    assert_refused(
+        &entry(
+            "history-entry-empty-after-bind",
+            json!({ "generation": 1 }),
+            stamp,
+        ),
+        "empty history entry after bind",
+    );
+    stamp += 1;
+    assert_refused(
+        &recent(
+            "history-recent-empty-after-bind",
+            json!({ "limit": 10 }),
+            stamp,
+        ),
+        "empty recent history after bind",
+    );
+    stamp += 1;
+    assert_refused(
+        &history(
+            "history-foreign-after-bind",
+            json!({ "deployment_space": "any-space" }),
+            stamp,
+        ),
+        "foreign history read after bind",
+    );
+    stamp += 1;
+    assert_refused(
+        &entry(
+            "history-entry-foreign-after-bind",
+            json!({ "generation": 2, "deployment_space": "any-space" }),
+            stamp,
+        ),
+        "foreign history entry after bind",
+    );
+    stamp += 1;
+    assert_refused(
+        &recent(
+            "history-recent-foreign-after-bind",
+            json!({ "limit": 10, "deployment_space": "any-space" }),
+            stamp,
+        ),
+        "foreign recent history after bind",
+    );
+    stamp += 1;
+
+    // Every refusal above wrote nothing.
+    let final_history = history(
+        "history-other-final",
+        json!({ "deployment_space": "other-space" }),
+        stamp,
+    );
+    assert_eq!(query_rows(&final_history).len(), 2, "{final_history}");
 
     fs::remove_dir_all(root).expect("temporary storage root should be removed");
 }
@@ -2153,6 +2871,854 @@ fn plugin_activate_with_missing_or_empty_space_is_refused_by_storage_transaction
     assert_eq!(
         result_data(&activated)["deployment_space"],
         json!("owner-space")
+    );
+
+    fs::remove_dir_all(root).expect("temporary storage root should be removed");
+}
+
+/// Regression: the first activation carrying a non-empty deployment
+/// space creates the durable binding in the same `plugin.activate`
+/// transaction. A failpoint-aborted first spaced activation rolls the
+/// binding back with the pointer and history (no binding row, no
+/// pointer, no history), a successful one makes the binding and its
+/// history row immediately visible, the same space keeps activating,
+/// and neither a foreign-space activation nor a foreign bind can ever
+/// replace the binding afterwards (every refusal writes nothing). An
+/// empty-space activation creates no binding; that path is covered by
+/// the unbound-store cases above.
+#[test]
+fn first_nonempty_activation_binds_deployment_space_atomically() {
+    let root = temporary_root("first-spaced-activation-bind");
+    let db_name = "first-spaced-activation-bind.db";
+    let runner = storage_runner(&root);
+
+    let migrated = run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
+    assert_eq!(result_data(&migrated)["schema_version"], json!(7));
+
+    let packages_json = json!([{
+        "package_id": "org.example.tools",
+        "version": "1.0.0",
+        "kind": "tool",
+        "artifact_id": "artifact-first-spaced-activation",
+    }])
+    .to_string();
+    let stored = run_storage(
+        &runner,
+        db_name,
+        "lock-put-1",
+        "plugin.lock_put",
+        json!({
+            "graph_id": "graph-first-spaced-activation",
+            "lock_json": "{\"graph_id\":\"graph-first-spaced-activation\"}",
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 2,
+            "failpoint": "",
+        }),
+        2,
+    );
+    assert_eq!(stored["ok"], json!(true), "lock put: {stored}");
+
+    let activate = |request_id: &str,
+                    expected_generation: i64,
+                    space: Option<&str>,
+                    failpoint: &str,
+                    now_ms: i64| {
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "graph_id".to_string(),
+            json!("graph-first-spaced-activation"),
+        );
+        payload.insert(
+            "expected_generation".to_string(),
+            json!(expected_generation),
+        );
+        payload.insert(
+            "packages_json".to_string(),
+            JsonValue::String(packages_json.clone()),
+        );
+        payload.insert("package_count".to_string(), json!(1));
+        payload.insert("now_ms".to_string(), json!(now_ms));
+        payload.insert("failpoint".to_string(), json!(failpoint));
+        if let Some(space) = space {
+            payload.insert("deployment_space".to_string(), json!(space));
+        }
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activate",
+            JsonValue::Object(payload),
+            now_ms,
+        )
+    };
+    let binding_get = |request_id: &str, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.deployment_space_get",
+            json!({}),
+            now_ms,
+        )
+    };
+    let pointer_get = |request_id: &str, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_get",
+            json!({}),
+            now_ms,
+        )
+    };
+    let owner_history = |request_id: &str, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_history",
+            json!({ "deployment_space": "owner-space" }),
+            now_ms,
+        )
+    };
+
+    // Same-transaction atomicity: aborting the first spaced activation
+    // after its partial writes rolls back the binding insert too. At
+    // the raw storage entrypoint the guard constraint surfaces as a
+    // host error rather than a result map (the typed control layer maps
+    // it to `plugin_control_unavailable`), so assert on the Err here
+    // and prove the rollback with the zero-write reads below.
+    let aborted = run_storage_result(
+        &runner,
+        db_name,
+        "activate-aborted-spaced",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-first-spaced-activation",
+            "expected_generation": 0,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 3,
+            "failpoint": "after_partial_write",
+            "deployment_space": "owner-space",
+        }),
+        3,
+    );
+    assert!(
+        aborted.is_err(),
+        "failpoint must abort the activation transaction: {aborted:?}"
+    );
+    assert!(
+        query_rows(&binding_get("binding-after-abort", 4)).is_empty(),
+        "aborted first spaced activation writes no binding row"
+    );
+    assert!(
+        query_rows(&pointer_get("pointer-after-abort", 5)).is_empty(),
+        "aborted first spaced activation writes no pointer"
+    );
+    assert!(
+        query_rows(&owner_history("history-after-abort", 6)).is_empty(),
+        "aborted first spaced activation writes no history row"
+    );
+
+    // The first successful spaced activation binds atomically: the
+    // binding row, pointer space and history row are all visible.
+    let activated = activate("activate-first-spaced", 0, Some("owner-space"), "", 7);
+    assert_eq!(
+        activated["ok"],
+        json!(true),
+        "first spaced activation: {activated}"
+    );
+    assert_eq!(result_data(&activated)["generation"], json!(1));
+    assert_eq!(
+        result_data(&activated)["deployment_space"],
+        json!("owner-space")
+    );
+    let binding = binding_get("binding-after-first-spaced", 8);
+    let binding_row = first_query_row(&binding);
+    assert_eq!(binding_row["deployment_space"], json!("owner-space"));
+    assert_eq!(binding_row["bound_at_ms"], json!(7));
+    let history = owner_history("history-after-first-spaced", 9);
+    let history_rows = query_rows(&history);
+    assert_eq!(
+        history_rows.len(),
+        1,
+        "first spaced row is readable: {history}"
+    );
+    assert_eq!(
+        history_rows[0]["graph_id"],
+        json!("graph-first-spaced-activation")
+    );
+    assert_eq!(history_rows[0]["generation"], json!(1));
+    assert_eq!(history_rows[0]["deployment_space"], json!("owner-space"));
+
+    // The bound space keeps activating without rewriting the binding.
+    let second = activate("activate-second-spaced", 1, Some("owner-space"), "", 10);
+    assert_eq!(second["ok"], json!(true), "bound space activates: {second}");
+    assert_eq!(result_data(&second)["generation"], json!(2));
+
+    // Neither a foreign-space activation nor a foreign bind can replace
+    // the atomically created binding, and both write nothing. An
+    // empty-space activation is refused the same way once bound.
+    let foreign = activate("activate-foreign-spaced", 2, Some("other-space"), "", 11);
+    assert_eq!(foreign["ok"], json!(false), "foreign activation: {foreign}");
+    assert_eq!(foreign["code"], json!("plugin_deployment_space_mismatch"));
+    let unspaced = activate("activate-unspaced-after-bind", 2, None, "", 12);
+    assert_eq!(
+        unspaced["ok"],
+        json!(false),
+        "unspaced activation: {unspaced}"
+    );
+    assert_eq!(unspaced["code"], json!("plugin_deployment_space_mismatch"));
+    let rebound = run_storage(
+        &runner,
+        db_name,
+        "rebind-other-space",
+        "plugin.deployment_space_bind",
+        json!({ "deployment_space": "other-space", "now_ms": 13 }),
+        13,
+    );
+    assert_eq!(rebound["ok"], json!(false), "foreign bind: {rebound}");
+    assert_eq!(rebound["code"], json!("plugin_deployment_space_mismatch"));
+
+    let binding_after = binding_get("binding-after-refusals", 14);
+    let binding_row = first_query_row(&binding_after);
+    assert_eq!(binding_row["deployment_space"], json!("owner-space"));
+    assert_eq!(
+        binding_row["bound_at_ms"],
+        json!(7),
+        "refusals never rewrite the original binding row"
+    );
+    let pointer = pointer_get("pointer-after-refusals", 15);
+    let pointer_row = first_query_row(&pointer);
+    assert_eq!(pointer_row["generation"], json!(2));
+    assert_eq!(pointer_row["deployment_space"], json!("owner-space"));
+    let history_after = owner_history("history-after-refusals", 16);
+    let history_rows = query_rows(&history_after);
+    assert_eq!(
+        history_rows.len(),
+        2,
+        "refusals write no history: {history_after}"
+    );
+    assert!(
+        history_rows
+            .iter()
+            .all(|row| row["deployment_space"] == json!("owner-space"))
+    );
+
+    // The bound space still activates afterwards.
+    let third = activate("activate-third-spaced", 2, Some("owner-space"), "", 17);
+    assert_eq!(
+        third["ok"],
+        json!(true),
+        "bound space still activates: {third}"
+    );
+    assert_eq!(result_data(&third)["generation"], json!(3));
+    assert_eq!(query_rows(&owner_history("history-final", 18)).len(), 3);
+
+    fs::remove_dir_all(root).expect("temporary storage root should be removed");
+}
+
+/// Regression: a first spaced activation on a store that already carries
+/// empty-space rows from the unconfigured path (`activate_unconfigured`
+/// issues `plugin.activate` with no deployment space) backfills those
+/// rows to the new binding space inside the same transaction, with the
+/// same semantics as the explicit `plugin.deployment_space_bind` path.
+/// Generation 1 is activated unconfigured, then generation 2 activates
+/// for space `s1`: both history rows must afterwards belong to `s1`,
+/// generation 1 must stay reachable as a rollback target, and only its
+/// space may change (graph, generation, previous graph and activation
+/// time are preserved). A failpoint-aborted attempt at the transition
+/// rolls the binding insert and both backfills back with it (the
+/// empty-space rows stay empty and no binding row appears), a foreign
+/// space activation afterwards is refused with zero writes, empty-space
+/// reads are refused once bound, and while the store is still unbound a
+/// non-empty read keeps returning the suppressed empty result set.
+#[test]
+fn first_spaced_activation_backfills_unconfigured_empty_space_history() {
+    let root = temporary_root("first-spaced-backfills-empty-history");
+    let db_name = "first-spaced-backfills-empty-history.db";
+    let runner = storage_runner(&root);
+
+    let migrated = run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
+    assert_eq!(result_data(&migrated)["schema_version"], json!(7));
+
+    let packages_json = json!([{
+        "package_id": "org.example.tools",
+        "version": "1.0.0",
+        "kind": "tool",
+        "artifact_id": "artifact-first-spaced-backfills-empty-history",
+    }])
+    .to_string();
+    let stored = run_storage(
+        &runner,
+        db_name,
+        "lock-put-1",
+        "plugin.lock_put",
+        json!({
+            "graph_id": "graph-backfill-history",
+            "lock_json": "{\"graph_id\":\"graph-backfill-history\"}",
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 2,
+            "failpoint": "",
+        }),
+        2,
+    );
+    assert_eq!(stored["ok"], json!(true), "lock put: {stored}");
+
+    let binding_get = |request_id: &str, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.deployment_space_get",
+            json!({}),
+            now_ms,
+        )
+    };
+    let pointer_get = |request_id: &str, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_get",
+            json!({}),
+            now_ms,
+        )
+    };
+    let history = |request_id: &str, payload: JsonValue, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_history",
+            payload,
+            now_ms,
+        )
+    };
+    let entry = |request_id: &str, payload: JsonValue, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_history_entry",
+            payload,
+            now_ms,
+        )
+    };
+    let recent = |request_id: &str, payload: JsonValue, now_ms: i64| {
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activation_history_recent",
+            payload,
+            now_ms,
+        )
+    };
+    let assert_refused = |result: &JsonValue, label: &str| {
+        assert_eq!(result["ok"], json!(false), "{label} must refuse: {result}");
+        assert_eq!(
+            result["code"],
+            json!("plugin_deployment_space_mismatch"),
+            "{label} must name the space mismatch: {result}"
+        );
+    };
+
+    // Generation 1 through the unconfigured path: no deployment space in
+    // the payload, so the history and pointer rows carry the empty space
+    // and no binding row exists.
+    let activated_empty = run_storage(
+        &runner,
+        db_name,
+        "activate-unconfigured-gen1",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-backfill-history",
+            "expected_generation": 0,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 3,
+            "failpoint": "",
+        }),
+        3,
+    );
+    assert_eq!(
+        activated_empty["ok"],
+        json!(true),
+        "unconfigured activation: {activated_empty}"
+    );
+    assert_eq!(result_data(&activated_empty)["generation"], json!(1));
+    assert_eq!(result_data(&activated_empty)["deployment_space"], json!(""));
+
+    // Snapshot the empty-space generation 1 row before any bind: the
+    // backfill may change only its space, never these fields.
+    let empty_before = history("history-empty-before-bind", json!({}), 4);
+    let empty_rows_before = query_rows(&empty_before);
+    assert_eq!(
+        empty_rows_before.len(),
+        1,
+        "one empty-space row before bind: {empty_before}"
+    );
+    assert_eq!(
+        empty_rows_before[0]["graph_id"],
+        json!("graph-backfill-history")
+    );
+    assert_eq!(empty_rows_before[0]["generation"], json!(1));
+    assert_eq!(empty_rows_before[0]["previous_graph_id"], json!(""));
+    assert_eq!(empty_rows_before[0]["activated_at_ms"], json!(3));
+    assert_eq!(empty_rows_before[0]["deployment_space"], json!(""));
+    assert!(
+        query_rows(&binding_get("binding-before-bind", 5)).is_empty(),
+        "unconfigured activation creates no binding row"
+    );
+
+    // While the store is unbound, a non-empty read is suppressed to an
+    // empty `ok` result through every history entry (it must not leak
+    // the empty-space row under `s1` before the bind).
+    for (label, result) in [
+        (
+            "s1 history read while unbound",
+            history(
+                "history-s1-while-unbound",
+                json!({ "deployment_space": "s1" }),
+                6,
+            ),
+        ),
+        (
+            "s1 entry read while unbound",
+            entry(
+                "history-entry-s1-while-unbound",
+                json!({ "generation": 1, "deployment_space": "s1" }),
+                7,
+            ),
+        ),
+        (
+            "s1 recent read while unbound",
+            recent(
+                "history-recent-s1-while-unbound",
+                json!({ "limit": 10, "deployment_space": "s1" }),
+                8,
+            ),
+        ),
+    ] {
+        assert_eq!(result["ok"], json!(true), "{label}: {result}");
+        assert!(
+            query_rows(&result).is_empty(),
+            "{label} must return the suppressed empty set: {result}"
+        );
+    }
+
+    // A failpoint-aborted first spaced activation rolls back the binding
+    // insert and both backfills together with the new history/pointer
+    // writes: still no binding row, pointer and history stay at the
+    // empty-space generation 1.
+    let aborted = run_storage_result(
+        &runner,
+        db_name,
+        "activate-aborted-first-spaced",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-backfill-history",
+            "expected_generation": 1,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 9,
+            "failpoint": "after_partial_write",
+            "deployment_space": "s1",
+        }),
+        9,
+    );
+    assert!(
+        aborted.is_err(),
+        "failpoint must abort the transition transaction: {aborted:?}"
+    );
+    assert!(
+        query_rows(&binding_get("binding-after-abort", 10)).is_empty(),
+        "aborted transition writes no binding row"
+    );
+    let pointer_after_abort = first_query_row(&pointer_get("pointer-after-abort", 11));
+    assert_eq!(
+        pointer_after_abort["graph_id"],
+        json!("graph-backfill-history")
+    );
+    assert_eq!(pointer_after_abort["generation"], json!(1));
+    assert_eq!(pointer_after_abort["updated_at_ms"], json!(3));
+    assert_eq!(
+        pointer_after_abort["deployment_space"],
+        json!(""),
+        "aborted transition does not backfill the pointer"
+    );
+    let empty_after_abort = history("history-empty-after-abort", json!({}), 12);
+    let empty_rows_after_abort = query_rows(&empty_after_abort);
+    assert_eq!(empty_rows_after_abort.len(), 1, "{empty_after_abort}");
+    assert_eq!(
+        empty_rows_after_abort[0]["deployment_space"],
+        json!(""),
+        "aborted transition does not backfill history"
+    );
+
+    // Generation 2 for space `s1` (the `activate_for_space("s1")` storage
+    // operation): the first spaced activation binds `s1` and backfills
+    // the empty-space generation 1 rows in the same transaction.
+    let activated_s1 = run_storage(
+        &runner,
+        db_name,
+        "activate-first-spaced-s1",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-backfill-history",
+            "expected_generation": 1,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 13,
+            "failpoint": "",
+            "deployment_space": "s1",
+        }),
+        13,
+    );
+    assert_eq!(
+        activated_s1["ok"],
+        json!(true),
+        "first spaced activation: {activated_s1}"
+    );
+    assert_eq!(result_data(&activated_s1)["generation"], json!(2));
+    assert_eq!(result_data(&activated_s1)["deployment_space"], json!("s1"));
+
+    // The binding is visible immediately, stamped by this activation.
+    let binding = binding_get("binding-after-transition", 14);
+    let binding_row = first_query_row(&binding);
+    assert_eq!(binding_row["deployment_space"], json!("s1"));
+    assert_eq!(binding_row["bound_at_ms"], json!(13));
+
+    let pointer = pointer_get("pointer-after-transition", 15);
+    let pointer_row = first_query_row(&pointer);
+    assert_eq!(pointer_row["graph_id"], json!("graph-backfill-history"));
+    assert_eq!(pointer_row["generation"], json!(2));
+    assert_eq!(pointer_row["updated_at_ms"], json!(13));
+    assert_eq!(pointer_row["deployment_space"], json!("s1"));
+
+    // Both generations are now history under `s1`; generation 1 kept its
+    // graph, generation, previous graph and activation time, changing
+    // only its space.
+    let s1_history = history(
+        "history-s1-after-transition",
+        json!({ "deployment_space": "s1" }),
+        16,
+    );
+    let s1_rows = query_rows(&s1_history);
+    assert_eq!(
+        s1_rows.len(),
+        2,
+        "backfilled generation 1 plus new generation 2: {s1_history}"
+    );
+    assert_eq!(s1_rows[0]["graph_id"], json!("graph-backfill-history"));
+    assert_eq!(s1_rows[0]["generation"], json!(1));
+    assert_eq!(s1_rows[0]["previous_graph_id"], json!(""));
+    assert_eq!(s1_rows[0]["activated_at_ms"], json!(3));
+    assert_eq!(s1_rows[0]["deployment_space"], json!("s1"));
+    assert_eq!(s1_rows[1]["graph_id"], json!("graph-backfill-history"));
+    assert_eq!(s1_rows[1]["generation"], json!(2));
+    assert_eq!(
+        s1_rows[1]["previous_graph_id"],
+        json!("graph-backfill-history")
+    );
+    assert_eq!(s1_rows[1]["activated_at_ms"], json!(13));
+    assert_eq!(s1_rows[1]["deployment_space"], json!("s1"));
+
+    // Generation 1 remains an exact rollback target under `s1`.
+    let gen1_entry = entry(
+        "history-entry-gen1-after-transition",
+        json!({ "generation": 1, "deployment_space": "s1" }),
+        17,
+    );
+    assert_eq!(gen1_entry["ok"], json!(true), "{gen1_entry}");
+    let gen1_row = first_query_row(&gen1_entry);
+    assert_eq!(gen1_row["graph_id"], json!("graph-backfill-history"));
+    assert_eq!(gen1_row["generation"], json!(1));
+    assert_eq!(gen1_row["activated_at_ms"], json!(3));
+    assert_eq!(gen1_row["deployment_space"], json!("s1"));
+    let s1_recent = recent(
+        "history-recent-s1-after-transition",
+        json!({ "limit": 10, "deployment_space": "s1" }),
+        18,
+    );
+    let s1_recent_rows = query_rows(&s1_recent);
+    assert_eq!(s1_recent_rows.len(), 2, "{s1_recent}");
+    assert_eq!(s1_recent_rows[0]["generation"], json!(2));
+    assert_eq!(s1_recent_rows[1]["generation"], json!(1));
+
+    // Once bound, empty-space reads are refused through every entry.
+    assert_refused(
+        &history("history-empty-after-transition", json!({}), 19),
+        "empty history read after transition",
+    );
+    assert_refused(
+        &entry(
+            "history-entry-empty-after-transition",
+            json!({ "generation": 1 }),
+            20,
+        ),
+        "empty history entry after transition",
+    );
+    assert_refused(
+        &recent(
+            "history-recent-empty-after-transition",
+            json!({ "limit": 10 }),
+            21,
+        ),
+        "empty recent history after transition",
+    );
+
+    // A foreign-space activation is refused and writes nothing: binding,
+    // pointer and both history rows keep their exact prior state.
+    let foreign = run_storage(
+        &runner,
+        db_name,
+        "activate-foreign-after-transition",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-backfill-history",
+            "expected_generation": 2,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 22,
+            "failpoint": "",
+            "deployment_space": "other-space",
+        }),
+        22,
+    );
+    assert_eq!(foreign["ok"], json!(false), "foreign activation: {foreign}");
+    assert_eq!(foreign["code"], json!("plugin_deployment_space_mismatch"));
+    let binding_after_foreign = first_query_row(&binding_get("binding-after-foreign", 23));
+    assert_eq!(binding_after_foreign["deployment_space"], json!("s1"));
+    assert_eq!(binding_after_foreign["bound_at_ms"], json!(13));
+    let pointer_after_foreign = first_query_row(&pointer_get("pointer-after-foreign", 24));
+    assert_eq!(pointer_after_foreign["generation"], json!(2));
+    assert_eq!(pointer_after_foreign["deployment_space"], json!("s1"));
+    let history_after_foreign = history(
+        "history-s1-after-foreign",
+        json!({ "deployment_space": "s1" }),
+        25,
+    );
+    assert_eq!(
+        query_rows(&history_after_foreign).len(),
+        2,
+        "foreign refusal writes no history: {history_after_foreign}"
+    );
+
+    // The bound space still activates afterwards without rewriting the
+    // backfilled generation 1 row.
+    let third = run_storage(
+        &runner,
+        db_name,
+        "activate-third-s1",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-backfill-history",
+            "expected_generation": 2,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 26,
+            "failpoint": "",
+            "deployment_space": "s1",
+        }),
+        26,
+    );
+    assert_eq!(third["ok"], json!(true), "bound space activates: {third}");
+    assert_eq!(result_data(&third)["generation"], json!(3));
+    let final_history = history("history-s1-final", json!({ "deployment_space": "s1" }), 27);
+    let final_rows = query_rows(&final_history);
+    assert_eq!(final_rows.len(), 3, "{final_history}");
+    assert_eq!(final_rows[0]["generation"], json!(1));
+    assert_eq!(final_rows[0]["activated_at_ms"], json!(3));
+    assert_eq!(final_rows[0]["graph_id"], json!("graph-backfill-history"));
+    assert_eq!(final_rows[0]["deployment_space"], json!("s1"));
+
+    fs::remove_dir_all(root).expect("temporary storage root should be removed");
+}
+
+/// Regression: a spaced activation naming a space different from the
+/// non-empty space already carried by an unbound store's history is
+/// refused by the `plugin.activate` transaction with zero writes: no
+/// binding row is created for the requested space, the pointer does not
+/// move, and the next generation stays available to the space the
+/// history actually carries. The foreign history row is crafted with
+/// the test-only raw SQL runner because a production spaced activation
+/// would have bound the store atomically instead; the pointer carries
+/// the empty space here so only the history gate can refuse.
+#[test]
+fn spaced_activation_against_unbound_foreign_history_is_refused_without_writes() {
+    let root = temporary_root("unbound-foreign-history-activation");
+    let db_name = "unbound-foreign-history-activation.db";
+    let runner = storage_runner(&root);
+
+    let migrated = run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
+    assert_eq!(result_data(&migrated)["schema_version"], json!(7));
+
+    let packages_json = json!([{
+        "package_id": "org.example.tools",
+        "version": "1.0.0",
+        "kind": "tool",
+        "artifact_id": "artifact-unbound-foreign-history",
+    }])
+    .to_string();
+    let stored = run_storage(
+        &runner,
+        db_name,
+        "lock-put-1",
+        "plugin.lock_put",
+        json!({
+            "graph_id": "graph-unbound-foreign-history",
+            "lock_json": "{\"graph_id\":\"graph-unbound-foreign-history\"}",
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 2,
+            "failpoint": "",
+        }),
+        2,
+    );
+    assert_eq!(stored["ok"], json!(true), "lock put: {stored}");
+
+    // Legacy unconfigured activation: generation 1, empty pointer
+    // space, still no binding row.
+    let activated_empty = run_storage(
+        &runner,
+        db_name,
+        "activate-unspaced",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-unbound-foreign-history",
+            "expected_generation": 0,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 3,
+            "failpoint": "",
+        }),
+        3,
+    );
+    assert_eq!(
+        activated_empty["ok"],
+        json!(true),
+        "unspaced activation: {activated_empty}"
+    );
+    assert_eq!(result_data(&activated_empty)["deployment_space"], json!(""));
+
+    // Craft the carried history space: the generation 1 row now names
+    // `other-space` while the pointer stays empty and unbound.
+    let crafter = raw_sql_runner(
+        &root,
+        "craft-foreign-carried-history",
+        &[
+            "UPDATE plugin_activation_history SET deployment_space = 'other-space' WHERE generation = 1",
+        ],
+    );
+    run_raw_sql(&crafter, db_name);
+
+    let refused = run_storage(
+        &runner,
+        db_name,
+        "activate-any-space",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-unbound-foreign-history",
+            "expected_generation": 1,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 4,
+            "failpoint": "",
+            "deployment_space": "any-space",
+        }),
+        4,
+    );
+    assert_eq!(
+        refused["ok"],
+        json!(false),
+        "foreign-history activation: {refused}"
+    );
+    assert_eq!(refused["code"], json!("plugin_deployment_space_mismatch"));
+
+    // Zero writes: still no binding row and the pointer is unchanged.
+    let binding = run_storage(
+        &runner,
+        db_name,
+        "binding-after-refusal",
+        "plugin.deployment_space_get",
+        json!({}),
+        5,
+    );
+    assert!(
+        query_rows(&binding).is_empty(),
+        "refused activation creates no binding row: {binding}"
+    );
+    let pointer = run_storage(
+        &runner,
+        db_name,
+        "pointer-after-refusal",
+        "plugin.activation_get",
+        json!({}),
+        6,
+    );
+    let pointer_row = first_query_row(&pointer);
+    assert_eq!(pointer_row["generation"], json!(1));
+    assert_eq!(pointer_row["deployment_space"], json!(""));
+
+    // The carried space can still bind (backfilling the empty pointer)
+    // and then activate the next generation, proving the refusal above
+    // consumed no generation and wrote no `any-space` row.
+    let bound = run_storage(
+        &runner,
+        db_name,
+        "bind-other-space",
+        "plugin.deployment_space_bind",
+        json!({ "deployment_space": "other-space", "now_ms": 7 }),
+        7,
+    );
+    assert_eq!(bound["ok"], json!(true), "carried-space bind: {bound}");
+    let history = run_storage(
+        &runner,
+        db_name,
+        "history-carried-space",
+        "plugin.activation_history",
+        json!({ "deployment_space": "other-space" }),
+        8,
+    );
+    let history_rows = query_rows(&history);
+    assert_eq!(
+        history_rows.len(),
+        1,
+        "only the crafted row exists: {history}"
+    );
+    assert_eq!(history_rows[0]["generation"], json!(1));
+    assert_eq!(history_rows[0]["deployment_space"], json!("other-space"));
+
+    let activated = run_storage(
+        &runner,
+        db_name,
+        "activate-carried-space",
+        "plugin.activate",
+        json!({
+            "graph_id": "graph-unbound-foreign-history",
+            "expected_generation": 1,
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 9,
+            "failpoint": "",
+            "deployment_space": "other-space",
+        }),
+        9,
+    );
+    assert_eq!(
+        activated["ok"],
+        json!(true),
+        "carried-space activation: {activated}"
+    );
+    assert_eq!(result_data(&activated)["generation"], json!(2));
+    assert_eq!(
+        result_data(&activated)["deployment_space"],
+        json!("other-space")
     );
 
     fs::remove_dir_all(root).expect("temporary storage root should be removed");
