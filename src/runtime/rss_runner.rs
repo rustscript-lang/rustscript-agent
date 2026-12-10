@@ -2080,6 +2080,63 @@ pub(crate) fn eval_captured_pure_export_with_input(
     }
 }
 
+/// Invoke one captured pure extension. Only `json::` and `bytes::` builtins
+/// are bound; any other import is refused. The caller supplies the context.
+pub(crate) fn invoke_pure_extension_program(
+    program: Arc<rustscript_vm::Program>,
+    entry: &str,
+    input: serde_json::Value,
+    cancellation: Option<&RunCancellation>,
+) -> std::result::Result<Value, String> {
+    if program
+        .imports
+        .iter()
+        .any(|import| !crate::plugins::extension::import_is_pure(&import.name))
+    {
+        return Err("pure extension import denied".into());
+    }
+    if let Some(cancellation) = cancellation
+        && (cancellation.requested().is_some() || cancellation.deadline_passed())
+    {
+        return Err("pure extension cancelled before execution".into());
+    }
+    let mut registry = HostFunctionRegistry::empty();
+    registry.set_capability_profile(CapabilityProfile::deny_all());
+    for name in PINNED_PURE_BUILTINS {
+        registry
+            .allow_builtin(name)
+            .map_err(|error| error.to_string())?;
+    }
+    let mut vm = Vm::try_new(program.as_ref().clone()).map_err(|error| error.to_string())?;
+    registry
+        .bind_vm_cached(&mut vm)
+        .map_err(|error| error.to_string())?;
+    vm.set_fuel(10_000_000);
+    if let Some(cancellation) = cancellation
+        && (cancellation.requested().is_some() || cancellation.deadline_passed())
+    {
+        return Err("pure extension cancelled before execution".into());
+    }
+    if !matches!(vm.run(), Ok(VmStatus::Halted)) {
+        return Err("pure extension root did not halt".into());
+    }
+    let callable = vm
+        .resolve_exported_callable(entry)
+        .map_err(|error| error.to_string())?;
+    let mut invocation = vm
+        .start_invocation(callable, vec![json_to_vm_value(&input)])
+        .map_err(|error| error.to_string())?;
+    let mut cx = Context::from_waker(Waker::noop());
+    match invocation
+        .poll_next_with_context(&mut cx)
+        .map_err(|error| error.to_string())?
+    {
+        InvocationPoll::Ready(Some(Ok(InvocationItem::Complete(value)))) => Ok(value),
+        InvocationPoll::Ready(Some(Err(_))) => Err("pure extension invocation failed".into()),
+        _ => Err("pure extension invocation did not complete".into()),
+    }
+}
+
 /// Prepare immutable tool adapters against the original compile catalog.
 /// The sealed code retains this registry; each child binds fresh native state.
 pub(crate) fn build_pinned_registry(

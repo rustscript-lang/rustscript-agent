@@ -86,6 +86,7 @@ impl NativeToolRuntime {
                 export: "invoke_prepared".to_string(),
                 registry: self.registry.clone(),
                 expects_dispatch_input: true,
+                extensions: Vec::new(),
             },
             PinnedToolReceipt {
                 graph_id: EMBEDDING_GRAPH_ID.to_string(),

@@ -1,0 +1,87 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+$id: https://schemas.rustscript.org/v1/plugin-extension-tool.schema.yaml
+title: RustScript pure extension tool descriptor
+description: >
+  Captured tool.yaml contract. Versioned by this schema id. A document has
+  only name, description, and parameters. Effects, risk, and authority are
+  not fields here; the package manifest must declare an empty effect entry.
+type: object
+additionalProperties: false
+required:
+  - name
+  - description
+  - parameters
+properties:
+  name:
+    $ref: "#/$defs/name"
+  description:
+    $ref: "#/$defs/description"
+  parameters:
+    $ref: "#/$defs/parameters"
+$defs:
+  name:
+    type: string
+    minLength: 1
+    maxLength: 64
+    pattern: "^[a-z][a-z0-9_]{0,63}$"
+    not:
+      enum:
+        - read_file
+        - search_files
+        - write_file
+        - patch
+        - terminal
+        - process
+        - delegate_acp
+        - plugin_stage
+        - plugin_activate
+        - plugin_status
+        - plugin_disable
+        - plugin_rollback
+  description:
+    type: string
+    minLength: 1
+    maxLength: 512
+  parameters:
+    type: object
+    additionalProperties: false
+    required:
+      - type
+      - additionalProperties
+      - properties
+      - required
+    properties:
+      type:
+        const: object
+      additionalProperties:
+        const: false
+      properties:
+        type: object
+        minProperties: 1
+        maxProperties: 16
+        additionalProperties:
+          $ref: "#/$defs/property"
+      required:
+        type: array
+        minItems: 0
+        maxItems: 16
+        uniqueItems: true
+        items:
+          $ref: "#/$defs/property_name"
+  property_name:
+    type: string
+    minLength: 1
+    maxLength: 64
+    pattern: "^[a-z][a-z0-9_]{0,63}$"
+  property:
+    type: object
+    additionalProperties: false
+    required:
+      - type
+    properties:
+      type:
+        enum:
+          - string
+          - integer
+          - number
+          - boolean

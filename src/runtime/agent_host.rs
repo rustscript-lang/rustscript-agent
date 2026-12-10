@@ -21,9 +21,10 @@ use serde_json::{Value as JsonValue, json};
 use super::rss_runner::RunCancellation;
 use crate::auth::host::{AuthHost, auth_host_module, validate_provider_json_resources};
 use crate::capabilities::{
-    ArtifactCapability, CapabilityError, CapabilityLifecycle, CapabilityOwner, CapabilityRisk,
-    ExecutionLease, FilesystemCapability, FsRead, LifecycleError, ProcessCapability, ProcessLimits,
-    ProcessSnapshot, capability_error_envelope, parse_prepare_metadata, tool_commit, tool_prepare,
+    ArtifactCapability, CallTerminalRequest, CapabilityError, CapabilityLifecycle, CapabilityOwner,
+    CapabilityRisk, ExecutionLease, FilesystemCapability, FsRead, LifecycleError,
+    ProcessCapability, ProcessLimits, ProcessSnapshot, capability_error_envelope,
+    parse_prepare_metadata, tool_commit, tool_prepare,
 };
 use crate::domain::{json_to_vm_value, vm_value_to_json};
 use crate::metrics::Metrics;
@@ -727,6 +728,23 @@ pub struct PinnedToolProgram {
     pub(crate) workspace: std::path::PathBuf,
     registry: Result<Arc<HostFunctionRegistry>, String>,
     expects_dispatch_input: bool,
+    extensions: Vec<PinnedToolExtension>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PinnedToolExtension {
+    pub(crate) name: String,
+    #[allow(dead_code)] // sealed with the pin; the provider descriptor is admitted separately
+    pub(crate) description: String,
+    pub(crate) parameters: crate::plugins::extension::ExtensionParameters,
+    #[allow(dead_code)]
+    pub(crate) package_id: String,
+    #[allow(dead_code)]
+    pub(crate) artifact_id: String,
+    pub(crate) program: Arc<rustscript_vm::Program>,
+    pub(crate) entry: String,
+    #[allow(dead_code)]
+    pub(crate) registry: Result<Arc<HostFunctionRegistry>, String>,
 }
 
 #[derive(Clone)]
@@ -744,6 +762,7 @@ pub(crate) struct PinnedToolCode {
     pub(crate) export: String,
     pub(crate) registry: Result<Arc<HostFunctionRegistry>, String>,
     pub(crate) expects_dispatch_input: bool,
+    pub(crate) extensions: Vec<PinnedToolExtension>,
 }
 
 #[derive(Clone)]
@@ -1537,6 +1556,7 @@ impl PinnedToolProgram {
             export: code.export,
             registry: code.registry,
             expects_dispatch_input: code.expects_dispatch_input,
+            extensions: code.extensions,
             graph_id: receipt.graph_id,
             generation: receipt.generation,
             ref_id: receipt.ref_id,
@@ -1618,6 +1638,12 @@ impl PinnedToolProgram {
 
     pub fn graph_id(&self) -> &str {
         &self.graph_id
+    }
+
+    /// Registry identity sealed with this run. Extension descriptors are part
+    /// of that admitted snapshot and are not a later global registry.
+    pub(crate) fn admitted_registry_identity(&self) -> &str {
+        &self.registry_identity
     }
 
     pub fn generation(&self) -> u64 {
@@ -3062,6 +3088,23 @@ impl AgentHostState {
                 ),
             };
         }
+        if let Some(extension) = pinned
+            .extensions
+            .iter()
+            .find(|extension| extension.name == tool_name)
+        {
+            return self.invoke_pure_extension(
+                extension,
+                &pinned.run_id,
+                &call_id,
+                &tool_name,
+                &canonical,
+                &pinned.registry_identity,
+                &field("risk_class"),
+                &field("summary"),
+                &arguments,
+            );
+        }
         if let Some(binding) = &pinned.managed {
             let replay = if pinned.child.is_some() {
                 // Re-derived from the current sealed pin and the original
@@ -3361,6 +3404,255 @@ impl AgentHostState {
             }
             Err(error) => pinned_outcome(false, "", "", "pinned_tool_failed", &error, ""),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_pure_extension(
+        &self,
+        extension: &PinnedToolExtension,
+        run_id: &str,
+        call_id: &str,
+        tool_name: &str,
+        argument_digest: &str,
+        registry_identity: &str,
+        risk_class: &str,
+        summary: &str,
+        arguments: &JsonValue,
+    ) -> JsonValue {
+        if !crate::plugins::extension::arguments_match(&extension.parameters, arguments) {
+            return pinned_outcome(
+                false,
+                "",
+                "",
+                "pinned_call_mismatch",
+                "extension arguments do not match the captured schema",
+                "",
+            );
+        }
+        let input = json!({ "arguments": arguments });
+        let execution = if let (Some(lifecycle), Some(owner)) =
+            (self.lifecycle.as_ref(), self.capability_owner.as_ref())
+        {
+            let risk = if risk_class.is_empty() {
+                "read"
+            } else {
+                risk_class
+            };
+            let summary = if summary.is_empty() {
+                tool_name
+            } else {
+                summary
+            };
+            let metadata = json!({
+                "run_id": run_id,
+                "call_id": call_id,
+                "name": tool_name,
+                "argument_digest": argument_digest,
+                "registry_identity": registry_identity,
+                "risk_class": risk,
+                "summary": summary,
+            });
+            let parsed = match parse_prepare_metadata(&metadata) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return pinned_outcome(
+                        false,
+                        "",
+                        "",
+                        "event_persist_failed",
+                        "pure extension result could not be published",
+                        "",
+                    );
+                }
+            };
+            let prepared = tool_prepare(lifecycle, owner, parsed);
+            if prepared.get("ok") != Some(&JsonValue::Bool(true)) {
+                let code = prepared
+                    .get("error")
+                    .and_then(|error| error.get("code"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("event_persist_failed");
+                let message = prepared
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("pure extension result could not be published");
+                return pinned_outcome(false, "", "", code, message, "");
+            }
+            if prepared.get("kind").and_then(JsonValue::as_str) == Some("replay") {
+                let result = prepared.get("result").cloned().unwrap_or(JsonValue::Null);
+                return pinned_tool_result(&result);
+            }
+            Some(prepared)
+        } else {
+            None
+        };
+        let value = match super::rss_runner::invoke_pure_extension_program(
+            Arc::clone(&extension.program),
+            &extension.entry,
+            input,
+            Some(&self.cancellation),
+        ) {
+            Ok(value) => {
+                let mut value = crate::domain::vm_value_to_json(&value);
+                if value.get("ok").is_none()
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert("ok".to_string(), JsonValue::Bool(true));
+                    object
+                        .entry("content".to_string())
+                        .or_insert(JsonValue::String(String::new()));
+                }
+                value
+            }
+            Err(error) => {
+                return self.settle_pure_extension_failure(execution.as_ref(), call_id, &error);
+            }
+        };
+        if self.original_permit_closed() {
+            return self.settle_closed_pure_extension(execution.as_ref(), call_id);
+        }
+        if let (Some(prepared), Some(lifecycle), Some(owner)) = (
+            execution.as_ref(),
+            self.lifecycle.as_ref(),
+            self.capability_owner.as_ref(),
+        ) {
+            let token = prepared
+                .get("execution_token")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let committed = tool_commit(lifecycle, owner, token, value.clone());
+            if committed.get("ok") != Some(&JsonValue::Bool(true)) {
+                let code = committed
+                    .get("error")
+                    .and_then(|error| error.get("code"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                if code == "cancelled" || code == "deadline_elapsed" || code == "interrupted" {
+                    return self.settle_closed_pure_extension(execution.as_ref(), call_id);
+                }
+                return pinned_outcome(
+                    false,
+                    "",
+                    "",
+                    "event_persist_failed",
+                    "pure extension result could not be published",
+                    "",
+                );
+            }
+        }
+        pinned_tool_result(&value)
+    }
+
+    fn original_permit_closed(&self) -> bool {
+        self.cancellation.requested().is_some() || self.cancellation.deadline_passed()
+    }
+
+    fn settle_pure_extension_failure(
+        &self,
+        execution: Option<&JsonValue>,
+        call_id: &str,
+        error: &str,
+    ) -> JsonValue {
+        let failure = serde_json::to_value(crate::ToolResult::failure("pinned_tool_failed", error))
+            .unwrap_or_else(|_| {
+                json!({
+                    "ok": false,
+                    "content": "",
+                    "error": {"code": "pinned_tool_failed", "message": error}
+                })
+            });
+        if self.original_permit_closed() {
+            return self.settle_closed_pure_extension(execution, call_id);
+        }
+        let (Some(prepared), Some(lifecycle), Some(owner)) = (
+            execution,
+            self.lifecycle.as_ref(),
+            self.capability_owner.as_ref(),
+        ) else {
+            return pinned_tool_result(&failure);
+        };
+        let token = prepared
+            .get("execution_token")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if token.is_empty() {
+            return pinned_tool_result(&failure);
+        }
+        let committed = tool_commit(lifecycle, owner, token, failure.clone());
+        if committed.get("ok") == Some(&JsonValue::Bool(true)) {
+            let stored = committed.get("result").cloned().unwrap_or(failure);
+            return pinned_tool_result(&stored);
+        }
+        let code = committed
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if code == "cancelled" || code == "deadline_elapsed" || code == "interrupted" {
+            return self.settle_closed_pure_extension(execution, call_id);
+        }
+        if let Ok(settlement) =
+            lifecycle.settle_call_terminal(call_id, CallTerminalRequest::Synthetic(&failure))
+            && let Some(receipt) = settlement.result.as_ref()
+            && let Ok(stored) = serde_json::to_value(receipt.result())
+        {
+            return pinned_tool_result(&stored);
+        }
+        pinned_outcome(
+            false,
+            "",
+            "",
+            "event_persist_failed",
+            "pure extension result could not be published",
+            "",
+        )
+    }
+
+    fn settle_closed_pure_extension(
+        &self,
+        _execution: Option<&JsonValue>,
+        call_id: &str,
+    ) -> JsonValue {
+        let Some(lifecycle) = self.lifecycle.as_ref() else {
+            return pinned_outcome(
+                false,
+                "",
+                "",
+                "event_persist_failed",
+                "pure extension result could not be published",
+                "",
+            );
+        };
+        let cancelled = json!(crate::ToolResult::failure(
+            "cancelled",
+            "tool call was cancelled"
+        ));
+        let deadline = json!(crate::ToolResult::failure(
+            "deadline_elapsed",
+            "tool call deadline elapsed"
+        ));
+        let request = if self.cancellation.requested().is_some() {
+            CallTerminalRequest::Synthetic(&cancelled)
+        } else if self.cancellation.deadline_passed() {
+            CallTerminalRequest::Synthetic(&deadline)
+        } else {
+            CallTerminalRequest::Derived
+        };
+        if let Ok(settlement) = lifecycle.settle_call_terminal(call_id, request)
+            && let Some(receipt) = settlement.result.as_ref()
+            && let Ok(stored) = serde_json::to_value(receipt.result())
+        {
+            return pinned_tool_result(&stored);
+        }
+        pinned_outcome(
+            false,
+            "",
+            "",
+            "event_persist_failed",
+            "pure extension result could not be published",
+            "",
+        )
     }
 
     fn plugin_state_call_for(

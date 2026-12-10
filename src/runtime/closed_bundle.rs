@@ -216,15 +216,90 @@ fn preflight_closed_bundle<'a>(
 }
 
 pub(crate) fn compile_preflighted_bundle(
+    bundle: PreflightedClosedBundle<'_>,
+) -> Result<CompiledClosedBundle, ClosedBundleError> {
+    compile_preflighted_inner(bundle, false).map_err(|err| match err {
+        CompileCapture::Closed(err) => err,
+        CompileCapture::Compiler(_) | CompileCapture::Signature => ClosedBundleError::CompileFailed,
+    })
+}
+
+/// Same compile as [`compile_preflighted_bundle`], but a failure is the public
+/// bounded diagnostic. The shared path still returns only [`ClosedBundleError`].
+pub(crate) fn compile_preflighted_extension(
+    bundle: PreflightedClosedBundle<'_>,
+    prelude_lines: u32,
+) -> Result<CompiledClosedBundle, ExtensionCompileDiagnostic> {
+    let entry_path = bundle.entry_path.to_string();
+    compile_preflighted_inner(bundle, true).map_err(|err| match err {
+        CompileCapture::Compiler(error) => {
+            extension_compile_diagnostic(&error, &entry_path, prelude_lines)
+        }
+        CompileCapture::Signature => ExtensionCompileDiagnostic {
+            module: bounded_relative_module(&entry_path),
+            line: 1,
+            column: 1,
+            category: "type",
+        },
+        CompileCapture::Closed(_) => ExtensionCompileDiagnostic {
+            module: bounded_relative_module(&entry_path),
+            line: 1,
+            column: 1,
+            category: "compile",
+        },
+    })
+}
+
+enum CompileCapture {
+    Closed(ClosedBundleError),
+    Compiler(rustscript_vm::SourcePathError),
+    Signature,
+}
+
+fn is_unique_run_map(
+    ir: &rustscript_vm::compiler::ir::FrontendIr,
+    function: &rustscript_vm::compiler::ir::FunctionDecl,
+) -> bool {
+    let map_schema = |schema: &Option<rustscript_vm::compiler::ir::TypeSchema>| {
+        matches!(
+            schema,
+            Some(rustscript_vm::compiler::ir::TypeSchema::Map(inner))
+                if matches!(inner.as_ref(), rustscript_vm::compiler::ir::TypeSchema::Unknown)
+        )
+    };
+    let matches_entry = function.name == "run"
+        && function.exported
+        && function.type_params.is_empty()
+        && function.args.len() == 1
+        && function.args.first().is_some_and(|name| name == "context")
+        && function.arg_schemas.len() == 1
+        && function.arg_schemas.first().is_some_and(map_schema)
+        && function.return_type == rustscript_vm::ValueType::Map
+        && map_schema(&function.return_schema);
+    let named_run = ir
+        .functions
+        .iter()
+        .filter(|item| item.name == "run")
+        .count();
+    matches_entry && named_run == 1
+}
+
+fn closed(err: ClosedBundleError) -> CompileCapture {
+    CompileCapture::Closed(err)
+}
+
+fn compile_preflighted_inner(
     PreflightedClosedBundle {
         bundle,
         entry_path,
         options,
     }: PreflightedClosedBundle<'_>,
-) -> Result<CompiledClosedBundle, ClosedBundleError> {
+    require_run_signature: bool,
+) -> Result<CompiledClosedBundle, CompileCapture> {
     let entry = bundle
         .get(entry_path)
-        .ok_or(ClosedBundleError::ImportDenied)?;
+        .ok_or(ClosedBundleError::ImportDenied)
+        .map_err(closed)?;
     let virtual_root = options.virtual_root;
     let entry_export = options.entry_export;
     let catalog = options.catalog;
@@ -255,17 +330,19 @@ pub(crate) fn compile_preflighted_bundle(
         );
         let semantic_model = analysis
             .join()
-            .map_err(|_| ClosedBundleError::CompileFailed)?
-            .map_err(|_| ClosedBundleError::CompileFailed)?;
-        let compiled = compiled.map_err(|_| ClosedBundleError::CompileFailed)?;
-        Ok::<_, ClosedBundleError>((semantic_model, compiled))
+            .map_err(|_| closed(ClosedBundleError::CompileFailed))?
+            .map_err(CompileCapture::Compiler)?;
+        let compiled = compiled.map_err(CompileCapture::Compiler)?;
+        Ok::<_, CompileCapture>((semantic_model, compiled))
     })?;
     let module_graph = semantic_model
         .module_graph()
-        .ok_or(ClosedBundleError::CompileFailed)?;
+        .ok_or(ClosedBundleError::CompileFailed)
+        .map_err(closed)?;
     let root_module = module_graph
         .module_id_for_identity(&entry_virtual_path)
-        .ok_or(ClosedBundleError::CompileFailed)?;
+        .ok_or(ClosedBundleError::CompileFailed)
+        .map_err(closed)?;
     let entry_name = match module_graph.symbol_for_export(root_module, entry_export) {
         Some(symbol) => {
             let mut declarations = semantic_model
@@ -275,9 +352,13 @@ pub(crate) fn compile_preflighted_bundle(
                 .filter(|function| function.symbol == Some(symbol));
             let function = declarations
                 .next()
-                .ok_or(ClosedBundleError::CompileFailed)?;
+                .ok_or(ClosedBundleError::CompileFailed)
+                .map_err(closed)?;
             if declarations.next().is_some() {
-                return Err(ClosedBundleError::CompileFailed);
+                return Err(closed(ClosedBundleError::CompileFailed));
+            }
+            if require_run_signature && !is_unique_run_map(semantic_model.ir(), function) {
+                return Err(CompileCapture::Signature);
             }
             Some(function.name.clone())
         }
@@ -291,13 +372,118 @@ pub(crate) fn compile_preflighted_bundle(
             .filter(|callable| callable.name.as_str() == entry_name)
             .count();
         if matching_exports != 1 {
-            return Err(ClosedBundleError::CompileFailed);
+            return Err(closed(ClosedBundleError::CompileFailed));
         }
     }
     Ok(CompiledClosedBundle {
         program: compiled.program,
         entry_name,
     })
+}
+
+/// Public extension compile failure. Only a bounded relative module, an
+/// extracted line/column, and a fixed category. The raw compiler text, host
+/// path, and source are not stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExtensionCompileDiagnostic {
+    pub module: String,
+    pub line: u32,
+    pub column: u32,
+    pub category: &'static str,
+}
+
+pub(crate) fn extension_compile_diagnostic(
+    error: &rustscript_vm::SourcePathError,
+    entry_path: &str,
+    prelude_lines: u32,
+) -> ExtensionCompileDiagnostic {
+    let module = bounded_relative_module(entry_path);
+    let (raw_line, column, category) = match error {
+        rustscript_vm::SourcePathError::InvalidImportSyntax { line, .. } => {
+            (Some(*line), 1, "import")
+        }
+        rustscript_vm::SourcePathError::Source(rustscript_vm::SourceError::Parse(err))
+        | rustscript_vm::SourcePathError::SourceWithMap {
+            error: rustscript_vm::SourceError::Parse(err),
+            ..
+        } => {
+            let (line, column) = span_line_column(error, err.span, err.line);
+            (line, column, "syntax")
+        }
+        rustscript_vm::SourcePathError::Source(rustscript_vm::SourceError::Compile(err))
+        | rustscript_vm::SourcePathError::SourceWithMap {
+            error: rustscript_vm::SourceError::Compile(err),
+            ..
+        } => (err.line(), 1, compile_category(err)),
+        rustscript_vm::SourcePathError::ImportCycle(_)
+        | rustscript_vm::SourcePathError::ImportWithoutParent(_)
+        | rustscript_vm::SourcePathError::NonRustScriptModule(_) => (None, 1, "import"),
+        _ => (None, 1, "compile"),
+    };
+    let (line, category) = match raw_line {
+        Some(value) if value > prelude_lines as usize => ((value as u32) - prelude_lines, category),
+        Some(_) if category == "syntax" || category == "type" => (1, category),
+        _ => (
+            1,
+            if category == "syntax" {
+                "compile"
+            } else {
+                category
+            },
+        ),
+    };
+    ExtensionCompileDiagnostic {
+        module,
+        line,
+        column,
+        category,
+    }
+}
+
+fn span_line_column(
+    error: &rustscript_vm::SourcePathError,
+    span: Option<rustscript_vm::Span>,
+    fallback_line: usize,
+) -> (Option<usize>, u32) {
+    let Some(span) = span else {
+        return (Some(fallback_line.max(1)), 1);
+    };
+    let Some(sources) = error.sources() else {
+        return (Some(fallback_line.max(1)), 1);
+    };
+    match sources.line_col_for_offset(span.source_id, span.lo) {
+        Some((line, column)) => (Some(line.max(1)), u32::try_from(column).unwrap_or(1).max(1)),
+        None => (Some(fallback_line.max(1)), 1),
+    }
+}
+
+fn compile_category(error: &rustscript_vm::CompileError) -> &'static str {
+    match error {
+        rustscript_vm::CompileError::IfElseBranchTypeMismatch { .. }
+        | rustscript_vm::CompileError::CallableArgumentTypeMismatch { .. }
+        | rustscript_vm::CompileError::BinaryOperandTypeMismatch { .. }
+        | rustscript_vm::CompileError::InvalidFieldAccess { .. }
+        | rustscript_vm::CompileError::FunctionParameterTypeConflict { .. }
+        | rustscript_vm::CompileError::StrictTypingRequired { .. } => "type",
+        rustscript_vm::CompileError::HostCallResolve { .. } => "import",
+        _ => "compile",
+    }
+}
+
+pub(crate) fn bounded_relative_module(path: &str) -> String {
+    let safe = !path.is_empty()
+        && path.len() <= 64
+        && !path.starts_with('/')
+        && !path.contains("..")
+        && !path.contains('\\')
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/'));
+    if safe {
+        path.to_string()
+    } else {
+        "module".to_string()
+    }
 }
 
 fn validate_bundle_path(path: &str, max_depth: usize) -> Result<(), ClosedBundleError> {

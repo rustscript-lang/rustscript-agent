@@ -54,6 +54,10 @@ pub enum HarnessSelectionRequest {
         context_export: String,
         guardian_export: String,
     },
+    ToolExtensions {
+        tool_package: String,
+        extensions: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +71,22 @@ pub enum HarnessSelection {
         tool_package: String,
         policy: PurePolicySelection,
     },
+    ToolExtensions {
+        tool_package: String,
+        extensions: Vec<LockedExtension>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockedExtension {
+    pub name: String,
+    pub description: String,
+    pub parameters: super::extension::ExtensionParameters,
+    pub package_id: String,
+    pub artifact_id: String,
+    pub entry: String,
+    pub export: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -893,6 +913,12 @@ pub(crate) fn select_harness(
     };
     let (tool, policy_request) = match request {
         HarnessSelectionRequest::Unselected => return Ok(HarnessSelection::Unselected),
+        HarnessSelectionRequest::ToolExtensions {
+            tool_package,
+            extensions,
+        } => {
+            return select_tool_extensions(selected, tool_package, extensions);
+        }
         HarnessSelectionRequest::ToolOnly { tool_package } => (tool_package, None),
         HarnessSelectionRequest::ContextPrompt {
             tool_package,
@@ -962,6 +988,54 @@ pub(crate) fn select_harness(
             context_export: context.clone(),
             guardian_export: guardian.clone(),
         },
+    })
+}
+
+fn select_tool_extensions(
+    selected: &BTreeMap<String, &InstalledPackage>,
+    tool_package: &str,
+    extension_ids: &[String],
+) -> Result<HarnessSelection, PluginError> {
+    let invalid = || {
+        PluginError::new(
+            PluginErrorKind::ContractIncompatible,
+            "pure_extension_rejected",
+        )
+    };
+    let tool = selected.get(tool_package).ok_or_else(invalid)?;
+    if tool_package != crate::runtime::native_tools::EMBEDDING_PACKAGE_ID
+        || tool.trust != super::PackageTrust::EmbeddingOwnedBuiltin
+        || extension_ids.is_empty()
+        || extension_ids.len() > super::extension::MAX_EXTENSIONS
+        || selected.len() != extension_ids.len() + 1
+    {
+        return Err(invalid());
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    let mut extensions = Vec::with_capacity(extension_ids.len());
+    for id in extension_ids {
+        if id == tool_package || !seen_ids.insert(id.clone()) {
+            return Err(invalid());
+        }
+        let package = selected.get(id).ok_or_else(invalid)?;
+        let (name, description, parameters) = super::extension::validate_pure_extension(package)?;
+        if !seen_names.insert(name.clone()) {
+            return Err(invalid());
+        }
+        extensions.push(LockedExtension {
+            name,
+            description,
+            parameters,
+            package_id: package.manifest.id.clone(),
+            artifact_id: package.artifact_id.clone(),
+            entry: package.manifest.entry.path.clone(),
+            export: package.manifest.entry.export.clone(),
+        });
+    }
+    Ok(HarnessSelection::ToolExtensions {
+        tool_package: tool_package.to_string(),
+        extensions,
     })
 }
 

@@ -16,6 +16,60 @@ use crate::plugins::{
 };
 use crate::runtime::rss_runner::RunCancellation;
 
+pub(crate) struct PluginPrepareFailure {
+    pub code: &'static str,
+    pub compile: Option<Value>,
+}
+
+fn extension_compile_public(error: &crate::plugins::PluginError) -> Option<Value> {
+    if error.kind != PluginErrorKind::CompileFailed {
+        return None;
+    }
+    let item = error
+        .chain
+        .iter()
+        .find(|item| item.starts_with("extension_compile "))?;
+    let mut module = None;
+    let mut line = None;
+    let mut column = None;
+    let mut category = None;
+    for token in item.split_whitespace().skip(1) {
+        let (key, value) = token.split_once('=')?;
+        match key {
+            "module" if module.is_none() => module = Some(value),
+            "line" if line.is_none() => line = value.parse::<u32>().ok(),
+            "column" if column.is_none() => column = value.parse::<u32>().ok(),
+            "category" if category.is_none() => category = Some(value),
+            _ => return None,
+        }
+    }
+    let module = module?;
+    let line = line?;
+    let column = column?;
+    let category = category?;
+    if !matches!(category, "syntax" | "type" | "import" | "compile") {
+        return None;
+    }
+    if module.is_empty()
+        || module.len() > 64
+        || module.contains("..")
+        || module.starts_with('/')
+        || module.contains('\\')
+        || module.chars().any(|ch| ch.is_control())
+    {
+        return None;
+    }
+    if line == 0 || column == 0 {
+        return None;
+    }
+    Some(json!({
+        "module": module,
+        "line": line,
+        "column": column,
+        "category": category,
+    }))
+}
+
 pub(crate) struct PluginControlBinding {
     authorization: InstallAuthorization,
     source_root: PathBuf,
@@ -230,6 +284,8 @@ struct InstallBody {
 struct ResolveBody {
     roots: Vec<RootBody>,
     tool_package: String,
+    #[serde(default)]
+    extensions: Vec<String>,
     deployment_space: String,
 }
 
@@ -344,6 +400,19 @@ impl AgentService {
             return Err("plugin_id_invalid");
         }
         let store = self.tool_store().ok_or("plugin_artifact_unavailable")?;
+        if !request.extensions.is_empty() {
+            store.install_embedding_owned().map_err(map_plugin)?;
+        }
+        let harness_selection = if request.extensions.is_empty() {
+            HarnessSelectionRequest::ToolOnly {
+                tool_package: request.tool_package,
+            }
+        } else {
+            HarnessSelectionRequest::ToolExtensions {
+                tool_package: request.tool_package,
+                extensions: request.extensions,
+            }
+        };
         let persistence = self
             .inner
             .persistence
@@ -362,9 +431,7 @@ impl AgentService {
                     })
                     .collect(),
                 host_runtime: HOST_RUNTIME.into(),
-                harness_selection: HarnessSelectionRequest::ToolOnly {
-                    tool_package: request.tool_package,
-                },
+                harness_selection,
             })
             .map_err(map_plugin)?;
         let receipt = control.store_lock(&lock).map_err(map_control)?;
@@ -384,6 +451,7 @@ impl AgentService {
         };
         Ok(json!({
             "graph_id": loaded.lock.graph_id,
+            "contract": loaded.lock.harness_selection,
             "activated": false,
             "generation": after.generation,
             "permission_diff": diff.map(|diff| json!({
@@ -396,15 +464,37 @@ impl AgentService {
         }))
     }
 
+    /// Test-only string adapter. Production prepare uses
+    /// [`Self::prepare_controlled_graph_detail`] so compile diagnostics stay on
+    /// the HTTP response. Keeping this wrapper out of non-test builds avoids a
+    /// dead-code lint after that caller moved.
+    #[cfg(test)]
     pub(crate) fn prepare_controlled_graph(&self, graph_id: &str) -> Result<Value, &'static str> {
-        let _binding = self.host_binding()?;
-        let lock = self.executable_lock(graph_id)?;
-        let store = self.tool_store().ok_or("plugin_artifact_unavailable")?;
+        self.prepare_controlled_graph_detail(graph_id)
+            .map_err(|failure| failure.code)
+    }
+
+    pub(crate) fn prepare_controlled_graph_detail(
+        &self,
+        graph_id: &str,
+    ) -> Result<Value, PluginPrepareFailure> {
+        let fail = |code| PluginPrepareFailure {
+            code,
+            compile: None,
+        };
+        let _binding = self.host_binding().map_err(fail)?;
+        let lock = self.executable_lock(graph_id).map_err(fail)?;
+        let store = self
+            .tool_store()
+            .ok_or_else(|| fail("plugin_artifact_unavailable"))?;
         self.forget_prepared(graph_id);
-        let prepared = store.prepare(&lock).map_err(|_| "plugin_prepare_failed")?;
-        let tool_package = tool_package(&lock)?;
+        let prepared = store.prepare(&lock).map_err(|error| PluginPrepareFailure {
+            code: "plugin_prepare_failed",
+            compile: extension_compile_public(&error),
+        })?;
+        let tool_package = tool_package(&lock).map_err(fail)?;
         if prepared.program(tool_package).is_none() {
-            return Err("plugin_prepare_failed");
+            return Err(fail("plugin_prepare_failed"));
         }
         lock_mut(&self.inner.prepared_plugin_graphs).insert(graph_id.to_string(), lock.clone());
         Ok(json!({
@@ -437,6 +527,14 @@ impl AgentService {
         self.require_space(&binding, &request.deployment_space)?;
         validate_public_id(&request.graph_id)?;
         let lock = self.prepared_lock(&request.graph_id)?;
+        if self.inner.config.managed_workspace.is_some()
+            && matches!(
+                lock.harness_selection,
+                HarnessSelection::ToolExtensions { .. }
+            )
+        {
+            return Err("managed_tool_extensions_unsupported");
+        }
         self.ensure_current(&lock)?;
         let persistence = self
             .inner
@@ -451,7 +549,8 @@ impl AgentService {
                 &artifact_refs(&lock),
             )
             .map_err(map_control)?;
-        Ok(activation_body(&binding.deployment_space, &receipt))
+        let body = activation_body(&binding.deployment_space, &receipt);
+        Ok(body)
     }
 
     pub(crate) fn rollback_controlled_activation(
@@ -476,6 +575,14 @@ impl AgentService {
             .find(|entry| entry.generation == generation)
             .ok_or("plugin_activation_missing")?;
         let lock = self.prepared_lock(&entry.graph_id)?;
+        if self.inner.config.managed_workspace.is_some()
+            && matches!(
+                lock.harness_selection,
+                HarnessSelection::ToolExtensions { .. }
+            )
+        {
+            return Err("managed_tool_extensions_unsupported");
+        }
         self.ensure_current(&lock)?;
         self.require_rollback_state_compatible(&lock, persistence)?;
         let current = control.activation().map_err(map_control)?;
@@ -1020,6 +1127,19 @@ fn public_graph(lock: &crate::plugins::GraphLock) -> Value {
             "tool_package": tool_package,
         }),
         HarnessSelection::Unselected => json!({"mode": "unselected"}),
+        HarnessSelection::ToolExtensions {
+            tool_package,
+            extensions,
+        } => json!({
+            "mode": "tool_extensions",
+            "tool_package": tool_package,
+            "extensions": extensions.iter().map(|extension| json!({
+                "name": extension.name,
+                "description": extension.description,
+                "package_id": extension.package_id,
+                "artifact_id": extension.artifact_id,
+            })).collect::<Vec<_>>(),
+        }),
         HarnessSelection::ContextPrompt {
             tool_package,
             policy,
@@ -1054,6 +1174,7 @@ fn artifact_refs(lock: &crate::plugins::GraphLock) -> Vec<PackageArtifactRef> {
 fn tool_package(lock: &crate::plugins::GraphLock) -> Result<&str, &'static str> {
     match &lock.harness_selection {
         HarnessSelection::ToolOnly { tool_package } => Ok(tool_package.as_str()),
+        HarnessSelection::ToolExtensions { tool_package, .. } => Ok(tool_package.as_str()),
         _ => Err("plugin_prepare_failed"),
     }
 }

@@ -21,6 +21,40 @@ fn sql_int(value: int) -> SqliteValue {
     { kind: "int", int_value: Some(value), float_value: no_float(), text_value: no_string(), blob_value: no_bytes() }
 }
 
+fn selection_read_limits() -> SqliteLimits {
+    sql_limits(1, 131072)
+}
+
+fn extension_run_row_limits() -> SqliteLimits {
+    sql_limits(1, 147456)
+}
+
+// The saved receipt, not the caller and not the currently active graph,
+// decides whether a post-commit read may use the extension row bound.
+// The connection stays with the caller; only the already-fetched mode cell
+// is consumed here.
+fn admission_selection_mode(queried: SqliteQueryResult) -> string {
+    let view: SqliteQueryResult = queried.copy();
+    let rows = view.rows.copy();
+    let mut mode: string = "";
+    if view.truncated == false && rows.length > 0 {
+        let row: SqliteRow = rows[0].copy();
+        let cells: array<SqliteValue> = row.cells.copy();
+        mode = cells.copy()[0].text_value.unwrap_or("");
+    }
+    mode
+}
+
+fn admission_run_read_limits(mode: string) -> SqliteLimits {
+    let limits: SqliteLimits = if mode.copy() == "tool_extensions" => { extension_run_row_limits() } else => { sql_limits(1, 65536) };
+    limits
+}
+
+fn admission_pin_read_limits(mode: string) -> SqliteLimits {
+    let limits: SqliteLimits = if mode.copy() == "tool_extensions" => { selection_read_limits() } else => { sql_limits(1, 8192) };
+    limits
+}
+
 fn sql_limits(max_rows: int, max_bytes: int) -> SqliteLimits {
     {
         max_connections: Some(16),
@@ -101,9 +135,13 @@ fn admission_owner_pin_sql() -> string {
 fn decode_pin_selection(encoded:string)->map {
     let mut selection:map={mode:"unselected"};
     if encoded != "null" {
-        let decoded:HarnessSelectionValue=json::decode::<HarnessSelectionValue>(encoded);
+        let decoded:HarnessSelectionValue=json::decode::<HarnessSelectionValue>(encoded.copy());
         let mode:string=decoded.mode.copy();
-        if mode == "tool_only" {
+        if mode == "tool_extensions" {
+            // Nested extension schemas are not a closed RSS value. Carry the
+            // captured JSON text; callers parse it instead of rebuilding it.
+            selection={mode:mode.copy(),tool_package:match decoded.tool_package {Some(value)=>value,None=>""},selection_json:encoded.copy()};
+        } else if mode == "tool_only" {
             selection={mode:mode.copy(),tool_package:match decoded.tool_package {Some(value)=>value,None=>""}};
         } else if mode == "context_prompt" {
             let policy:HarnessPolicyValue=match decoded.policy {Some(value)=>value,None=>{package_id:"",artifact_id:"",entry_path:"",prompt_export:"",context_export:"",guardian_export:""}};
@@ -424,8 +462,19 @@ pub fn storage_admission_create(db_id: resource<sqlite.connection>, payload_json
         }
     }
     let query_run_id: string = if replay => { existing_run_id.copy() } else => { input.run_id.copy() };
+    let receipt_scope: string = if input.idempotency_key.copy() == "" => { "native.tool-pin" } else => { input.idempotency_scope.copy() };
+    let receipt_key: string = if input.idempotency_key.copy() == "" => { query_run_id.copy() } else => { input.idempotency_key.copy() };
+    let mode_params: array<SqliteValue> = [sql_text(receipt_scope.copy()), sql_text(receipt_key.copy())];
+    let mode_queried: SqliteQueryResult = sqlite::query(&db_id, "SELECT COALESCE(json_extract(response_json, '$.harness_selection.mode'), '') FROM idempotency_records WHERE scope = ? AND key = ? LIMIT 1", mode_params, sql_limits(1, 8192));
+    let saved_mode: string = admission_selection_mode(mode_queried);
     let params: array<SqliteValue> = [sql_text(query_run_id.copy())];
-    let run_result = sqlite::query(&db_id, "SELECT id, session_id, parent_run_id, status, input_json, provider, model, script_hash, idempotency_scope, idempotency_key, turn_count, input_tokens, output_tokens, error_code, error_message, recovery_reason, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms FROM runs WHERE id = ? LIMIT 1", params, sql_limits(1, 65536));
+    let run_result = sqlite::query(&db_id, "SELECT id, session_id, parent_run_id, status, input_json, provider, model, script_hash, idempotency_scope, idempotency_key, turn_count, input_tokens, output_tokens, error_code, error_message, recovery_reason, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms FROM runs WHERE id = ? LIMIT 1", params, admission_run_read_limits(saved_mode.copy()));
+    let run_view: SqliteQueryResult = run_result.copy();
+    if run_view.truncated && failed == false {
+        failed = true;
+        failure_code = "storage_error";
+        failure_message = "durable admission result could not be read";
+    }
     let run_result_copy: map = sqlite_query_map(run_result);
     let run_rows = run_result.rows;
     let params: array<SqliteValue> = [sql_text(input.session_id.copy())];
@@ -441,20 +490,46 @@ pub fn storage_admission_create(db_id: resource<sqlite.connection>, payload_json
             failure_message = "replayed idempotency key references a missing run";
         }
     }
-    let session_result = sqlite::query(&db_id, "SELECT id, profile, platform, account_id, chat_id, thread_id, user_id, generation, status, system_prompt, model, provider, toolset_hash, metadata_json, last_message_seq, created_at_ms, updated_at_ms FROM sessions WHERE id = ? LIMIT 1", params, sql_limits(1, 65536));
+    let session_queried: SqliteQueryResult = sqlite::query(&db_id, "SELECT id, profile, platform, account_id, chat_id, thread_id, user_id, generation, status, system_prompt, model, provider, toolset_hash, metadata_json, last_message_seq, created_at_ms, updated_at_ms FROM sessions WHERE id = ? LIMIT 1", params, sql_limits(1, 65536));
+    let session_view: SqliteQueryResult = session_queried.copy();
+    if session_view.truncated && failed == false {
+        failed = true;
+        failure_code = "storage_error";
+        failure_message = "durable admission result could not be read";
+    }
+    let session_result = sqlite_query_map(session_queried);
     let params: array<SqliteValue> = [sql_text(input.message_id.copy()), sql_text(input.session_id.copy())];
-    let message_result = sqlite::query(&db_id, "SELECT id, session_id, ordinal, role, content_json, name, tool_call_id, parent_message_id, token_estimate, compacted, metadata_json, run_id, finish_reason, created_at_ms FROM messages WHERE id = ? AND session_id = ? LIMIT 1", params, sql_limits(1, 65536));
+    let message_queried: SqliteQueryResult = sqlite::query(&db_id, "SELECT id, session_id, ordinal, role, content_json, name, tool_call_id, parent_message_id, token_estimate, compacted, metadata_json, run_id, finish_reason, created_at_ms FROM messages WHERE id = ? AND session_id = ? LIMIT 1", params, sql_limits(1, 65536));
+    let message_view: SqliteQueryResult = message_queried.copy();
+    if message_view.truncated && failed == false {
+        failed = true;
+        failure_code = "storage_error";
+        failure_message = "durable admission result could not be read";
+    }
+    let message_result = sqlite_query_map(message_queried);
+    let mut selection_truncated: bool = false;
     let idempotency_result: map = if input.idempotency_key.copy() == "" => {
         { columns: [], rows: [] }
     } else => {
         let params: array<SqliteValue> = [sql_text(input.idempotency_scope.copy()), sql_text(input.idempotency_key.copy())];
-        sqlite::query(&db_id, "SELECT scope, key, request_hash, resource_type, resource_id, state, response_json, created_at_ms, expires_at_ms, completed_at_ms FROM idempotency_records WHERE scope = ? AND key = ? LIMIT 1", params, sql_limits(1, 8192))
+        let queried: SqliteQueryResult = sqlite::query(&db_id, "SELECT scope, key, request_hash, resource_type, resource_id, state, response_json, created_at_ms, expires_at_ms, completed_at_ms FROM idempotency_records WHERE scope = ? AND key = ? LIMIT 1", params, admission_pin_read_limits(saved_mode.copy()));
+        let queried_view: SqliteQueryResult = queried.copy();
+        if queried_view.truncated {
+            selection_truncated = true;
+        }
+        sqlite_query_map(queried)
     };
     if replay == true || input.tool_graph_id.copy() != "" {
-        let receipt_scope:string=if input.idempotency_key.copy()=="" => {"native.tool-pin"} else => {input.idempotency_scope.copy()};
-        let receipt_key:string=if input.idempotency_key.copy()=="" => {query_run_id.copy()} else => {input.idempotency_key.copy()};
         let params: array<SqliteValue> = [sql_text(receipt_scope.copy()), sql_text(receipt_key.copy()), sql_text(query_run_id.copy())];
-        let recovered: map = admission_owner_pin(sqlite::query(&db_id, admission_owner_pin_sql(), params, sql_limits(1, 8192)));
+        let queried: SqliteQueryResult = sqlite::query(&db_id, admission_owner_pin_sql(), params, admission_pin_read_limits(saved_mode.copy()));
+        let queried_view: SqliteQueryResult = queried.copy();
+        if queried_view.truncated {
+            selection_truncated = true;
+            failed = true;
+            failure_code = "storage_error";
+            failure_message = "durable admission result could not be read";
+        } else {
+        let recovered: map = admission_owner_pin(queried);
         let recovered_graph_id: string = recovered["graph_id"];
         let recovered_ref_id: string = recovered["ref_id"];
         let recovered_generation: int = recovered["generation"];
@@ -474,12 +549,18 @@ pub fn storage_admission_create(db_id: resource<sqlite.connection>, payload_json
         pin_profile = recovered_profile.copy();
         pin_selection = recovered["harness_selection"].copy();
         pinned = recovered_pinned;
+        }
     } else {
         pin_run_id = input.run_id.copy();
         pin_session_id = input.session_id.copy();
         pin_registry = registry_identity.copy();
         pin_workspace = workspace.copy();
         pin_profile = input.profile.copy();
+    }
+    if selection_truncated {
+        failed = true;
+        failure_code = "storage_error";
+        failure_message = "durable admission result could not be read";
     }
     let mut result = {
         ok: true,
@@ -580,11 +661,22 @@ pub fn storage_admission_replay(db_id: resource<sqlite.connection>, payload_json
                 result: { replayed: false, conflict: true, run: empty_run.copy() }
             };
         } else {
+            let mode_params: array<SqliteValue> = [sql_text(input.idempotency_scope.copy()), sql_text(input.idempotency_key.copy())];
+            let mode_queried: SqliteQueryResult = sqlite::query(&db_id, "SELECT COALESCE(json_extract(response_json, '$.harness_selection.mode'), '') FROM idempotency_records WHERE scope = ? AND key = ? LIMIT 1", mode_params, sql_limits(1, 8192));
+            let saved_mode: string = admission_selection_mode(mode_queried);
             let params: array<SqliteValue> = [sql_text(existing_run_id.copy())];
-            let run_result = sqlite::query(&db_id, "SELECT id, session_id, parent_run_id, status, input_json, provider, model, script_hash, idempotency_scope, idempotency_key, turn_count, input_tokens, output_tokens, error_code, error_message, recovery_reason, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms FROM runs WHERE id = ? LIMIT 1", params, sql_limits(1, 65536));
+            let run_result = sqlite::query(&db_id, "SELECT id, session_id, parent_run_id, status, input_json, provider, model, script_hash, idempotency_scope, idempotency_key, turn_count, input_tokens, output_tokens, error_code, error_message, recovery_reason, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms FROM runs WHERE id = ? LIMIT 1", params, admission_run_read_limits(saved_mode.copy()));
+            let run_view: SqliteQueryResult = run_result.copy();
             let run_result_copy: map = sqlite_query_map(run_result);
-            let run_rows = run_result.rows;
-            if run_rows.length == 0 {
+            let run_rows = run_view.rows;
+            if run_view.truncated {
+                result = {
+                    ok: false,
+                    code: "storage_error",
+                    message: "durable admission result could not be read",
+                    result: { replayed: false, conflict: false, run: run_result_copy }
+                };
+            } else if run_rows.length == 0 {
                 result = {
                     ok: false,
                     code: "admission_replay_corrupt",
@@ -593,7 +685,17 @@ pub fn storage_admission_replay(db_id: resource<sqlite.connection>, payload_json
                 };
             } else {
                 let params: array<SqliteValue> = [sql_text(input.idempotency_scope.copy()), sql_text(input.idempotency_key.copy()), sql_text(existing_run_id.copy())];
-                let recovered: map = admission_owner_pin(sqlite::query(&db_id, admission_owner_pin_sql(), params, sql_limits(1, 8192)));
+                let queried: SqliteQueryResult = sqlite::query(&db_id, admission_owner_pin_sql(), params, admission_pin_read_limits(saved_mode.copy()));
+                let queried_view: SqliteQueryResult = queried.copy();
+                if queried_view.truncated {
+                    result = {
+                        ok: false,
+                        code: "storage_error",
+                        message: "durable admission result could not be read",
+                        result: { replayed: false, conflict: false, run: run_result_copy }
+                    };
+                } else {
+                let recovered: map = admission_owner_pin(queried);
                 let recovered_graph_id: string = recovered["graph_id"];
                 let recovered_ref_id: string = recovered["ref_id"];
                 let recovered_generation: int = recovered["generation"];
@@ -625,6 +727,7 @@ pub fn storage_admission_replay(db_id: resource<sqlite.connection>, payload_json
                         }
                     }
                 };
+                }
             }
         }
     }

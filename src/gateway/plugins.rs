@@ -42,9 +42,22 @@ pub(crate) async fn prepare(
     owner: Option<Extension<VerifiedOwnerCredential>>,
     Path(graph_id): Path<String>,
 ) -> Response {
-    dispatch(&state, owner, None, |service, _| {
-        service.prepare_controlled_graph(&graph_id)
-    })
+    if owner.is_none() {
+        return static_error(StatusCode::FORBIDDEN, "managed_management_denied");
+    }
+    if !state.service().plugin_control_configured() {
+        return static_error(StatusCode::FORBIDDEN, "plugin_control_unconfigured");
+    }
+    match state.service().prepare_controlled_graph_detail(&graph_id) {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(failure) => {
+            let mut body = json!({"error":{"code":failure.code,"message":failure.code}});
+            if let Some(compile) = failure.compile {
+                body["error"]["compile"] = compile;
+            }
+            (status_for(failure.code), Json(body)).into_response()
+        }
+    }
 }
 
 pub(crate) async fn get_graph(

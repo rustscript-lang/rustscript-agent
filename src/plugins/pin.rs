@@ -461,6 +461,7 @@ struct CapturedTool {
     package_id: String,
     artifact_id: String,
     registry: Result<Arc<rustscript_vm::HostFunctionRegistry>, String>,
+    extensions: Vec<crate::runtime::agent_host::PinnedToolExtension>,
 }
 
 fn capture_tool(
@@ -520,7 +521,50 @@ fn capture_tool(
         export,
         package_id: package.id.clone(),
         artifact_id: package.artifact_id.clone(),
+        extensions: capture_extensions(prepared)?,
     })
+}
+
+fn capture_extensions(
+    prepared: &super::prepare::PreparedGraph,
+) -> Result<Vec<crate::runtime::agent_host::PinnedToolExtension>, PinnedToolAdmitError> {
+    let super::resolve::HarnessSelection::ToolExtensions { extensions, .. } =
+        &prepared.harness_selection
+    else {
+        return Ok(Vec::new());
+    };
+    let mut pinned = Vec::with_capacity(extensions.len());
+    for extension in extensions {
+        let program = prepared.program(&extension.package_id).ok_or_else(|| {
+            PinnedToolAdmitError::new(format!(
+                "prepared graph dropped program {}",
+                extension.package_id
+            ))
+        })?;
+        let entry = prepared
+            .entry_callable(&extension.package_id)
+            .filter(|entry| !entry.is_empty())
+            .ok_or_else(|| PinnedToolAdmitError::new("captured extension has no callable entry"))?
+            .to_string();
+        if prepared.export_name(&extension.package_id) != Some(extension.export.as_str()) {
+            return Err(PinnedToolAdmitError::new(
+                "captured extension export mismatch",
+            ));
+        }
+        pinned.push(crate::runtime::agent_host::PinnedToolExtension {
+            name: extension.name.clone(),
+            description: extension.description.clone(),
+            parameters: extension.parameters.clone(),
+            package_id: extension.package_id.clone(),
+            artifact_id: extension.artifact_id.clone(),
+            program,
+            entry,
+            registry: prepared.registry(&extension.package_id).ok_or_else(|| {
+                PinnedToolAdmitError::new("prepared graph dropped extension registry")
+            })?,
+        });
+    }
+    Ok(pinned)
 }
 
 fn binding_from_capture(
@@ -583,6 +627,7 @@ fn binding_from_capture(
             registry: captured.registry,
             expects_dispatch_input: captured.package_id
                 == crate::runtime::native_tools::EMBEDDING_PACKAGE_ID,
+            extensions: captured.extensions,
         },
         receipt.clone(),
         NativeExecutionAuthority::Persistent {
@@ -918,6 +963,14 @@ pub(crate) fn prepare_production_pin(
     })
 }
 
+pub(crate) fn receipt_selection_value(selection: &Value) -> Result<Value, PinnedToolAdmitError> {
+    if let Some(encoded) = selection.get("selection_json").and_then(Value::as_str) {
+        return serde_json::from_str(encoded)
+            .map_err(|_| PinnedToolAdmitError::new("harness selection invalid"));
+    }
+    Ok(selection.clone())
+}
+
 pub(crate) fn seal_production_receipt(
     prepared: PreparedProductionPin,
     receipt: &Value,
@@ -932,12 +985,12 @@ pub(crate) fn seal_production_receipt(
     let pinned_graph = required_text(pin, "graph_id")?;
     let pinned_ref = required_text(pin, "ref_id")?;
     let pinned_generation = number_field(pin, "generation");
-    let selection: super::resolve::HarnessSelection = serde_json::from_value(
+    let selection_value = receipt_selection_value(
         pin.get("harness_selection")
-            .cloned()
             .ok_or_else(|| PinnedToolAdmitError::new("harness selection missing"))?,
-    )
-    .map_err(|_| PinnedToolAdmitError::new("harness selection invalid"))?;
+    )?;
+    let selection: super::resolve::HarnessSelection = serde_json::from_value(selection_value)
+        .map_err(|_| PinnedToolAdmitError::new("harness selection invalid"))?;
     if selection != *prepared.harness_selection() {
         return Err(PinnedToolAdmitError::new("harness selection mismatch"));
     }
@@ -1386,12 +1439,12 @@ fn restore_owned_pin_inner(
 }
 
 fn validate_pin_selection(pin: &Value, lock: &GraphLock) -> Result<(), PinnedToolAdmitError> {
-    let selection: super::resolve::HarnessSelection = serde_json::from_value(
-        pin.get("harness_selection")
-            .cloned()
-            .ok_or_else(|| PinnedToolAdmitError::new("harness selection missing"))?,
-    )
-    .map_err(|_| PinnedToolAdmitError::new("harness selection invalid"))?;
+    let selection: super::resolve::HarnessSelection =
+        serde_json::from_value(receipt_selection_value(
+            pin.get("harness_selection")
+                .ok_or_else(|| PinnedToolAdmitError::new("harness selection missing"))?,
+        )?)
+        .map_err(|_| PinnedToolAdmitError::new("harness selection invalid"))?;
     if selection != lock.harness_selection {
         return Err(PinnedToolAdmitError::new("harness selection mismatch"));
     }
@@ -1400,38 +1453,102 @@ fn validate_pin_selection(pin: &Value, lock: &GraphLock) -> Result<(), PinnedToo
 
 fn select_tool_package(lock: &GraphLock) -> Result<&LockedPackage, PinnedToolAdmitError> {
     use super::resolve::HarnessSelection;
-    let tool_package = match &lock.harness_selection {
-        HarnessSelection::Unselected => {
-            return Err(PinnedToolAdmitError {
-                code: "harness_topology_unsupported",
-                message: "explicit harness selection required".into(),
-            });
+    match &lock.harness_selection {
+        HarnessSelection::Unselected => Err(PinnedToolAdmitError {
+            code: "harness_topology_unsupported",
+            message: "explicit harness selection required".into(),
+        }),
+        HarnessSelection::ToolExtensions {
+            tool_package,
+            extensions,
+        } => {
+            let selected = selected_tool_package(lock, tool_package)?;
+            // Extra tool packages are the declared extensions, not a second
+            // dispatcher and not the old caller→callee delegation shape.
+            if !extension_packages_match(lock, selected, extensions) {
+                return Err(PinnedToolAdmitError::new(
+                    "pinned graph tool entry is ambiguous",
+                ));
+            }
+            Ok(selected)
         }
-        HarnessSelection::ToolOnly { tool_package } => tool_package,
-        HarnessSelection::ContextPrompt { tool_package, .. } => tool_package,
-    };
-    let Some(selected) = lock
-        .packages
+        HarnessSelection::ToolOnly { tool_package }
+        | HarnessSelection::ContextPrompt { tool_package, .. } => {
+            let selected = selected_tool_package(lock, tool_package)?;
+            // A second tool package is admissible only as the single captured
+            // stateless caller→callee read edge whose caller is this selection.
+            let extra = lock
+                .packages
+                .iter()
+                .filter(|package| package.kind == "tool" && package.id != selected.id)
+                .count();
+            if extra != 0 && !lock_delegation_shape(lock, selected) {
+                return Err(PinnedToolAdmitError::new(
+                    "pinned graph tool entry is ambiguous",
+                ));
+            }
+            Ok(selected)
+        }
+    }
+}
+
+fn selected_tool_package<'a>(
+    lock: &'a GraphLock,
+    tool_package: &str,
+) -> Result<&'a LockedPackage, PinnedToolAdmitError> {
+    lock.packages
         .iter()
-        .find(|package| package.kind == "tool" && &package.id == tool_package)
-    else {
-        return Err(PinnedToolAdmitError::new(
-            "pinned graph has no tool package",
-        ));
-    };
-    // A second tool package is admissible only as the single captured
-    // stateless caller→callee read edge whose caller is this selection.
-    let extra = lock
+        .find(|package| package.kind == "tool" && package.id == tool_package)
+        .ok_or_else(|| PinnedToolAdmitError::new("pinned graph has no tool package"))
+}
+
+/// Bijection between extra tool packages and the lock's extension declarations.
+/// Package id and artifact identity must both match. This does not accept the
+/// old delegation shape, a second dispatcher, or an undeclared tool package.
+fn extension_packages_match(
+    lock: &GraphLock,
+    selected: &LockedPackage,
+    extensions: &[super::resolve::LockedExtension],
+) -> bool {
+    if extensions.is_empty() {
+        return false;
+    }
+    let extras: Vec<&LockedPackage> = lock
         .packages
         .iter()
         .filter(|package| package.kind == "tool" && package.id != selected.id)
-        .count();
-    if extra != 0 && !lock_delegation_shape(lock, selected) {
-        return Err(PinnedToolAdmitError::new(
-            "pinned graph tool entry is ambiguous",
-        ));
+        .collect();
+    if extras.len() != extensions.len() {
+        return false;
     }
-    Ok(selected)
+    if lock.packages.iter().any(|package| {
+        package.id != selected.id && !extras.iter().any(|extra| extra.id == package.id)
+    }) {
+        return false;
+    }
+    let mut claimed = vec![false; extras.len()];
+    for extension in extensions {
+        if extension.package_id.is_empty()
+            || extension.artifact_id.is_empty()
+            || extension.package_id == selected.id
+        {
+            return false;
+        }
+        let mut hits = 0usize;
+        for (index, package) in extras.iter().enumerate() {
+            if package.id == extension.package_id && package.artifact_id == extension.artifact_id {
+                if claimed[index] {
+                    return false;
+                }
+                claimed[index] = true;
+                hits += 1;
+            }
+        }
+        if hits != 1 {
+            return false;
+        }
+    }
+    claimed.iter().all(|claimed| *claimed)
 }
 
 /// Lock-only shape of the one stateless caller→callee read edge. The full

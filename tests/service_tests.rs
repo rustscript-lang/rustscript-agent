@@ -8,7 +8,8 @@ use std::time::Duration;
 use rustscript_agent::ToolResult;
 use rustscript_agent::capabilities::{CapabilityRisk, PrepareMetadata, PrepareOutcome};
 use rustscript_agent::config::{
-    ADMISSION_QUERY_RESULT_LIMIT_BYTES, ADMISSION_RUN_COL_INPUT_JSON, AdmissionSqliteCellLens,
+    ADMISSION_IDEMPOTENCY_QUERY_LIMIT_BYTES, ADMISSION_QUERY_RESULT_LIMIT_BYTES,
+    ADMISSION_RUN_COL_INPUT_JSON, AdmissionSqliteCellLens, EXTENSION_SELECTION_READ_LIMIT_BYTES,
     MAX_IDEMPOTENCY_KEY_BYTES, MAX_MODEL_NAME_BYTES, MAX_PROVIDER_NAME_BYTES,
     MAX_PROVIDER_OPTIONS_BYTES, MAX_RUN_CONTEXT_STORAGE_BYTES, ProviderProfile, RunLimits,
     estimate_admission_query_bytes,
@@ -806,6 +807,111 @@ async fn exact_max_idempotency_key_is_admitted_and_resumes() {
     assert_eq!(replayed.session_id, session_id);
     drop(reopened_service);
     drop(reopened);
+    let persistence =
+        rustscript_agent::GatewayPersistence::open(&AgentGatewayConfig::default(), &path)
+            .expect("reopen pin store");
+    let pin = rustscript_agent::plugins::PluginControlStore::new(&persistence)
+        .pin_for_run(&run_id)
+        .expect("max-key admission must persist a pin");
+    assert_eq!(pin["pinned"], true, "{pin}");
+    assert!(
+        pin.to_string().contains("tool_only"),
+        "the max key must travel the persistent ToolOnly pin path: {pin}"
+    );
+    drop(persistence);
+    std::fs::remove_file(path).expect("temporary SQLite state should be removed");
+}
+
+#[tokio::test]
+async fn tool_only_pin_admits_replays_and_resumes_its_max_instruction_input() {
+    assert_eq!(ADMISSION_IDEMPOTENCY_QUERY_LIMIT_BYTES, 8 * 1024);
+    assert_eq!(EXTENSION_SELECTION_READ_LIMIT_BYTES, 131_072);
+    let path = temporary_db_path();
+    let state = AgentGatewayState::with_agent_source_and_sqlite(
+        AgentGatewayConfig::default(),
+        test_source(),
+        &path,
+    )
+    .expect("SQLite gateway should open");
+    let service = state.service();
+    let exact_len = max_admitted_instructions(&service, |len| AdmitRunRequest {
+        instructions: Some("i".repeat(len)),
+        idempotency_key: Some(format!("k{len:08}")),
+        idempotency_hash: Some(format!("fnv64:{len:016x}")),
+        ..admit_request(None)
+    })
+    .await;
+    drop(service);
+    drop(state);
+    std::fs::remove_file(&path).expect("probe database should be removed");
+    assert!(
+        exact_len >= 32 * 1024,
+        "old ToolOnly budget must not shrink below 32KiB: {exact_len}"
+    );
+    let path = temporary_db_path();
+    let fresh = AgentGatewayState::with_agent_source_and_sqlite(
+        AgentGatewayConfig::default(),
+        test_source(),
+        &path,
+    )
+    .expect("fresh gateway should open");
+    let service = fresh.service();
+    let request = AdmitRunRequest {
+        instructions: Some("i".repeat(exact_len)),
+        idempotency_key: Some(format!("k{exact_len:08}")),
+        idempotency_hash: Some(format!("fnv64:{exact_len:016x}")),
+        ..admit_request(None)
+    };
+    let admitted = service
+        .admit(request.clone())
+        .await
+        .expect("max ToolOnly business input should admit");
+    let run_id = admitted.run_id.clone();
+    let resumed = service
+        .resume_context(&run_id)
+        .expect("admitted ToolOnly context should resume");
+    assert_eq!(resumed.run_id, run_id);
+    drop(service);
+    drop(fresh);
+    let reopened = AgentGatewayState::with_agent_source_and_sqlite(
+        AgentGatewayConfig::default(),
+        test_source(),
+        &path,
+    )
+    .expect("gateway should reopen");
+    let reopened_service = reopened.service();
+    let replayed = reopened_service
+        .admit(request)
+        .await
+        .expect("max ToolOnly input should replay");
+    assert!(replayed.replayed);
+    assert_eq!(replayed.run_id, run_id);
+    let over = reopened_service
+        .admit(AdmitRunRequest {
+            instructions: Some("i".repeat(exact_len + 1)),
+            idempotency_key: Some("tool-only-max-over".to_string()),
+            idempotency_hash: Some(TEST_REQUEST_HASH.to_string()),
+            ..admit_request(None)
+        })
+        .await
+        .expect_err("one byte over the old ToolOnly budget must be rejected");
+    assert!(matches!(
+        over,
+        AdmitError::Invalid(_) | AdmitError::Persistence(_)
+    ));
+    drop(reopened_service);
+    drop(reopened);
+    let persistence =
+        rustscript_agent::GatewayPersistence::open(&AgentGatewayConfig::default(), &path)
+            .expect("reopen pin store");
+    let pin = rustscript_agent::plugins::PluginControlStore::new(&persistence)
+        .pin_for_run(&run_id)
+        .expect("max ToolOnly input must persist a pin");
+    assert!(
+        pin.to_string().contains("tool_only"),
+        "max business input must stay on the ToolOnly pin: {pin}"
+    );
+    drop(persistence);
     std::fs::remove_file(path).expect("temporary SQLite state should be removed");
 }
 

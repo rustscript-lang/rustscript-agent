@@ -25,6 +25,7 @@ const MANAGED_WORKSPACE_SCHEMA: &str = include_str!("../../schemas/managed-works
 const MANAGED_CHECKPOINT_SCHEMA: &str =
     include_str!("../../schemas/managed-checkpoint.schema.yaml");
 const MANAGED_RESTORE_SCHEMA: &str = include_str!("../../schemas/managed-restore.schema.yaml");
+const EXTENSION_TOOL_SCHEMA: &str = include_str!("../../schemas/plugin-extension-tool.schema.yaml");
 
 const SCHEMA_SOURCES: &[(&str, &str)] = &[
     ("plugin-manifest.schema.yaml", MANIFEST_SCHEMA),
@@ -37,6 +38,7 @@ const SCHEMA_SOURCES: &[(&str, &str)] = &[
     ("managed-workspace.schema.yaml", MANAGED_WORKSPACE_SCHEMA),
     ("managed-checkpoint.schema.yaml", MANAGED_CHECKPOINT_SCHEMA),
     ("managed-restore.schema.yaml", MANAGED_RESTORE_SCHEMA),
+    ("plugin-extension-tool.schema.yaml", EXTENSION_TOOL_SCHEMA),
 ];
 
 pub fn canonical_schema_documents() -> Result<BTreeMap<&'static str, String>, PluginError> {
@@ -74,6 +76,9 @@ pub fn canonical_schema_documents() -> Result<BTreeMap<&'static str, String>, Pl
             "managed-restore.schema.json" => {
                 documents.insert("managed-restore.schema.json", canonical)
             }
+            "plugin-extension-tool.schema.json" => {
+                documents.insert("plugin-extension-tool.schema.json", canonical)
+            }
             _ => None,
         };
     }
@@ -98,6 +103,10 @@ pub(crate) fn validate_manifest(value: &Value) -> Result<(), PluginError> {
 
 pub(crate) fn validate_lock(value: &Value) -> Result<(), PluginError> {
     validate_named("plugin-graph-lock.schema.yaml", value)
+}
+
+pub(crate) fn validate_extension_tool(value: &Value) -> Result<(), PluginError> {
+    validate_named("plugin-extension-tool.schema.yaml", value)
 }
 
 pub(crate) fn validate_managed_effect(value: &Value) -> Result<(), PluginError> {
@@ -262,6 +271,9 @@ fn schema_uri(name: &str) -> &'static str {
         }
         "managed-restore.schema.yaml" => {
             "https://schemas.rustscript.org/managed-restore.schema.yaml"
+        }
+        "plugin-extension-tool.schema.yaml" => {
+            "https://schemas.rustscript.org/v1/plugin-extension-tool.schema.yaml"
         }
         _ => "https://schemas.rustscript.org/v1/unknown",
     }

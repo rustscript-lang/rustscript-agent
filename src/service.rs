@@ -62,6 +62,9 @@ use crate::config_file::CompactionSettings;
 #[cfg(target_os = "linux")]
 pub(crate) mod acp_actions;
 pub mod acp_session_pins;
+#[cfg(test)]
+#[path = "service/late_recovery_cancel_tests.rs"]
+mod late_recovery_cancel_tests;
 mod managed_branches;
 mod managed_checkpoints;
 mod managed_completion;
@@ -351,10 +354,33 @@ impl NativeRuntimeDisposition {
     fn persistent_shape(selection: &crate::plugins::HarnessSelection) -> Result<(), &'static str> {
         use crate::plugins::HarnessSelection;
         match selection {
-            HarnessSelection::ToolOnly { .. } => Ok(()),
+            HarnessSelection::ToolOnly { .. } | HarnessSelection::ToolExtensions { .. } => Ok(()),
             _ => Err("plugin_graph_pin_required"),
         }
     }
+}
+
+fn merge_extension_registry(
+    registry: &crate::registry::ToolRegistrySnapshot,
+    extensions: &[crate::plugins::LockedExtension],
+) -> Result<crate::registry::ToolRegistrySnapshot, String> {
+    let mut entries = registry.entries().to_vec();
+    for extension in extensions {
+        let descriptor = crate::tool_schema::ToolDescriptor::new(
+            extension.name.clone(),
+            extension.description.clone(),
+            "coding".to_string(),
+            "read".to_string(),
+            extension.parameters.value(),
+        );
+        entries.push(crate::registry::ToolRegistryEntry::new(descriptor));
+    }
+    Ok(crate::registry::ToolRegistry::new(entries)
+        .map_err(|error| error.to_string())?
+        .snapshot())
+}
+
+impl NativeRuntimeDisposition {
     fn persistent(
         pin: &crate::runtime::agent_host::PinnedToolProgram,
     ) -> Result<Self, &'static str> {
@@ -1388,11 +1414,31 @@ pub enum ProviderBoundaryPhase {
 #[cfg(feature = "workspace-io-fault")]
 type ProviderBoundaryObserver = Arc<dyn Fn(ProviderBoundaryPhase) + Send + Sync>;
 
+/// One-shot observation at restored registry installation entry. The callback
+/// may close the original clock; it receives no run id or payload.
+#[cfg(test)]
+type ExecutableRegistryRestoreObserver = Arc<dyn Fn(&RunCancellation) + Send + Sync>;
+
+/// Observation after a restore candidate is prepared and before it can publish
+/// a handle. The callback may close the original clock. No lock is held.
+#[cfg(test)]
+type RestoreCandidateObserver = Arc<dyn Fn(&RunCancellation) + Send + Sync>;
+
+/// Observation after a read-only resume has loaded context and before it
+/// returns. No registry lock is held. The callback must not be required for
+/// production resume.
+#[cfg(test)]
+type ResumeContextObserver = Arc<dyn Fn() + Send + Sync>;
+
 struct AgentServiceInner {
     config: Arc<AgentGatewayConfig>,
     compaction_settings: CompactionSettings,
     #[cfg(test)]
-    restore_candidate_observer: Mutex<Option<CompactionPolicyObserver>>,
+    restore_candidate_observer: Mutex<Option<RestoreCandidateObserver>>,
+    #[cfg(test)]
+    resume_context_observer: Mutex<Option<ResumeContextObserver>>,
+    #[cfg(test)]
+    executable_registry_restore_observer: Mutex<Option<ExecutableRegistryRestoreObserver>>,
     store: Arc<RwLock<GatewayStore>>,
     persistence: Option<Arc<GatewayPersistence>>,
     agent_source: Option<Arc<String>>,
@@ -2056,6 +2102,10 @@ impl AgentService {
             #[cfg(test)]
             restore_candidate_observer: Mutex::new(None),
             #[cfg(test)]
+            resume_context_observer: Mutex::new(None),
+            #[cfg(test)]
+            executable_registry_restore_observer: Mutex::new(None),
+            #[cfg(test)]
             compaction_maintenance_published: Mutex::new(None),
             #[cfg(test)]
             compaction_runner_lookup_entered: Mutex::new(None),
@@ -2458,6 +2508,7 @@ impl AgentService {
         if self.inner.stateless_tools.load(Ordering::Acquire) {
             crate::runtime::native_tools::shared_embedded_runtime()?;
         } else if let Some(persistence) = self.inner.persistence.as_ref() {
+            self.refuse_managed_tool_extensions()?;
             let store = self
                 .tool_store()
                 .ok_or_else(|| "validated tool store is not installed".to_string())?;
@@ -2876,6 +2927,37 @@ impl AgentService {
             },
         )
         .map_err(|error| AdmitError::Persistence(format!("embedding resolve failed: {error}")))
+    }
+
+    /// Refuses a managed workspace whose active graph is tool_extensions.
+    /// Reads the activation pointer and does not store, activate, or rewrite it.
+    pub fn refuse_managed_tool_extensions(&self) -> Result<(), String> {
+        if self.inner.config.managed_workspace.is_none() {
+            return Ok(());
+        }
+        let Some(persistence) = self.inner.persistence.as_ref() else {
+            return Ok(());
+        };
+        let control = crate::plugins::PluginControlStore::new(persistence);
+        let current = control
+            .activation()
+            .map_err(|error| error.message.to_string())?;
+        if current.graph_id.is_empty() {
+            return Ok(());
+        }
+        let loaded = control
+            .load_lock(&current.graph_id)
+            .map_err(|error| error.message.to_string())?;
+        if matches!(
+            loaded.lock.harness_selection,
+            crate::plugins::HarnessSelection::ToolExtensions { .. }
+        ) {
+            return Err(
+                "managed_tool_extensions_unsupported: active tool_extensions graph cannot run in a managed workspace; the activation pointer was not changed"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     fn ensure_active_tool_graph(
@@ -3345,6 +3427,7 @@ impl AgentService {
                 if !matches!(
                     actual.harness_selection,
                     crate::plugins::HarnessSelection::ToolOnly { .. }
+                        | crate::plugins::HarnessSelection::ToolExtensions { .. }
                 ) {
                     return Err("harness_policy_selection_invalid");
                 }
@@ -3478,9 +3561,10 @@ impl AgentService {
             .lock;
         let selection = serde_json::to_value(&pin.harness_selection)
             .map_err(|_| "harness_policy_selection_invalid")?;
-        if lock.harness_selection != pin.harness_selection
-            || receipt["harness_selection"] != selection
-        {
+        let receipt_selection =
+            crate::plugins::receipt_selection_value(&receipt["harness_selection"])
+                .map_err(|_| "harness_policy_selection_invalid")?;
+        if lock.harness_selection != pin.harness_selection || receipt_selection != selection {
             return Err("harness_policy_selection_invalid");
         }
         self.check_managed_pin_identity(
@@ -5652,6 +5736,21 @@ impl AgentService {
         Ok(())
     }
 
+    /// Drops the cached admission context and registry. The durable run row
+    /// stays non-terminal; the next worker must rebuild from that row.
+    pub fn evict_cached_run_context(&self, run_id: &str) {
+        self.inner
+            .contexts
+            .lock()
+            .expect("contexts lock")
+            .remove(run_id);
+        self.inner
+            .context_registries
+            .lock()
+            .expect("context registries lock")
+            .remove(run_id);
+    }
+
     /// Drops the live handle so `run_worker` must restore cancellation from
     /// frozen context metadata (restart seam).
     pub fn evict_run_handle(&self, run_id: &str) {
@@ -5681,6 +5780,46 @@ impl AgentService {
                 JsonValue::from(deadline_at_ms.to_string()),
             );
         }
+    }
+
+    fn original_clock_closed(cancel: &RunCancellation) -> bool {
+        cancel.requested().is_some() || cancel.deadline_passed() || cancel.has_deadline_overflow()
+    }
+
+    fn restored_run_handle(
+        &self,
+        cancel: RunCancellation,
+        prompt: Arc<str>,
+        workspace_authority: Option<Arc<crate::runtime::rss_runner::WorkspaceAuthority>>,
+        pinned_tool: Option<crate::runtime::agent_host::PinnedToolProgram>,
+        native_disposition: Option<NativeRuntimeDisposition>,
+    ) -> Arc<RunHandle> {
+        Arc::new(RunHandle {
+            tool_cancel: cancel.token(),
+            cancel,
+            terminal_at: Mutex::new(None),
+            permit: Mutex::new(None),
+            terminal: AtomicBool::new(false),
+            cancel_reason: Mutex::new(None),
+            subscribers: Mutex::new(SubscriberState {
+                count: 0,
+                notified: false,
+            }),
+            disconnect_policy: self.inner.config.client_disconnect_policy,
+            started_at: Instant::now(),
+            capability_host: Mutex::new(CapabilityHostPhase::Empty),
+            capability_host_cv: Condvar::new(),
+            workspace_authority,
+            legacy_workspace_root: None,
+            coding_system_prompt: prompt,
+            occupancy: AtomicBool::new(false),
+            restore_worker_started: None,
+            #[cfg(test)]
+            close_publish_observer: Mutex::new(None),
+            capability_stop_error: Mutex::new(None),
+            pinned_tool,
+            native_disposition,
+        })
     }
 
     fn restore_handle_from_frozen_context(
@@ -5782,123 +5921,111 @@ impl AgentService {
                 Err(error) => return Err(error),
             }
         };
-        if let Some(pin) = pinned_tool.as_mut() {
-            let persistence = self
-                .inner
-                .persistence
-                .as_ref()
-                .ok_or(AdmitError::PluginGraphPinRequired)?;
-            let saved = persistence
-                .managed_run_query_binding(run_id, &cancel)
-                .map_err(|_| AdmitError::PluginGraphPinRequired)?;
-            match saved {
-                Some(saved) => {
-                    let runtime = self
-                        .inner
-                        .managed_effects
-                        .read()
-                        .clone()
-                        .ok_or(AdmitError::PluginGraphPinRequired)?;
-                    let authority = workspace_authority
-                        .clone()
-                        .ok_or(AdmitError::PluginGraphPinRequired)?;
-                    let registry = self
-                        .run_registry_snapshot(run_id)
-                        .ok_or(AdmitError::PluginGraphPinRequired)?;
-                    pin.restore_managed_binding(
-                        &runtime,
-                        authority,
-                        &saved,
-                        Arc::new(registry),
-                        cancel.clone(),
-                    )
-                    .map_err(|_| AdmitError::PluginGraphPinRequired)?;
-                    let binding = pin
-                        .managed
-                        .as_ref()
-                        .ok_or(AdmitError::PluginGraphPinRequired)?;
-                    if !crate::plugins::PluginControlStore::new(persistence)
-                        .harness_binding_matches(
-                            &binding.owner,
-                            &binding.code,
-                            &binding.admitted_branch,
-                            binding.admitted_epoch(),
-                            deadline_at_ms,
-                        )
-                        .map_err(|_| AdmitError::PluginGraphPinRequired)?
-                    {
-                        return Err(AdmitError::PluginGraphPinRequired);
-                    }
+        let mut executable_registry = None;
+        let installed = if cancellation_only() {
+            Ok(())
+        } else if let Some(pin) = pinned_tool.as_ref() {
+            match self.install_restored_executable_registry(run_id, &context, pin, &cancel) {
+                Ok(registry) => {
+                    executable_registry = Some(registry);
+                    Ok(())
                 }
-                None if self.inner.config.managed_workspace.is_some() => {
-                    return Err(AdmitError::PluginGraphPinRequired);
-                }
-                None => {}
+                Err(error) => Err(error),
             }
+        } else {
+            Ok(())
+        };
+        // A late close during local registry preparation drops only this
+        // candidate. It must not delete a snapshot another candidate published.
+        // An open-clock install fault still rejects, and the local snapshot is
+        // dropped with the error.
+        if cancellation_only() {
+            pinned_tool = None;
+            executable_registry = None;
+        } else {
+            installed?;
+        }
+        let prepared = if let (Some(pin), Some(registry)) =
+            (pinned_tool.as_mut(), executable_registry.as_ref())
+        {
+            self.restore_pinned_managed_binding(
+                run_id,
+                pin,
+                registry,
+                &cancel,
+                deadline_at_ms,
+                workspace_authority.as_ref(),
+            )
+        } else {
+            Ok(())
+        };
+        // Same rule after the binding read: a closed clock drops this
+        // candidate's pin and local registry. An open-clock binding fault
+        // rejects without publishing either.
+        if cancellation_only() {
+            pinned_tool = None;
+            executable_registry = None;
+        } else {
+            prepared?;
         }
         let native_disposition = pinned_tool
             .as_ref()
             .map(NativeRuntimeDisposition::persistent)
             .transpose()
             .map_err(AdmitError::HarnessPolicy)?;
-        let handle = Arc::new(RunHandle {
-            tool_cancel: cancel.token(),
-            cancel,
-            terminal_at: Mutex::new(None),
-            permit: Mutex::new(None),
-            terminal: AtomicBool::new(false),
-            cancel_reason: Mutex::new(None),
-            subscribers: Mutex::new(SubscriberState {
-                count: 0,
-                notified: false,
-            }),
-            disconnect_policy: self.inner.config.client_disconnect_policy,
-            started_at: Instant::now(),
-            capability_host: Mutex::new(CapabilityHostPhase::Empty),
-            capability_host_cv: Condvar::new(),
-            workspace_authority,
-            legacy_workspace_root: None,
-            coding_system_prompt: Arc::from(prompt),
-            occupancy: AtomicBool::new(false),
-            restore_worker_started: None,
-            #[cfg(test)]
-            close_publish_observer: Mutex::new(None),
-            capability_stop_error: Mutex::new(None),
-            pinned_tool,
-            native_disposition,
-        });
+        // The candidate is local until the runs lock. The callback may close
+        // the original clock. No lock is held, and this does not publish.
         #[cfg(test)]
         {
             let observer = self
                 .inner
                 .restore_candidate_observer
                 .lock()
-                .unwrap()
+                .expect("restore candidate observer lock")
                 .clone();
             if let Some(observer) = observer {
-                observer(run_id);
+                observer(&cancel);
             }
         }
-        let registered = Arc::clone(
-            self.inner
-                .runs
-                .lock()
-                .expect("runs lock")
-                .entry(run_id.to_string())
-                .or_insert_with(|| {
-                    // The runs lock keeps this handle invisible until its
-                    // exact managed binding is registered. Losing candidates
-                    // never replace the retained winner's weak registration.
-                    if let Some(binding) = handle
-                        .pinned_tool
-                        .as_ref()
-                        .and_then(|pin| pin.managed.as_ref())
-                    {
-                        binding.runtime.publish_restored_binding(binding);
-                    }
-                    Arc::clone(&handle)
-                }),
-        );
+        let prompt = Arc::<str>::from(prompt);
+        // Linearization: `runs`, then `context_registries`, then the restored
+        // binding maps. Storage, compile, and waits stay outside. Only the
+        // candidate that inserts the handle may publish, and only while its
+        // original clock is still open. A closed clock publishes a
+        // cancellation-only handle: no pin, workspace authority, registry, or
+        // binding. A loser returns the retained handle and writes neither table.
+        let mut runs = self.inner.runs.lock().expect("runs lock");
+        let registered = if let Some(existing) = runs.get(run_id).cloned() {
+            existing
+        } else if Self::original_clock_closed(&cancel) {
+            let handle = self.restored_run_handle(cancel, prompt, None, None, None);
+            runs.insert(run_id.to_string(), Arc::clone(&handle));
+            handle
+        } else {
+            if let Some(registry) = executable_registry {
+                self.inner
+                    .context_registries
+                    .lock()
+                    .expect("context registries lock")
+                    .insert(run_id.to_string(), registry);
+            }
+            let handle = self.restored_run_handle(
+                cancel,
+                prompt,
+                workspace_authority,
+                pinned_tool,
+                native_disposition,
+            );
+            if let Some(binding) = handle
+                .pinned_tool
+                .as_ref()
+                .and_then(|pin| pin.managed.as_ref())
+            {
+                binding.runtime.publish_restored_binding(binding);
+            }
+            runs.insert(run_id.to_string(), Arc::clone(&handle));
+            handle
+        };
         if status == "stopping" {
             registered.request_user_stop();
         }
@@ -6046,11 +6173,17 @@ impl AgentService {
         let current_identity = self
             .handle(run_id)
             .and_then(|handle| {
-                handle
-                    .pinned_tool
-                    .as_ref()
-                    .and_then(|pin| pin.managed.as_ref())
-                    .map(|binding| binding.code.registry_identity.clone())
+                let pin = handle.pinned_tool.as_ref()?;
+                if let Some(binding) = pin.managed.as_ref() {
+                    return Some(binding.code.registry_identity.clone());
+                }
+                if matches!(
+                    pin.harness_selection,
+                    crate::plugins::HarnessSelection::ToolExtensions { .. }
+                ) {
+                    return Some(pin.admitted_registry_identity().to_string());
+                }
+                None
             })
             .unwrap_or_else(|| self.inner.tool_registry.read().identity().to_string());
         verify_context_registry(&context, &current_identity)?;
@@ -6076,22 +6209,227 @@ impl AgentService {
         Ok(())
     }
 
-    /// Restores a context from the run's durable admission snapshot. The
-    /// snapshot is authoritative for recovery; checking the currently loaded
-    /// registry is deliberately left to [`Self::verify_run_context`].
+    /// Restores a context from the run's durable admission snapshot.
+    ///
+    /// This read stays available for a terminal or not-yet-executable run. It
+    /// does not prepare artifacts, consult the active graph, or read or write
+    /// the executable registry table. A winning restore publishes that table
+    /// only after the original clock is still open.
     pub fn resume_context(&self, run_id: &str) -> Result<RunContext, RunContextError> {
         let context = self.load_persisted_context(run_id)?;
-        let current_registry = self.inner.tool_registry.read().snapshot();
-        let registry_matches = context
+        #[cfg(test)]
+        self.observe_resume_context_for_test();
+        self.cache_resumed_context(&context);
+        Ok(context)
+    }
+
+    /// Caches the resumed context only. A read-only resume must not copy a
+    /// registry back into the execution table or delete the active winner.
+    fn cache_resumed_context(&self, context: &RunContext) {
+        let active_ids: HashSet<String> = self
+            .inner
+            .runs
+            .lock()
+            .expect("runs lock")
+            .iter()
+            .filter_map(|(run_id, handle)| (!handle.is_terminal()).then_some(run_id.clone()))
+            .collect();
+        let cache_capacity = self.inner.context_cache_capacity;
+        let mut contexts = self.inner.contexts.lock().expect("contexts lock");
+        if !contexts.contains_key(&context.run_id)
+            && contexts.len() >= cache_capacity
+            && let Some(run_id) = contexts
+                .keys()
+                .find(|run_id| !active_ids.contains(*run_id))
+                .cloned()
+        {
+            contexts.remove(&run_id);
+        }
+        contexts.insert(context.run_id.clone(), context.clone());
+    }
+
+    /// Reads the original managed binding and finishes pin preparation from the
+    /// candidate's local registry. The shared table is not read or written.
+    /// Errors are returned unchanged. The caller decides whether a closed
+    /// original clock turns the error into a cancellation-only handle.
+    fn restore_pinned_managed_binding(
+        &self,
+        run_id: &str,
+        pin: &mut crate::runtime::agent_host::PinnedToolProgram,
+        registry: &ToolRegistrySnapshot,
+        cancel: &RunCancellation,
+        deadline_at_ms: u64,
+        workspace_authority: Option<&Arc<crate::runtime::rss_runner::WorkspaceAuthority>>,
+    ) -> Result<(), AdmitError> {
+        let persistence = self
+            .inner
+            .persistence
+            .as_ref()
+            .ok_or(AdmitError::PluginGraphPinRequired)?;
+        let saved = persistence
+            .managed_run_query_binding(run_id, cancel)
+            .map_err(|_| AdmitError::PluginGraphPinRequired)?;
+        match saved {
+            Some(saved) => {
+                let runtime = self
+                    .inner
+                    .managed_effects
+                    .read()
+                    .clone()
+                    .ok_or(AdmitError::PluginGraphPinRequired)?;
+                let authority = workspace_authority
+                    .cloned()
+                    .ok_or(AdmitError::PluginGraphPinRequired)?;
+                pin.restore_managed_binding(
+                    &runtime,
+                    authority,
+                    &saved,
+                    Arc::new(registry.clone()),
+                    cancel.clone(),
+                )
+                .map_err(|_| AdmitError::PluginGraphPinRequired)?;
+                let binding = pin
+                    .managed
+                    .as_ref()
+                    .ok_or(AdmitError::PluginGraphPinRequired)?;
+                if !crate::plugins::PluginControlStore::new(persistence)
+                    .harness_binding_matches(
+                        &binding.owner,
+                        &binding.code,
+                        &binding.admitted_branch,
+                        binding.admitted_epoch(),
+                        deadline_at_ms,
+                    )
+                    .map_err(|_| AdmitError::PluginGraphPinRequired)?
+                {
+                    return Err(AdmitError::PluginGraphPinRequired);
+                }
+            }
+            None if self.inner.config.managed_workspace.is_some() => {
+                return Err(AdmitError::PluginGraphPinRequired);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Builds the executable registry from the already restored run pin and
+    /// the admission envelope selection. The snapshot stays local: this does
+    /// not compile again, does not adopt the active graph, and does not write
+    /// the shared registry table.
+    fn install_restored_executable_registry(
+        &self,
+        run_id: &str,
+        context: &RunContext,
+        pin: &crate::runtime::agent_host::PinnedToolProgram,
+        cancel: &RunCancellation,
+    ) -> Result<ToolRegistrySnapshot, AdmitError> {
+        // Test-only one-shot at registry installation entry, before the
+        // cancellation recheck and before any artifact or snapshot write.
+        // The callback may close the original clock. No lock is held.
+        #[cfg(test)]
+        self.observe_executable_registry_restore_for_test(cancel);
+        if cancel.requested().is_some()
+            || cancel.deadline_passed()
+            || cancel.has_deadline_overflow()
+        {
+            return Err(AdmitError::PluginGraphPinRequired);
+        }
+        match pin.check_execution_authority(Some(cancel)) {
+            Ok(()) => {}
+            Err("plugin_graph_revoked") => return Err(AdmitError::PluginGraphRevoked),
+            Err(_) => return Err(AdmitError::PluginGraphPinRequired),
+        }
+        let selection = self.persisted_graph_selection(run_id)?;
+        let graph_id = selection
+            .get("graph_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let ref_id = selection
+            .get("ref_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if graph_id.is_empty()
+            || ref_id.is_empty()
+            || pin.graph_id() != graph_id
+            || pin.ref_id() != ref_id
+        {
+            return Err(AdmitError::PluginGraphPinRequired);
+        }
+        let saved_harness = selection
+            .get("harness_selection")
+            .cloned()
+            .unwrap_or(JsonValue::Null);
+        let pin_harness = serde_json::to_value(&pin.harness_selection)
+            .map_err(|_| AdmitError::HarnessPolicy("harness_policy_selection_invalid"))?;
+        if saved_harness != pin_harness {
+            return Err(AdmitError::HarnessPolicy(
+                "harness_policy_selection_invalid",
+            ));
+        }
+        let expected = context
             .metadata
             .get("registry_identity")
             .and_then(JsonValue::as_str)
-            .is_some_and(|identity| identity == current_registry.identity());
-        self.cache_context(
-            context.clone(),
-            registry_matches.then_some(current_registry),
-        );
-        Ok(context)
+            .filter(|identity| !identity.is_empty())
+            .ok_or(AdmitError::PluginGraphPinRequired)?;
+        if pin.admitted_registry_identity() != expected || pin.declared_export().is_empty() {
+            return Err(AdmitError::PluginGraphPinRequired);
+        }
+        let store = self
+            .tool_store()
+            .ok_or(AdmitError::PluginArtifactUnavailable)?;
+        store
+            .read_installed(&pin.artifact_id)
+            .map_err(|_| AdmitError::PluginArtifactUnavailable)?;
+        let native = self.inner.tool_registry.read().snapshot();
+        let registry = match &pin.harness_selection {
+            crate::plugins::HarnessSelection::ToolExtensions { extensions, .. } => {
+                for extension in extensions {
+                    if extension.entry.is_empty() || extension.export.is_empty() {
+                        return Err(AdmitError::PluginGraphPinRequired);
+                    }
+                    store
+                        .read_installed(&extension.artifact_id)
+                        .map_err(|_| AdmitError::PluginArtifactUnavailable)?;
+                }
+                merge_extension_registry(&native, extensions)
+                    .map_err(|_| AdmitError::PluginGraphPinRequired)?
+            }
+            _ => native,
+        };
+        if registry.identity() != expected {
+            return Err(AdmitError::PluginGraphPinRequired);
+        }
+        // The shared table is published only by the candidate that later wins
+        // the handle, after the original clock is checked again. A close here
+        // drops this local snapshot and must not touch another run's registry.
+        if Self::original_clock_closed(cancel) {
+            return Err(AdmitError::PluginGraphPinRequired);
+        }
+        Ok(registry)
+    }
+
+    fn persisted_graph_selection(&self, run_id: &str) -> Result<JsonValue, AdmitError> {
+        let persistence = self
+            .inner
+            .persistence
+            .as_ref()
+            .ok_or(AdmitError::PluginGraphPinRequired)?;
+        let run_data = persistence
+            .run_get(run_id)
+            .map_err(|_| AdmitError::PluginGraphPinRequired)?;
+        let run_row = crate::sqlite_storage_rows::sqlite_storage_first_row(&run_data)
+            .ok_or(AdmitError::PluginGraphPinRequired)?;
+        let persisted = admission_run_str(&run_row, ADMISSION_RUN_COL_INPUT_JSON)
+            .filter(|value| !value.is_empty())
+            .ok_or(AdmitError::PluginGraphPinRequired)?;
+        let envelope: JsonValue = serde_json::from_str(persisted)
+            .map_err(|_| AdmitError::HarnessPolicy("harness_policy_selection_invalid"))?;
+        match envelope.get("run_graph_selection") {
+            Some(selection) if selection.is_object() => Ok(selection.clone()),
+            _ => Err(AdmitError::PluginGraphPinRequired),
+        }
     }
 
     /// Number of cached context and registry snapshots, respectively.
@@ -7244,6 +7582,72 @@ impl AgentService {
         }
     }
 
+    /// Arms the observation just before a prepared restore candidate can
+    /// publish its handle. Not one-shot: concurrent candidates all reach it.
+    /// The callback may close that candidate's original clock. No lock is held.
+    #[cfg(test)]
+    fn set_restore_candidate_observer_for_test(&self, observer: Option<RestoreCandidateObserver>) {
+        *self
+            .inner
+            .restore_candidate_observer
+            .lock()
+            .expect("restore candidate observer lock") = observer;
+    }
+
+    /// Arms a one-shot observation after resume loads context and before it
+    /// caches that context. It does not hold a registry lock, and resume does
+    /// not write the executable registry table.
+    #[cfg(test)]
+    fn set_resume_context_observer_for_test(&self, observer: Option<ResumeContextObserver>) {
+        *self
+            .inner
+            .resume_context_observer
+            .lock()
+            .expect("resume context observer lock") = observer;
+    }
+
+    #[cfg(test)]
+    fn observe_resume_context_for_test(&self) {
+        let observer = self
+            .inner
+            .resume_context_observer
+            .lock()
+            .expect("resume context observer lock")
+            .take();
+        if let Some(observer) = observer {
+            observer();
+        }
+    }
+
+    /// Arms the one-shot observation of restored executable-registry entry.
+    /// It fires before the cancellation recheck and before any registry
+    /// insert, with no coordination lock held. The callback may close the
+    /// original clock; it receives no run id or payload.
+    #[cfg(test)]
+    fn set_executable_registry_restore_observer_for_test(
+        &self,
+        observer: Option<ExecutableRegistryRestoreObserver>,
+    ) {
+        *self
+            .inner
+            .executable_registry_restore_observer
+            .lock()
+            .expect("executable registry restore observer lock") = observer;
+    }
+
+    #[cfg(test)]
+    fn observe_executable_registry_restore_for_test(&self, cancel: &RunCancellation) {
+        let observer = self
+            .inner
+            .executable_registry_restore_observer
+            .lock()
+            .expect("executable registry restore observer lock")
+            .take();
+        if let Some(observer) = observer {
+            observer(cancel);
+        }
+    }
+
     /// Arms the one-shot observation of the durable workspace restore boundary.
     /// It fires after the cancellation predicate recheck and immediately before
     /// the actual workspace authority re-open, with no coordination lock held.
@@ -7535,6 +7939,11 @@ impl AgentService {
                 provider_profile,
                 limits: run_limits,
             };
+            // Extension descriptors are merged into this run's snapshot only.
+            // Drift detection must keep the pre-merge global identity; comparing
+            // the merged snapshot with the untouched global registry would
+            // reprepare until the original deadline.
+            let base_registry_identity = snapshot.registry.identity().to_string();
             let context_message = SessionMessage {
                 id: message_id.clone(),
                 session_id: session_id.clone(),
@@ -7635,7 +8044,7 @@ impl AgentService {
             let platform = std::env::consts::OS.to_string();
             let arch = std::env::consts::ARCH.to_string();
             let workspace_root = snapshot.limits.workspace_root.clone();
-            let tool_descriptors = snapshot.registry.descriptors().to_vec();
+            let mut tool_descriptors = snapshot.registry.descriptors().to_vec();
             let run_limits = snapshot.limits.clone();
 
             let prompt_read_observer = self
@@ -7727,6 +8136,9 @@ impl AgentService {
                                 "validated tool store is not installed".to_string(),
                             )
                         })?;
+                        self.refuse_managed_tool_extensions().map_err(|_| {
+                            AdmitError::HarnessPolicy("managed_tool_extensions_unsupported")
+                        })?;
                         Some(if let Some(origin) = restored {
                             crate::plugins::prepare_checkpoint_pin(
                                 persistence,
@@ -7791,6 +8203,13 @@ impl AgentService {
             if let Some(prepared) = prepared_pin.as_ref() {
                 NativeRuntimeDisposition::persistent_shape(prepared.harness_selection())
                     .map_err(AdmitError::HarnessPolicy)?;
+                if let crate::plugins::HarnessSelection::ToolExtensions { extensions, .. } =
+                    prepared.harness_selection()
+                {
+                    snapshot.registry = merge_extension_registry(&snapshot.registry, extensions)
+                        .map_err(|_| AdmitError::HarnessPolicy("plugin_extension_registry"))?;
+                    tool_descriptors = snapshot.registry.descriptors().to_vec();
+                }
             }
             let coding_system_prompt = if let Some(origin) = restored {
                 origin.check()?;
@@ -7862,7 +8281,25 @@ impl AgentService {
                 context.metadata["admitted_workspace_binding"] = serde_json::to_value(binding)
                     .map_err(|error| AdmitError::Invalid(error.to_string()))?;
             }
-            let graph_selection=prepared_pin.as_ref().map(|p|json!({"graph_id":p.graph_id,"ref_id":p.ref_id,"harness_selection":p.harness_selection()}));
+            let extension_selection = prepared_pin.as_ref().is_some_and(|pin| {
+                matches!(
+                    pin.harness_selection(),
+                    crate::plugins::HarnessSelection::ToolExtensions { .. }
+                )
+            });
+            let graph_selection = prepared_pin.as_ref().map(|pin| {
+                json!({
+                    "graph_id": pin.graph_id,
+                    "ref_id": pin.ref_id,
+                    "harness_selection": pin.harness_selection(),
+                })
+            });
+            let selection_json = graph_selection
+                .as_ref()
+                .and_then(|value| value.get("harness_selection"))
+                .and_then(|harness| serde_json::to_string(harness).ok())
+                .map(|text| text.len())
+                .unwrap_or(0);
             let persisted_input = persisted_run_context_json(&context, graph_selection)?;
             let provider = effective_provider.clone().unwrap_or_default();
             let idempotency_key = request.idempotency_key.clone().unwrap_or_default();
@@ -7888,6 +8325,9 @@ impl AgentService {
                     .len()
                     .saturating_add(workspace_identity_json.as_deref().map_or(0, str::len)),
                 has_idempotency: !idempotency_key.is_empty(),
+                message_content_json: admission_message_content_len(&persisted_input),
+                selection_json,
+                extension_selection,
             })
             .map_err(|error| {
                 self.inner
@@ -7895,7 +8335,12 @@ impl AgentService {
                     .admission_rejected(AdmitRejectReason::Invalid);
                 AdmitError::Invalid(error.to_string())
             })?;
-            estimate.ensure_fits().map_err(|error| {
+            let fit = if extension_selection {
+                estimate.ensure_fits_for_extension_selection()
+            } else {
+                estimate.ensure_fits()
+            };
+            fit.map_err(|error| {
                 self.inner
                     .metrics
                     .admission_rejected(AdmitRejectReason::Invalid);
@@ -8282,7 +8727,7 @@ impl AgentService {
                 }
                 {
                     let cur_registry_id = self.inner.tool_registry.read().identity().to_string();
-                    if restored.is_none() && cur_registry_id != snapshot.registry.identity() {
+                    if restored.is_none() && cur_registry_id != base_registry_identity {
                         continue;
                     }
                     let cur_base = self.inner.run_limits.read().clone();
@@ -8402,6 +8847,12 @@ impl AgentService {
                                 state_admission.as_ref().and_then(
                                     plugin_admin::PreparedStateAdmission::candidate_owner,
                                 ),
+                                prepared_pin.as_ref().is_some_and(|pin| {
+                                    matches!(
+                                        pin.harness_selection(),
+                                        crate::plugins::HarnessSelection::ToolExtensions { .. }
+                                    )
+                                }),
                             )
                         };
                         // Only relevant activation drift after a rolled-back
@@ -9447,9 +9898,16 @@ impl AgentService {
         let stored_pin = control
             .pin_for_run_for_proof(run_id, budget)
             .map_err(|_| closed("unpublished_original_admission_unresolved"))?;
+        let stored_selection = stored_pin
+            .get("harness_selection")
+            .ok_or_else(|| closed("unpublished_original_admission_mismatch"))
+            .and_then(|selection| {
+                crate::plugins::receipt_selection_value(selection)
+                    .map_err(|_| closed("unpublished_original_admission_mismatch"))
+            })?;
         if stored_pin.get("graph_id").and_then(JsonValue::as_str) != Some(graph_id)
             || stored_pin.get("ref_id").and_then(JsonValue::as_str) != Some(ref_id)
-            || stored_pin.get("harness_selection") != Some(harness_selection)
+            || stored_selection != *harness_selection
             || stored_pin.get("pinned") != Some(&JsonValue::Bool(true))
         {
             return Err(closed("unpublished_original_admission_mismatch"));
@@ -9953,6 +10411,10 @@ impl AgentService {
         let handle = if let Some(handle) = self.handle(&run_id) {
             handle
         } else {
+            // A closed original clock is a cancellation-only handle, never a
+            // pin fault. The checks below settle a requested stop before an
+            // elapsed deadline. An open-clock artifact, revocation, or
+            // binding fault remains a rejection.
             match self.restore_handle_from_frozen_context(&run_id) {
                 Ok(Some(handle)) => handle,
                 Ok(None) => return,
@@ -9994,6 +10456,8 @@ impl AgentService {
         };
         let cancellation = handle.cancel.clone();
 
+        // Original request wins over an elapsed deadline. Either closed
+        // clock is settled here, before provider or tool execution.
         if let Some(reason) = cancellation.requested() {
             if !self.commit_cleanup_or_continue(&run_id, &handle).await {
                 return;
@@ -11011,6 +11475,17 @@ fn admission_run_str(row: &[JsonValue], index: usize) -> Option<&str> {
     row.get(index).and_then(JsonValue::as_str)
 }
 
+fn admission_message_content_len(snapshot: &str) -> usize {
+    let Ok(value) = serde_json::from_str::<JsonValue>(snapshot) else {
+        return snapshot.len();
+    };
+    match value.pointer("/run_context/input") {
+        Some(JsonValue::String(text)) => text.len(),
+        Some(other) => other.to_string().len(),
+        None => snapshot.len(),
+    }
+}
+
 fn persisted_run_context_json(
     context: &RunContext,
     selection: Option<JsonValue>,
@@ -11018,15 +11493,40 @@ fn persisted_run_context_json(
     verify_context_metadata(context).map_err(admit_context_error)?;
     let mut snapshot = context.clone();
     snapshot.messages = JsonValue::Array(Vec::new());
-    let envelope = canonicalize_json_value(&json!({
+    let harness = selection
+        .as_ref()
+        .and_then(|selection| selection.get("harness_selection"))
+        .cloned();
+    let mut envelope = canonicalize_json_value(&json!({
         "schema_version": RUN_CONTEXT_METADATA_VERSION,
         RUN_CONTEXT_STORAGE_KEY: snapshot,
         "run_graph_selection": selection,
     }));
+    // json() keeps object key order. The lock document uses serde field order;
+    // sorting this subtree would make a semantically equal selection fail the
+    // admission fence.
+    if let Some(harness) = harness
+        && let Some(run_selection) = envelope
+            .get_mut("run_graph_selection")
+            .and_then(JsonValue::as_object_mut)
+    {
+        run_selection.insert("harness_selection".to_string(), harness);
+    }
     let serialized = serde_json::to_string(&envelope).map_err(|error| {
         AdmitError::Invalid(format!("run context serialization failed: {error}"))
     })?;
-    if serialized.len() > MAX_RUN_CONTEXT_STORAGE_BYTES {
+    let limit = if selection
+        .as_ref()
+        .and_then(|value| value.get("harness_selection"))
+        .and_then(|harness| harness.get("mode"))
+        .and_then(JsonValue::as_str)
+        == Some("tool_extensions")
+    {
+        crate::config::EXTENSION_SELECTION_READ_LIMIT_BYTES
+    } else {
+        MAX_RUN_CONTEXT_STORAGE_BYTES
+    };
+    if serialized.len() > limit {
         return Err(AdmitError::Invalid(
             "run context snapshot exceeds the size limit".to_string(),
         ));
@@ -11834,7 +12334,7 @@ impl DurableToolLifecycle for ServiceDurableLifecycle {
             for block in decode_message_blocks(&message.content) {
                 if block.block_type == "tool_call" && block.tool_call_id.as_deref() == Some(call_id)
                 {
-                    if block.name.as_deref() != Some(tool_name) || found.is_some() {
+                    if block.name.as_deref() != Some(tool_name) {
                         return Err(LifecycleError::MissingParent);
                     }
                     let arguments = block
@@ -11846,7 +12346,13 @@ impl DurableToolLifecycle for ServiceDurableLifecycle {
                     if !parsed.is_object() {
                         return Err(LifecycleError::MissingParent);
                     }
-                    found = Some(parsed);
+                    if let Some(previous) = found.as_ref() {
+                        if previous != &parsed {
+                            return Err(LifecycleError::MissingParent);
+                        }
+                    } else {
+                        found = Some(parsed);
+                    }
                 }
             }
         }
@@ -11861,19 +12367,21 @@ impl DurableToolLifecycle for ServiceDurableLifecycle {
     ) -> Result<Option<serde_json::Value>, LifecycleError> {
         if let Some(binding) = self.managed.as_ref().and_then(Weak::upgrade) {
             let arguments = self.parent_arguments(_run_id, call_id, tool_name)?;
-            return binding
-                .replay_live(
-                    call_id,
-                    tool_name,
-                    arguments.as_ref(),
-                    None,
-                    // This lifecycle cannot see the pin, so it may only replay
-                    // caller-only rows; a child-bearing row is refused.
-                    crate::effects::broker::ExpectedDelegation::Absent,
-                )
-                .map(|replay| replay.map(|replay| replay.result))
-                .map_err(|message: String| {
-                    if message == "plugin_graph_revoked" {
+            match binding.replay_live(
+                call_id,
+                tool_name,
+                arguments.as_ref(),
+                None,
+                // This lifecycle cannot see the pin, so it may only replay
+                // caller-only rows; a child-bearing row is refused.
+                crate::effects::broker::ExpectedDelegation::Absent,
+            ) {
+                Ok(Some(replay)) => return Ok(Some(replay.result)),
+                // No managed row. A caller-only pure extension still has its
+                // committed tool result in the event store.
+                Ok(None) => {}
+                Err(message) => {
+                    return Err(if message == "plugin_graph_revoked" {
                         LifecycleError::PluginGraphRevoked
                     } else if message == "plugin_graph_pin_required" {
                         LifecycleError::PluginGraphPinRequired
@@ -11883,8 +12391,9 @@ impl DurableToolLifecycle for ServiceDurableLifecycle {
                         LifecycleError::DeadlineElapsed
                     } else {
                         LifecycleError::ResultCommitFailed(message)
-                    }
-                });
+                    });
+                }
+            }
         }
         match self.events.replay_durable_tool_result(call_id, tool_name) {
             Ok(Some(result)) => Ok(Some(
@@ -12590,7 +13099,10 @@ fn lookup_run_tool_parent(
         });
     let (message, block) = parents.next()?;
     let name = block.name?;
-    if parents.next().is_some() {
+    let arguments = block.arguments_json;
+    if parents.any(|(_, next)| {
+        next.name.as_deref() != Some(name.as_str()) || next.arguments_json != arguments
+    }) {
         return None;
     }
     if is_acp_action(message)

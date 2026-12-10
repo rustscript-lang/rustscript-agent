@@ -30,6 +30,7 @@ fn schema_accepts(name: &str, value: &serde_json::Value) -> bool {
         "plugin-manifest.schema.yaml",
         "effect-contract.schema.yaml",
         "plugin-graph-lock.schema.yaml",
+        "plugin-extension-tool.schema.yaml",
     ] {
         let schema = load(filename);
         jsonschema::draft202012::meta::validate(&schema).expect("draft 2020-12 meta");
@@ -409,7 +410,7 @@ fn bundled_schema_ids_and_cross_document_refs_use_the_agent_namespace() {
 
     let documents =
         rustscript_agent::plugins::canonical_schema_documents().expect("bundled schemas");
-    assert_eq!(documents.len(), 10, "bundled schema inventory");
+    assert_eq!(documents.len(), 11, "bundled schema inventory");
     let mut by_id = BTreeMap::new();
     for (name, text) in documents {
         let document: serde_json::Value = serde_json::from_str(&text).expect("canonical JSON");

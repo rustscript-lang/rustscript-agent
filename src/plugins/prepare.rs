@@ -130,6 +130,7 @@ impl SupportedManagedTopology {
                     })
             }
             HarnessSelection::Unselected => false,
+            HarnessSelection::ToolExtensions { .. } => false,
         };
         valid.then(|| Self {
             selection: lock.harness_selection.clone(),
@@ -1567,6 +1568,16 @@ impl PackageStore {
                 context_export: policy.context_export.clone(),
                 guardian_export: policy.guardian_export.clone(),
             },
+            super::resolve::HarnessSelection::ToolExtensions {
+                tool_package,
+                extensions,
+            } => super::resolve::HarnessSelectionRequest::ToolExtensions {
+                tool_package: tool_package.clone(),
+                extensions: extensions
+                    .iter()
+                    .map(|extension| extension.package_id.clone())
+                    .collect(),
+            },
         };
         let actual = selected
             .iter()
@@ -1577,6 +1588,18 @@ impl PackageStore {
                 PluginErrorKind::ContractIncompatible,
                 "harness_policy_selection_invalid",
             ));
+        }
+        if matches!(
+            lock.harness_selection,
+            super::HarnessSelection::ToolExtensions { .. }
+        ) {
+            let prepared = prepare_tool_extensions(lock, &selected, cancel)?;
+            *self
+                .prepared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                Some((lock.clone(), prepared.clone()));
+            return Ok(prepared);
         }
         let allowed_library_aliases: BTreeSet<&str> = link
             .as_ref()
@@ -2908,6 +2931,208 @@ fn compile_package(
         *slot = Some((package.artifact_id.clone(), compiled.clone()));
     }
     Ok(compiled)
+}
+
+fn prepare_tool_extensions(
+    lock: &GraphLock,
+    selected: &[&InstalledPackage],
+    cancel: Option<&crate::RunCancellation>,
+) -> Result<PreparedGraph, PluginError> {
+    let super::resolve::HarnessSelection::ToolExtensions { extensions, .. } =
+        &lock.harness_selection
+    else {
+        return Err(PluginError::new(
+            PluginErrorKind::ContractIncompatible,
+            "pure_extension_rejected",
+        ));
+    };
+    let mut prepared = PreparedGraph {
+        sources: BTreeMap::new(),
+        harness_selection: lock.harness_selection.clone(),
+        callables: BTreeMap::new(),
+        exports: BTreeMap::new(),
+        trust: BTreeMap::new(),
+        managed_contracts: BTreeMap::new(),
+        managed_policy_catalogs: BTreeMap::new(),
+        delegations: BTreeMap::new(),
+        state_migrations: BTreeMap::new(),
+        state_declarations: BTreeMap::new(),
+        programs: BTreeMap::new(),
+        registries: BTreeMap::new(),
+    };
+    for package in selected {
+        check_cancel(cancel)?;
+        let extension = extensions
+            .iter()
+            .find(|extension| extension.package_id == package.manifest.id);
+        let (callable, program) = if let Some(extension) = extension {
+            bind_captured_extension(package, extension)?;
+            compile_pure_extension(package, cancel)?
+        } else if package.trust == PackageTrust::EmbeddingOwnedBuiltin {
+            compile_package(package, cancel)?
+        } else {
+            return Err(PluginError::new(
+                PluginErrorKind::ContractIncompatible,
+                "pure_extension_rejected",
+            ));
+        };
+        if let Some(_extension) = extension {
+            for import in &program.imports {
+                if !super::extension::import_is_pure(&import.name) {
+                    return Err(PluginError::new(
+                        PluginErrorKind::UnauthorizedHostImport,
+                        import.name.clone(),
+                    ));
+                }
+            }
+            prepared.registries.insert(
+                package.manifest.id.clone(),
+                Ok(Arc::new(rustscript_vm::HostFunctionRegistry::empty())),
+            );
+        } else {
+            let imports: Vec<String> = program
+                .imports
+                .iter()
+                .map(|import| import.name.clone())
+                .collect();
+            prepared.registries.insert(
+                package.manifest.id.clone(),
+                crate::runtime::rss_runner::build_pinned_registry(&imports)
+                    .map(Arc::new)
+                    .map_err(|error| error.to_string()),
+            );
+        }
+        prepared
+            .callables
+            .insert(package.manifest.id.clone(), callable);
+        prepared.exports.insert(
+            package.manifest.id.clone(),
+            package.manifest.entry.export.clone(),
+        );
+        prepared
+            .trust
+            .insert(package.manifest.id.clone(), package.trust);
+        prepared
+            .programs
+            .insert(package.manifest.id.clone(), program);
+        for (path, bytes) in &package.sources {
+            prepared
+                .sources
+                .insert((package.manifest.id.clone(), path.clone()), bytes.clone());
+        }
+    }
+    Ok(prepared)
+}
+
+fn compile_pure_extension(
+    package: &InstalledPackage,
+    cancel: Option<&crate::RunCancellation>,
+) -> Result<CompiledPackageExport, PluginError> {
+    let export = package.manifest.entry.export.as_str();
+    let text = std::str::from_utf8(
+        package
+            .sources
+            .get(&package.manifest.entry.path)
+            .ok_or_else(|| {
+                PluginError::new(PluginErrorKind::CompileFailed, package.manifest.id.clone())
+            })?,
+    )
+    .map_err(|_| PluginError::new(PluginErrorKind::CompileFailed, package.manifest.id.clone()))?;
+    if !super::extension::source_is_pure(text) {
+        return Err(PluginError::new(
+            PluginErrorKind::UnauthorizedHostImport,
+            package.manifest.id.clone(),
+        ));
+    }
+    let compiled_text = format!("use bytes;\nuse json;\n{text}");
+    let sources = [(package.manifest.entry.path.as_str(), compiled_text.as_str())];
+    let host_roots = host_roots();
+    let bundle = closed_bundle::preflight_bundled_closed_bundle(
+        &package.manifest.entry.path,
+        &sources,
+        ClosedBundleOptions {
+            limits: ClosedBundleLimits {
+                max_files: 1,
+                max_depth: 2,
+                max_file_bytes: 1024 * 1024,
+                max_total_bytes: 1024 * 1024,
+            },
+            virtual_root: Path::new(VIRTUAL_ROOT),
+            host_roots: &host_roots,
+            catalog: Arc::clone(&agent_host_catalog()),
+            dialect: snapshot_parser_dialect(),
+            entry_export: export,
+        },
+    )
+    .map_err(|error| {
+        let category = match error {
+            closed_bundle::ClosedBundleError::ImportDenied => "import",
+            closed_bundle::ClosedBundleError::SourceTooLarge => "compile",
+            closed_bundle::ClosedBundleError::SourceInvalid
+            | closed_bundle::ClosedBundleError::CompileFailed => "syntax",
+        };
+        PluginError::new(
+            PluginErrorKind::CompileFailed,
+            format!(
+                "extension_compile module={} line=1 column=1 category={category}",
+                closed_bundle::bounded_relative_module(&package.manifest.entry.path),
+            ),
+        )
+    })?;
+    check_cancel(cancel)?;
+    let compiled =
+        closed_bundle::compile_preflighted_extension(bundle, 2).map_err(|diagnostic| {
+            PluginError::new(
+                PluginErrorKind::CompileFailed,
+                format!(
+                    "extension_compile module={} line={} column={} category={}",
+                    diagnostic.module, diagnostic.line, diagnostic.column, diagnostic.category
+                ),
+            )
+        })?;
+    let entry = compiled.entry_name.ok_or_else(|| {
+        PluginError::new(
+            PluginErrorKind::UncoveredExport,
+            package.manifest.entry.export.clone(),
+        )
+    })?;
+    let program = Arc::new(compiled.program);
+    for import in &program.imports {
+        if !super::extension::import_is_pure(&import.name) {
+            return Err(PluginError::new(
+                PluginErrorKind::UnauthorizedHostImport,
+                import.name.clone(),
+            ));
+        }
+    }
+    Ok((entry, program))
+}
+
+/// A persisted lock may not advertise a different descriptor or entry than the
+/// signed artifact that was captured. Workspace edits after install are not a
+/// new identity.
+fn bind_captured_extension(
+    package: &InstalledPackage,
+    extension: &super::resolve::LockedExtension,
+) -> Result<(), PluginError> {
+    let rejected = || {
+        PluginError::new(
+            PluginErrorKind::ContractIncompatible,
+            "pure_extension_rejected",
+        )
+    };
+    let (name, description, parameters) = super::extension::validate_pure_extension(package)?;
+    if extension.name != name
+        || extension.description != description
+        || extension.parameters != parameters
+        || extension.entry != package.manifest.entry.path
+        || extension.export != package.manifest.entry.export
+        || extension.artifact_id != package.artifact_id
+        || extension.package_id != package.manifest.id
+    {
+        return Err(rejected());
+    }
+    Ok(())
 }
 
 /// Compile the tool entry together with every verified leaf. All packages

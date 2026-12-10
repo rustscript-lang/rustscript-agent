@@ -1242,6 +1242,9 @@ struct StorageRequestOptions {
     state_owner: Option<crate::plugins::PluginStateCandidateLease>,
     report_health: bool,
     finalize: Option<Arc<FinalizePermit>>,
+    /// Set only by an admission caller that already holds a trusted
+    /// tool-extension pin. Never read from the request payload.
+    harness_parameter_limit: Option<usize>,
     /// Fixture-only Native one-shot: forces one required-publication run
     /// status write to match zero rows so its immediate cardinality guard
     /// aborts the existing RSS transaction. Never set by a public route.
@@ -2260,20 +2263,26 @@ fn harness_admission_parameter_bytes(payload: &Value, restore: bool) -> Result<u
     }
     Ok(total)
 }
-fn validate_harness_admission_budget(payload: &Value) -> Result<(), String> {
+fn validate_harness_admission_budget(
+    payload: &Value,
+    parameter_limit: usize,
+) -> Result<(), String> {
     validate_harness_receipt_reads(payload)?;
-    if harness_admission_parameter_bytes(payload, false)? > crate::effects::journal::METADATA_BYTES
-        || serde_json::to_vec(payload)
-            .map_err(|_| "managed_metadata_budget_exceeded")?
-            .len()
-            > crate::effects::journal::METADATA_BYTES
-    {
+    let parameter_bytes = harness_admission_parameter_bytes(payload, false)?;
+    let wire_bytes = serde_json::to_vec(payload)
+        .map_err(|_| "managed_metadata_budget_exceeded")?
+        .len();
+    if parameter_bytes > parameter_limit || wire_bytes > crate::effects::journal::METADATA_BYTES {
         return Err("managed_metadata_budget_exceeded".into());
     }
     Ok(())
 }
 
-fn validate_graph_parameter_budget(op: &str, payload: &Value) -> Result<(), String> {
+fn validate_graph_parameter_budget(
+    op: &str,
+    payload: &Value,
+    harness_parameter_limit: Option<usize>,
+) -> Result<(), String> {
     let mut total = 0usize;
     let mut add = |bindings| -> Result<(), String> {
         total = total
@@ -2295,7 +2304,10 @@ fn validate_graph_parameter_budget(op: &str, payload: &Value) -> Result<(), Stri
             .unwrap_or_default()
             .is_empty()
     {
-        return validate_harness_admission_budget(payload);
+        return validate_harness_admission_budget(
+            payload,
+            harness_parameter_limit.unwrap_or(crate::effects::journal::METADATA_BYTES),
+        );
     }
     if total > crate::effects::journal::METADATA_BYTES {
         return Err("managed_metadata_budget_exceeded".into());
@@ -2681,6 +2693,7 @@ impl GatewayPersistence {
         op: &str,
         payload: &Value,
         state_owner: Option<crate::plugins::PluginStateCandidateLease>,
+        harness_parameter_limit: Option<usize>,
     ) -> Result<Value, String> {
         // Same finite context as `command`: independent trusted
         // metadata/startup/maintenance operations own one; live effect callers
@@ -2694,6 +2707,7 @@ impl GatewayPersistence {
             StorageRequestOptions {
                 state_owner,
                 report_health: true,
+                harness_parameter_limit,
                 ..StorageRequestOptions::default()
             },
         )
@@ -2711,6 +2725,7 @@ impl GatewayPersistence {
             state_owner,
             report_health,
             finalize,
+            harness_parameter_limit,
             #[cfg(any(test, feature = "workspace-io-fault"))]
             zero_row_fault,
         } = options;
@@ -2736,7 +2751,7 @@ impl GatewayPersistence {
         {
             return Err("managed_publication_authority_required".into());
         }
-        validate_graph_parameter_budget(op, payload)?;
+        validate_graph_parameter_budget(op, payload, harness_parameter_limit)?;
         if op == "admission.create" {
             validate_composed_restore_budget(payload)?;
         }
@@ -2998,9 +3013,10 @@ impl GatewayPersistence {
         op: &str,
         payload: &Value,
         state_owner: Option<crate::plugins::PluginStateCandidateLease>,
+        harness_parameter_limit: Option<usize>,
     ) -> Result<Value, StorageError> {
         let result = self
-            .command_with_owner(op, payload, state_owner)
+            .command_with_owner(op, payload, state_owner, harness_parameter_limit)
             .map_err(|message| StorageError {
                 code: "storage_unavailable".to_string(),
                 message,
@@ -3289,7 +3305,7 @@ impl GatewayPersistence {
         } else if let Some(cancellation) = cancellation {
             self.command_data_with_cancellation_and_owner(op, &wire, cancellation, state_owner)
         } else {
-            self.command_data_with_owner(op, &wire, state_owner)
+            self.command_data_with_owner(op, &wire, state_owner, None)
         }
     }
 
@@ -3787,7 +3803,7 @@ impl GatewayPersistence {
         if op == "plugin.state_collect" {
             return self.plugin_state_collect_command(payload, true);
         }
-        let result = self.command_data_with_owner(op, payload, state_owner);
+        let result = self.command_data_with_owner(op, payload, state_owner, None);
         #[cfg(any(test, feature = "workspace-io-fault"))]
         if op == "plugin.state_object_put"
             && result.is_ok()
@@ -3899,7 +3915,7 @@ impl GatewayPersistence {
     /// retention floor commit in a single transaction. The returned data
     /// carries `replayed`, `run`, `session`, `message`, and `idempotency`.
     pub fn admission_create(&self, payload: &Value) -> Result<Value, StorageError> {
-        self.admission_create_with_owner(payload, None)
+        self.admission_create_with_owner(payload, None, false)
     }
 
     /// Admission carrying the unsettled migration candidate owner. The
@@ -3910,6 +3926,7 @@ impl GatewayPersistence {
         &self,
         payload: &Value,
         state_owner: Option<crate::plugins::PluginStateCandidateLease>,
+        trusted_extension_pin: bool,
     ) -> Result<Value, StorageError> {
         let hook = self
             .admission_precommit_hook
@@ -3956,7 +3973,12 @@ impl GatewayPersistence {
         #[cfg(not(any(test, feature = "workspace-io-fault")))]
         let state_fail_payload: Option<Value> = None;
         let command_payload = state_fail_payload.as_ref().unwrap_or(command_payload);
-        let result = self.command_data_with_owner("admission.create", command_payload, state_owner);
+        let result = self.command_data_with_owner(
+            "admission.create",
+            command_payload,
+            state_owner,
+            trusted_extension_pin.then_some(crate::config::EXTENSION_ADMISSION_PARAMETER_BYTES),
+        );
         #[cfg(test)]
         {
             let observer = self

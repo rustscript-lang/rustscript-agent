@@ -357,7 +357,7 @@ fn explicit_release_classification_is_complete_and_import_closed() {
     }
 
     let schemas = mapped_inventory("schema-production.txt");
-    assert_eq!(schemas.len(), 10, "production schema count changed");
+    assert_eq!(schemas.len(), 11, "production schema count changed");
     assert!(schemas.iter().all(|(source, destination)| {
         source.starts_with("schemas/")
             && source.ends_with(".yaml")

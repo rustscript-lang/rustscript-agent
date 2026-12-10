@@ -272,6 +272,72 @@
             "policy"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "extensions": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "artifact_id": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "description": {
+                    "$ref": "https://schemas.rustscript.org/v1/plugin-extension-tool.schema.yaml#/$defs/description"
+                  },
+                  "entry": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "export": {
+                    "const": "run"
+                  },
+                  "name": {
+                    "$ref": "https://schemas.rustscript.org/v1/plugin-extension-tool.schema.yaml#/$defs/name"
+                  },
+                  "package_id": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "parameters": {
+                    "$ref": "https://schemas.rustscript.org/v1/plugin-extension-tool.schema.yaml#/$defs/parameters"
+                  }
+                },
+                "required": [
+                  "name",
+                  "description",
+                  "parameters",
+                  "package_id",
+                  "artifact_id",
+                  "entry",
+                  "export"
+                ],
+                "type": "object"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            "mode": {
+              "const": "tool_extensions"
+            },
+            "tool_package": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode",
+            "tool_package",
+            "extensions"
+          ],
+          "type": "object"
         }
       ]
     },
