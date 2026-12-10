@@ -664,7 +664,7 @@ impl AgentService {
         })
     }
 
-    fn host_binding(&self) -> Result<PluginControlBinding, &'static str> {
+    pub(crate) fn host_binding(&self) -> Result<PluginControlBinding, &'static str> {
         lock_ref(&self.inner.plugin_control)
             .clone()
             .ok_or("plugin_control_unconfigured")
@@ -682,7 +682,10 @@ impl AgentService {
         }
     }
 
-    fn executable_lock(&self, graph_id: &str) -> Result<crate::plugins::GraphLock, &'static str> {
+    pub(crate) fn executable_lock(
+        &self,
+        graph_id: &str,
+    ) -> Result<crate::plugins::GraphLock, &'static str> {
         validate_public_id(graph_id)?;
         let persistence = self
             .inner
@@ -717,7 +720,10 @@ impl AgentService {
         }
     }
 
-    fn ensure_current(&self, lock: &crate::plugins::GraphLock) -> Result<(), &'static str> {
+    pub(crate) fn ensure_current(
+        &self,
+        lock: &crate::plugins::GraphLock,
+    ) -> Result<(), &'static str> {
         let store = self.tool_store().ok_or("plugin_artifact_unavailable")?;
         self.validate_stateful(lock)?;
         self.require_artifacts(lock)?;
@@ -1066,6 +1072,16 @@ impl AgentService {
     }
 }
 
+impl PluginControlBinding {
+    pub(crate) fn authorization(&self) -> InstallAuthorization {
+        self.authorization.clone()
+    }
+
+    pub(crate) fn deployment_space(&self) -> &str {
+        &self.deployment_space
+    }
+}
+
 impl Clone for PluginControlBinding {
     fn clone(&self) -> Self {
         Self {
@@ -1159,7 +1175,7 @@ fn public_graph(lock: &crate::plugins::GraphLock) -> Value {
     })
 }
 
-fn artifact_refs(lock: &crate::plugins::GraphLock) -> Vec<PackageArtifactRef> {
+pub(crate) fn artifact_refs(lock: &crate::plugins::GraphLock) -> Vec<PackageArtifactRef> {
     lock.packages
         .iter()
         .map(|package| PackageArtifactRef {
@@ -1183,7 +1199,7 @@ fn parse_body<T: for<'de> Deserialize<'de>>(body: &Value) -> Result<T, &'static 
     serde_json::from_value(body.clone()).map_err(|_| "plugin_request_invalid")
 }
 
-fn map_plugin(error: crate::plugins::PluginError) -> &'static str {
+pub(crate) fn map_plugin(error: crate::plugins::PluginError) -> &'static str {
     match error.kind {
         PluginErrorKind::PathEscape | PluginErrorKind::SymlinkDenied => "plugin_source_rejected",
         PluginErrorKind::PublisherUnauthorized => "plugin_publisher_unauthorized",
@@ -1193,7 +1209,7 @@ fn map_plugin(error: crate::plugins::PluginError) -> &'static str {
     }
 }
 
-fn map_control(error: crate::plugins::PluginControlError) -> &'static str {
+pub(crate) fn map_control(error: crate::plugins::PluginControlError) -> &'static str {
     match error.code {
         "plugin_activation_conflict" => "plugin_activation_conflict",
         "plugin_graph_missing" => "plugin_graph_missing",

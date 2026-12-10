@@ -1,0 +1,44 @@
+// Host-provided plugin evolution control tools. The native bridge is
+// present only for an ordinary bundled Gateway run whose admitted registry
+// carries these exact descriptors; a descriptor alone never authorizes.
+use agent_runtime;
+use self::dispatch as tools;
+use self::types as types;
+
+pub fn is_control(name: string) -> bool {
+    name == "plugin_stage" || name == "plugin_activate"
+}
+
+pub fn admitted(registry: array) -> bool {
+    let mut i: int = 0;
+    let mut found: bool = false;
+    while i < registry.length && found == false {
+        let candidate: map = registry[i];
+        let name: string = types::map_string(candidate, "name", "");
+        found = name == "plugin_stage" || name == "plugin_activate";
+        i += 1;
+    }
+    found
+}
+
+pub fn invoke(call: map, canonical: string, call_id: string, run_id: string, registry_identity: string) -> map {
+    let tool_name: string = types::map_string(call, "name", "");
+    let invoked: PinnedToolInvokeResult = agent_runtime::invoke_pinned_tool({
+        tool_name: tool_name,
+        call_id: call_id,
+        canonical_arguments: canonical.copy(),
+        canonical_input: "",
+        run_id: run_id,
+        registry_identity: registry_identity,
+        argument_digest: canonical,
+        risk_class: "execute",
+        summary: tool_name.copy(),
+        untrusted_graph_id: ""
+    });
+    let canonical_result: string = invoked.canonical_result.copy();
+    if canonical_result.length == 0 => {
+        tools::approval_failure({ call: call }, invoked.code.copy(), invoked.message.copy())
+    } else => {
+        tools::result_envelope(call, invoked)
+    }
+}

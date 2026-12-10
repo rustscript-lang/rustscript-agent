@@ -18,8 +18,8 @@ mod yaml;
 pub use crate::runtime::native_tools::trusted_tool_package_root;
 pub use control_store::{
     ActivationHistoryEntry, ActivationPointer, GraphPinRequirement, GraphRetention,
-    GraphRevocation, PackageArtifactRef, PluginControlError, PluginControlStore, StoreLockReceipt,
-    ValidatedLockMetadata,
+    GraphRevocation, PackageArtifactRef, PluginControlError, PluginControlStore, PublishReceipt,
+    StoreLockReceipt, ValidatedLockMetadata,
 };
 pub use error::{
     COMPILE_ENVIRONMENT, EFFECT_KINDS, EFFECT_RECOVERY, GRAPH_LOCK_FIELDS, HOST_RUNTIME,

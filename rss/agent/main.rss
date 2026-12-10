@@ -13,6 +13,7 @@ use agent_runtime;
 use json;
 use super::tools::dispatch as tools;
 use super::tools::delegate_acp as delegate_acp;
+use super::tools::plugin_evolution as plugin_evolution;
 use super::agent::guardian as guardian;
 use super::agent::provider_body;
 use super::llm::tool_descriptor;
@@ -803,7 +804,7 @@ fn execute_pinned_dispatch(context: map, dispatch_input: map, facts: map) -> map
 }
 
 fn builtin_tool_route(name: string) -> bool {
-    name == "read_file" || name == "search_files" || name == "write_file" || name == "patch" || name == "terminal" || name == "process" || name == "delegate_acp"
+    name == "read_file" || name == "search_files" || name == "write_file" || name == "patch" || name == "terminal" || name == "process" || name == "delegate_acp" || name == "plugin_stage" || name == "plugin_activate"
 }
 
 fn admitted_extension_call(context: map, call: map) -> bool {
@@ -845,7 +846,20 @@ fn dispatch_reviewed(context: map, call: map) -> map {
     };
     let facts: map = tools::approval_context(dispatch_input);
     let mut result: map = {};
-    if ctx_string(call, "name", "") == "delegate_acp" && delegate_acp::admitted(native_tools_from_context(context)) {
+    if plugin_evolution::is_control(ctx_string(call, "name", "")) {
+        if plugin_evolution::admitted(native_tools_from_context(context)) {
+            result = plugin_evolution::invoke(
+                call, call_arguments_json(call), ctx_string(call, "id", ""),
+                ctx_string(context, "run_id", ""), identity
+            );
+        } else {
+            result = tools::approval_failure(
+                dispatch_input,
+                "plugin_evolution_unavailable",
+                "plugin evolution tools are not available in this run"
+            );
+        }
+    } else if ctx_string(call, "name", "") == "delegate_acp" && delegate_acp::admitted(native_tools_from_context(context)) {
         result = delegate_acp::invoke(
             call, call_arguments_json(call), ctx_string(call, "id", ""),
             ctx_string(context, "run_id", ""), identity

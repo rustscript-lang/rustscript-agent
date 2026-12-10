@@ -71,6 +71,7 @@ mod managed_completion;
 mod managed_effects;
 mod managed_publications;
 mod plugin_admin;
+pub(crate) mod plugin_evolution;
 #[cfg(test)]
 #[path = "service_preflight_tests.rs"]
 mod preflight_tests;
@@ -1628,6 +1629,10 @@ struct AgentServiceInner {
     provider_commit_crashed: AtomicBool,
     tool_packages: Mutex<Option<Arc<crate::plugins::PackageStore>>>,
     plugin_control: Mutex<Option<plugin_admin::PluginControlBinding>>,
+    /// Installed plugin evolution tools. `false` by default: neither control
+    /// descriptor is registered, mirroring the ACP delegation gate.
+    plugin_evolution: Mutex<bool>,
+    plugin_stage_ttl_ms: Mutex<u64>,
     prepared_plugin_graphs: Mutex<HashMap<String, crate::plugins::GraphLock>>,
     managed_effects: RwLock<Option<Arc<crate::effects::broker::ManagedEffectRuntime>>>,
     /// One-shot probe consumed by the next original blocking worker. Not an Arc cycle.
@@ -2186,6 +2191,8 @@ impl AgentService {
             provider_commit_crashed: AtomicBool::new(false),
             tool_packages: Mutex::new(None),
             plugin_control: Mutex::new(None),
+            plugin_evolution: Mutex::new(false),
+            plugin_stage_ttl_ms: Mutex::new(crate::service::plugin_evolution::DEFAULT_STAGE_TTL_MS),
             prepared_plugin_graphs: Mutex::new(HashMap::new()),
             managed_effects: RwLock::new(None),
             #[cfg(test)]
@@ -2639,6 +2646,25 @@ impl AgentService {
             .commit_prepublish_observer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+
+    /// Fires the armed prepublish observer outside every coordination lock.
+    /// The plugin publication path calls it after approval validation and
+    /// immediately before taking `commit_gate`, so a stop accepted there is
+    /// refused by the settled-reason read inside the gate (zero writes).
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    pub(crate) fn fire_commit_prepublish_observer_for_test(&self) {
+        // Clone the observer out of the slot before calling it so the test
+        // callback may accept a cancellation without holding this lock.
+        let observer = self
+            .inner
+            .commit_prepublish_observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer();
+        }
     }
 
     pub(crate) fn take_crash_after_provider_commit(&self) -> bool {
@@ -4401,6 +4427,34 @@ impl AgentService {
         .commit_step(event_type, data, result)
     }
 
+    /// Commits one tool step while the caller continuously holds
+    /// `commit_gate` from its settled-cancellation read through its own
+    /// durable write. The gate is not taken again here (it is not
+    /// reentrant); the caller's arbitration under the same hold is the
+    /// linearization point for the pair.
+    pub(crate) fn commit_tool_step_with_gate_held(
+        &self,
+        run_id: &str,
+        event_type: &str,
+        data: JsonValue,
+        result: Option<&ToolResult>,
+    ) -> Result<(), EventCommitError> {
+        ServiceEventCommitter {
+            store: Arc::clone(&self.inner.store),
+            persistence: self.inner.persistence.clone(),
+            run_id: run_id.to_string(),
+            handle: self
+                .handle(run_id)
+                .map(|handle| Arc::downgrade(&handle))
+                .unwrap_or_default(),
+            max_event_bytes: self.inner.config.max_event_bytes,
+            max_events_per_run: self.inner.config.max_events_per_run,
+            commit_gate: Arc::clone(&self.inner.commit_gate),
+            service: Arc::downgrade(&self.inner),
+        }
+        .commit_step_with_gate_held(event_type, data, result)
+    }
+
     /// Run-scoped capability engine used by `agent_runtime::tool_prepare`
     /// and `agent_runtime::tool_commit`. Initializes capability host if needed.
     pub fn capability_lifecycle(
@@ -5821,6 +5875,13 @@ impl AgentService {
             .remove(run_id);
     }
 
+    /// Drops in-memory approval previews for one run (restart seam): the
+    /// next listing or decision must rebuild staged previews from the
+    /// durable approval binding instead of memory.
+    pub fn evict_pending_approval_previews_for_test(&self, run_id: &str) {
+        self.clear_run_approval_previews(run_id);
+    }
+
     /// Drops the live handle so `run_worker` must restore cancellation from
     /// frozen context metadata (restart seam).
     pub fn evict_run_handle(&self, run_id: &str) {
@@ -6604,12 +6665,26 @@ impl AgentService {
         else {
             return Err("approval_not_found");
         };
+        let arguments_ok = match row.get(5).and_then(JsonValue::as_str) {
+            Some("{}") => true,
+            Some(encoded)
+                if binding.tool_name == crate::service::plugin_evolution::PLUGIN_STAGE_TOOL =>
+            {
+                serde_json::from_str::<JsonValue>(encoded)
+                    .map(|document| {
+                        document.get("approval_id").and_then(JsonValue::as_str)
+                            == Some(binding.approval_id)
+                    })
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
         if row.first().and_then(JsonValue::as_str) != Some(binding.approval_id)
             || row.get(1).and_then(JsonValue::as_str) != Some(run_id)
             || row.get(2).and_then(JsonValue::as_str) != Some(binding.session_id)
             || row.get(3).and_then(JsonValue::as_str) != Some(binding.tool_call_id)
             || row.get(4).and_then(JsonValue::as_str) != Some(binding.tool_name)
-            || row.get(5).and_then(JsonValue::as_str) != Some("{}")
+            || !arguments_ok
             || row.get(6).and_then(JsonValue::as_str) != Some(binding.risk_class)
             || row.get(7).and_then(JsonValue::as_str) != Some("pending")
             || row.get(11).and_then(JsonValue::as_i64) != Some(binding.expires_at_ms)
@@ -6674,6 +6749,21 @@ impl AgentService {
             .remove(&(run_id.to_string(), approval_id.to_string()));
     }
 
+    /// True when the in-memory preview slot already holds a live pending
+    /// preview for this run. Staging checks it before capture so a preview
+    /// conflict refuses with zero staged writes.
+    pub(crate) fn has_pending_approval_preview_for_run(&self, run_id: &str) -> bool {
+        let now = i64::try_from(timestamp()).unwrap_or(i64::MAX);
+        self.inner
+            .approval_previews
+            .lock()
+            .expect("approval previews lock")
+            .iter()
+            .any(|((owner_run_id, _), preview)| {
+                owner_run_id == run_id && preview.expires_at_ms > now
+            })
+    }
+
     fn clear_run_approval_previews(&self, run_id: &str) {
         self.inner
             .approval_previews
@@ -6707,6 +6797,18 @@ impl AgentService {
         Some(preview.text.clone())
     }
 
+    /// True when the durable run record is neither terminal nor stopping.
+    /// Used when the live handle was lost (restart restore): the persisted
+    /// run and context, not the handle map, decide whether approvals may
+    /// still be listed or resolved.
+    fn durable_run_active(&self, run_id: &str) -> bool {
+        let store = self.inner.store.read();
+        match store.runs.get(run_id) {
+            Some(run) => !run_is_terminal(&run.status) && run.status != "stopping",
+            None => false,
+        }
+    }
+
     /// Lists bounded pending approval previews for the exact live run owner.
     pub fn pending_approvals(
         &self,
@@ -6732,18 +6834,17 @@ impl AgentService {
         expected_session_id: Option<&str>,
         expected_actor_id: Option<&str>,
     ) -> Result<Vec<JsonValue>, &'static str> {
-        let handle = self.handle(run_id).ok_or("run_not_active")?;
-        if handle.is_terminal() || handle.cancel.requested().is_some() {
+        // A live handle decides when present; after a restart restore drops
+        // it, the durable run record and persisted context take over so a
+        // pending staged approval can still be listed and approved.
+        if let Some(handle) = self.handle(run_id) {
+            if handle.is_terminal() || handle.cancel.requested().is_some() {
+                return Err("run_not_active");
+            }
+        } else if !self.durable_run_active(run_id) {
             return Err("run_not_active");
         }
-        let context = self
-            .inner
-            .contexts
-            .lock()
-            .expect("contexts lock")
-            .get(run_id)
-            .cloned()
-            .ok_or("run_not_active")?;
+        let context = self.run_context(run_id).ok_or("run_not_active")?;
         if expected_session_id.is_some_and(|session| context.session_id != session) {
             return Err("approval_owner_mismatch");
         }
@@ -6812,8 +6913,16 @@ impl AgentService {
                 risk_class,
                 expires_at_ms,
             );
-            let Some(preview) = self.matching_pending_approval_preview(run_id, &binding, now)
+            let Some(preview) = self
+                .matching_pending_approval_preview(run_id, &binding, now)
+                .or_else(|| self.validated_rebuilt_plugin_stage_preview(row, now))
             else {
+                // A staged plugin candidate whose durable binding no longer
+                // revalidates at publish strength is a hard refusal, not a
+                // silently omitted approval: nothing approvable is shown.
+                if tool_name == crate::service::plugin_evolution::PLUGIN_STAGE_TOOL {
+                    return Err("approval_preview_unavailable");
+                }
                 continue;
             };
             approvals.push(json!({
@@ -7109,18 +7218,16 @@ impl AgentService {
         if !resolver_valid {
             return Err("resolver_invalid");
         }
-        let handle = self.handle(run_id).ok_or("run_not_active")?;
-        if handle.is_terminal() || handle.cancel.requested().is_some() {
+        // Same restart rule as listing: a live handle decides when present,
+        // otherwise the durable run record and persisted context decide.
+        if let Some(handle) = self.handle(run_id) {
+            if handle.is_terminal() || handle.cancel.requested().is_some() {
+                return Err("run_not_active");
+            }
+        } else if !self.durable_run_active(run_id) {
             return Err("run_not_active");
         }
-        let context = self
-            .inner
-            .contexts
-            .lock()
-            .expect("contexts lock")
-            .get(run_id)
-            .cloned()
-            .ok_or("run_not_active")?;
+        let context = self.run_context(run_id).ok_or("run_not_active")?;
         let persistence = self.persistence_handle().ok_or("storage_unavailable")?;
         let current = persistence
             .approval_get(approval_id)
@@ -7198,6 +7305,7 @@ impl AgentService {
                 expires_at_ms,
             );
             self.matching_pending_approval_preview(run_id, &binding, now)
+                .or_else(|| self.validated_rebuilt_plugin_stage_preview(row, now))
                 .ok_or("approval_preview_unavailable")?;
         }
         let resolution = persistence
@@ -10774,12 +10882,14 @@ impl AgentService {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
             let acp_tool = self.acp_tool_for_run(&run_id);
+            let plugin_evolution_tool = self.plugin_evolution_tool_for_run(&run_id);
             let mut worker = tokio::task::spawn_blocking(move || {
                 #[cfg(test)]
                 let _worker_probe = worker_probe.map(|probe| probe.install());
                 runner
                     .with_host(host)
                     .with_acp_tool(acp_tool)
+                    .with_plugin_evolution_tool(plugin_evolution_tool)
                     .run_with_context_and_events(context, &mut sink, &run_cancellation)
             });
             let remaining = cancellation
@@ -12790,6 +12900,238 @@ impl ServiceEventCommitter {
             None => true,
         }
     }
+
+    /// Final recheck plus durable write for one tool step. The caller must
+    /// already hold `commit_gate` for the whole arbitration interval; this
+    /// path never takes the gate itself (it is not reentrant). When
+    /// `already_arbitrated` is true the caller has already read the settled
+    /// cancellation reason under the same continuous gate hold, so a
+    /// successful result is not re-refused here: stop, disconnect and halt
+    /// winners cannot record a reason while the gate is held, and the
+    /// caller's read is the linearization point.
+    fn commit_step_with_gate_held(
+        &self,
+        event_type: &str,
+        data: JsonValue,
+        result: Option<&ToolResult>,
+    ) -> Result<(), EventCommitError> {
+        self.commit_step_final_locked(event_type, data, result, true)
+    }
+
+    fn commit_step_final_locked(
+        &self,
+        event_type: &str,
+        data: JsonValue,
+        result: Option<&ToolResult>,
+        already_arbitrated: bool,
+    ) -> Result<(), EventCommitError> {
+        let tool_call_id = data
+            .get("tool_call_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let event_id = if tool_call_id.is_empty() {
+            String::new()
+        } else {
+            durable_tool_event_id(&self.run_id, &tool_call_id, event_type)
+        };
+        let attach_message = result.is_some()
+            && !tool_call_id.is_empty()
+            && matches!(event_type, "tool.output" | "tool.completed" | "tool.failed");
+        let message_id = if attach_message {
+            durable_message_id(&self.run_id, "result", &tool_call_id)
+        } else {
+            String::new()
+        };
+        let content = result.filter(|_| attach_message).map(|result| {
+            let include_failure_data = data.get("name").and_then(JsonValue::as_str)
+                == Some(acp_session_pins::DELEGATION_TOOL_NAME)
+                && result.data.get("status").is_some();
+            tool_result_content_json_with_data(&tool_call_id, result, include_failure_data)
+        });
+        let reserved = {
+            let store = self.store.read();
+            let Some(run) = store.runs.get(&self.run_id) else {
+                return Err(EventCommitError::Terminal);
+            };
+            if run_is_terminal(&run.status) {
+                return Err(EventCommitError::Terminal);
+            }
+            if !event_id.is_empty() && run.events.iter().any(|event| event.event_id == event_id) {
+                return Ok(());
+            }
+            // Re-sample the two facts that close the publication window while
+            // the commit gate is held, immediately before persisting. A
+            // successful tool result must not land after an operator stop
+            // durably accepted `"stopping"` or after the absolute deadline
+            // elapsed; the caller then settles the call with the typed reason
+            // instead of publishing output that the run terminal already
+            // cancelled. The same decision feeds the call settlement and the
+            // run terminal. A caller that already arbitrated under this same
+            // continuous gate hold passes `already_arbitrated` and skips the
+            // re-refusal: its settled-reason read is the linearization point.
+            if !already_arbitrated
+                && attach_message
+                && result.is_some_and(|tool| tool.ok)
+                && matches!(event_type, "tool.output" | "tool.completed")
+                && self.result_publication_closed(run.status == "stopping")
+            {
+                return Err(EventCommitError::Cancelled);
+            }
+            let session_id = run.session_id.clone();
+            let (parent_message_id, tool_name) = if attach_message {
+                match lookup_run_tool_parent(&store, run, &tool_call_id) {
+                    Some(pair) => pair,
+                    None => return Err(EventCommitError::MissingParent),
+                }
+            } else {
+                (String::new(), String::new())
+            };
+            if data.get("validation_only").and_then(JsonValue::as_bool) == Some(true) {
+                if self.stop_requested() {
+                    return Err(EventCommitError::Cancelled);
+                }
+                let parent = store
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|session| {
+                        session
+                            .messages
+                            .iter()
+                            .find(|message| message.id == parent_message_id)
+                    })
+                    .ok_or(EventCommitError::MissingParent)?;
+                if event_type != "tool.failed"
+                    || result.is_none_or(|result| result.ok)
+                    || parent.run_id.as_deref() != Some(self.run_id.as_str())
+                    || data
+                        .get("name")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|name| name != tool_name)
+                    || run.events.iter().any(|event| {
+                        event.event == "tool.started"
+                            && event.data.get("tool_call_id").and_then(JsonValue::as_str)
+                                == Some(tool_call_id.as_str())
+                    })
+                {
+                    return Err(EventCommitError::Corrupt(
+                        "invalid unstarted tool failure".into(),
+                    ));
+                }
+            }
+            let mut event = event_candidate(run, event_type, data, self.max_event_bytes);
+            if !event_id.is_empty() {
+                event.event_id = event_id.clone();
+            }
+            let private_action = store.sessions.get(&session_id).is_some_and(|session| {
+                session
+                    .messages
+                    .iter()
+                    .any(|message| message.id == parent_message_id && is_acp_action(message))
+            });
+            let role = if private_action { "tool" } else { "user" };
+            let metadata = if private_action {
+                json!({"acp_action":true})
+            } else {
+                JsonValue::Null
+            };
+            let ordinal = if attach_message {
+                store.sessions.get(&session_id).map(next_message_ordinal)
+            } else {
+                None
+            };
+            let message = if attach_message {
+                Some(SessionMessage {
+                    id: message_id.clone(),
+                    session_id: session_id.clone(),
+                    role: role.to_string(),
+                    content: content.clone().unwrap_or(JsonValue::Array(Vec::new())),
+                    created_at: event.timestamp,
+                    run_id: Some(self.run_id.clone()),
+                    finish_reason: None,
+                    name: if tool_name.is_empty() {
+                        None
+                    } else {
+                        Some(tool_name.clone())
+                    },
+                    tool_call_id: Some(tool_call_id.clone()),
+                    parent_message_id: if parent_message_id.is_empty() {
+                        None
+                    } else {
+                        Some(parent_message_id.clone())
+                    },
+                    token_estimate: None,
+                    metadata: metadata.clone(),
+                    ordinal,
+                })
+            } else {
+                None
+            };
+            let payload_json =
+                serde_json::to_string(&event.data).unwrap_or_else(|_| "{}".to_string());
+            let persist_payload = if attach_message {
+                json!({
+                    "run_id": self.run_id,
+                    "session_id": session_id,
+                    "event_id": event.event_id,
+                    "event_type": event.event,
+                    "payload_json": payload_json,
+                    "now_ms": event.timestamp,
+                    "max_events": self.max_events_per_run,
+                    "message_id": message_id,
+                    "role": role,
+                    "content_json": serde_json::to_string(
+                        content.as_ref().unwrap_or(&JsonValue::Array(Vec::new()))
+                    )
+                    .unwrap_or_else(|_| "[]".to_string()),
+                    "name": tool_name,
+                    "tool_call_id": tool_call_id,
+                    "parent_message_id": parent_message_id,
+                    "token_estimate": 0,
+                    "metadata_json": if private_action { metadata.to_string() } else { "{}".into() },
+                    "finish_reason": "",
+                    "seq": event.seq,
+                    "ordinal": ordinal.unwrap_or(0),
+                })
+            } else {
+                json!({
+                    "run_id": self.run_id,
+                    "event_id": event.event_id,
+                    "event_type": event.event,
+                    "payload_json": payload_json,
+                    "now_ms": event.timestamp,
+                    "max_events": self.max_events_per_run,
+                    "seq": event.seq,
+                })
+            };
+            ReservedCommit {
+                event,
+                message,
+                persist_payload,
+                kind: if attach_message {
+                    PersistKind::Step
+                } else {
+                    PersistKind::EventAppend
+                },
+                max_events_per_run: self.max_events_per_run,
+            }
+        };
+        let persist = persist_and_apply(&self.store, self.persistence.as_deref(), reserved);
+        if persist.is_ok()
+            && matches!(event_type, "tool.completed" | "tool.failed")
+            && let Some(inner) = self.service.upgrade()
+        {
+            let failed =
+                event_type == "tool.failed" || result.map(|tool| !tool.ok).unwrap_or(false);
+            let truncated = result.map(|tool| tool.truncated).unwrap_or(false);
+            inner.metrics.account_tool_attempt(failed, truncated);
+            if inner.crash_after_tool_commit.swap(false, Ordering::SeqCst) {
+                inner.provider_commit_crashed.store(true, Ordering::SeqCst);
+                panic!("tool_commit_crash");
+            }
+        }
+        persist
+    }
 }
 
 impl DurableEventCommitter for ServiceEventCommitter {
@@ -13214,17 +13556,6 @@ impl DurableEventCommitter for ServiceEventCommitter {
         let attach_message = result.is_some()
             && !tool_call_id.is_empty()
             && matches!(event_type, "tool.output" | "tool.completed" | "tool.failed");
-        let message_id = if attach_message {
-            durable_message_id(&self.run_id, "result", &tool_call_id)
-        } else {
-            String::new()
-        };
-        let content = result.filter(|_| attach_message).map(|result| {
-            let include_failure_data = data.get("name").and_then(JsonValue::as_str)
-                == Some(acp_session_pins::DELEGATION_TOOL_NAME)
-                && result.data.get("status").is_some();
-            tool_result_content_json_with_data(&tool_call_id, result, include_failure_data)
-        });
         // Early arbitration: one gate-held read for the idempotent event probe
         // and the first publication refusal. It is released before the
         // test-visible prepublish window; the final recheck below is
@@ -13261,185 +13592,7 @@ impl DurableEventCommitter for ServiceEventCommitter {
         // writes) or after the durable write (the committed call stays
         // successful).
         let _serial = self.commit_gate.lock();
-        let reserved = {
-            let store = self.store.read();
-            let Some(run) = store.runs.get(&self.run_id) else {
-                return Err(EventCommitError::Terminal);
-            };
-            if run_is_terminal(&run.status) {
-                return Err(EventCommitError::Terminal);
-            }
-            if !event_id.is_empty() && run.events.iter().any(|event| event.event_id == event_id) {
-                return Ok(());
-            }
-            // Re-sample the two facts that close the publication window while
-            // the commit gate is held, immediately before persisting. A
-            // successful tool result must not land after an operator stop
-            // durably accepted `"stopping"` or after the absolute deadline
-            // elapsed; the caller then settles the call with the typed reason
-            // instead of publishing output that the run terminal already
-            // cancelled. The same decision feeds the call settlement and the
-            // run terminal.
-            if attach_message
-                && result.is_some_and(|tool| tool.ok)
-                && matches!(event_type, "tool.output" | "tool.completed")
-                && self.result_publication_closed(run.status == "stopping")
-            {
-                return Err(EventCommitError::Cancelled);
-            }
-            let session_id = run.session_id.clone();
-            let (parent_message_id, tool_name) = if attach_message {
-                match lookup_run_tool_parent(&store, run, &tool_call_id) {
-                    Some(pair) => pair,
-                    None => return Err(EventCommitError::MissingParent),
-                }
-            } else {
-                (String::new(), String::new())
-            };
-            if data.get("validation_only").and_then(JsonValue::as_bool) == Some(true) {
-                if self.stop_requested() {
-                    return Err(EventCommitError::Cancelled);
-                }
-                let parent = store
-                    .sessions
-                    .get(&session_id)
-                    .and_then(|session| {
-                        session
-                            .messages
-                            .iter()
-                            .find(|message| message.id == parent_message_id)
-                    })
-                    .ok_or(EventCommitError::MissingParent)?;
-                if event_type != "tool.failed"
-                    || result.is_none_or(|result| result.ok)
-                    || parent.run_id.as_deref() != Some(self.run_id.as_str())
-                    || data
-                        .get("name")
-                        .and_then(JsonValue::as_str)
-                        .is_some_and(|name| name != tool_name)
-                    || run.events.iter().any(|event| {
-                        event.event == "tool.started"
-                            && event.data.get("tool_call_id").and_then(JsonValue::as_str)
-                                == Some(tool_call_id.as_str())
-                    })
-                {
-                    return Err(EventCommitError::Corrupt(
-                        "invalid unstarted tool failure".into(),
-                    ));
-                }
-            }
-            let mut event = event_candidate(run, event_type, data, self.max_event_bytes);
-            if !event_id.is_empty() {
-                event.event_id = event_id.clone();
-            }
-            let private_action = store.sessions.get(&session_id).is_some_and(|session| {
-                session
-                    .messages
-                    .iter()
-                    .any(|message| message.id == parent_message_id && is_acp_action(message))
-            });
-            let role = if private_action { "tool" } else { "user" };
-            let metadata = if private_action {
-                json!({"acp_action":true})
-            } else {
-                JsonValue::Null
-            };
-            let ordinal = if attach_message {
-                store.sessions.get(&session_id).map(next_message_ordinal)
-            } else {
-                None
-            };
-            let message = if attach_message {
-                Some(SessionMessage {
-                    id: message_id.clone(),
-                    session_id: session_id.clone(),
-                    role: role.to_string(),
-                    content: content.clone().unwrap_or(JsonValue::Array(Vec::new())),
-                    created_at: event.timestamp,
-                    run_id: Some(self.run_id.clone()),
-                    finish_reason: None,
-                    name: if tool_name.is_empty() {
-                        None
-                    } else {
-                        Some(tool_name.clone())
-                    },
-                    tool_call_id: Some(tool_call_id.clone()),
-                    parent_message_id: if parent_message_id.is_empty() {
-                        None
-                    } else {
-                        Some(parent_message_id.clone())
-                    },
-                    token_estimate: None,
-                    metadata: metadata.clone(),
-                    ordinal,
-                })
-            } else {
-                None
-            };
-            let payload_json =
-                serde_json::to_string(&event.data).unwrap_or_else(|_| "{}".to_string());
-            let persist_payload = if attach_message {
-                json!({
-                    "run_id": self.run_id,
-                    "session_id": session_id,
-                    "event_id": event.event_id,
-                    "event_type": event.event,
-                    "payload_json": payload_json,
-                    "now_ms": event.timestamp,
-                    "max_events": self.max_events_per_run,
-                    "message_id": message_id,
-                    "role": role,
-                    "content_json": serde_json::to_string(
-                        content.as_ref().unwrap_or(&JsonValue::Array(Vec::new()))
-                    )
-                    .unwrap_or_else(|_| "[]".to_string()),
-                    "name": tool_name,
-                    "tool_call_id": tool_call_id,
-                    "parent_message_id": parent_message_id,
-                    "token_estimate": 0,
-                    "metadata_json": if private_action { metadata.to_string() } else { "{}".into() },
-                    "finish_reason": "",
-                    "seq": event.seq,
-                    "ordinal": ordinal.unwrap_or(0),
-                })
-            } else {
-                json!({
-                    "run_id": self.run_id,
-                    "event_id": event.event_id,
-                    "event_type": event.event,
-                    "payload_json": payload_json,
-                    "now_ms": event.timestamp,
-                    "max_events": self.max_events_per_run,
-                    "seq": event.seq,
-                })
-            };
-            ReservedCommit {
-                event,
-                message,
-                persist_payload,
-                kind: if attach_message {
-                    PersistKind::Step
-                } else {
-                    PersistKind::EventAppend
-                },
-                max_events_per_run: self.max_events_per_run,
-            }
-        };
-        let persist = persist_and_apply(&self.store, self.persistence.as_deref(), reserved);
-        if persist.is_ok()
-            && matches!(event_type, "tool.completed" | "tool.failed")
-            && let Some(inner) = self.service.upgrade()
-        {
-            let failed =
-                event_type == "tool.failed" || result.map(|tool| !tool.ok).unwrap_or(false);
-            let truncated = result.map(|tool| tool.truncated).unwrap_or(false);
-            inner.metrics.account_tool_attempt(failed, truncated);
-            if inner.crash_after_tool_commit.swap(false, Ordering::SeqCst) {
-                inner.provider_commit_crashed.store(true, Ordering::SeqCst);
-                panic!("tool_commit_crash");
-            }
-        }
-        persist
+        self.commit_step_final_locked(event_type, data, result, false)
     }
 
     fn commit_pair(

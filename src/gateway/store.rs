@@ -312,6 +312,10 @@ pub struct GatewayPersistence {
     plugin_control_precommit_gate: Mutex<Option<Arc<PluginControlGate>>>,
     plugin_retain_precommit_pause: Mutex<Option<Arc<PluginRetainPause>>>,
     plugin_activate_receipt_hook: Mutex<Option<PluginActivateReceiptHook>>,
+    /// One-shot loss of a successful `plugin.activate` reply after its
+    /// transaction commits. The durable activation and receipt stand; only
+    /// the acknowledgement is dropped, so recovery reads the receipt by key.
+    plugin_activate_ack_loss: std::sync::atomic::AtomicBool,
     admission_precommit_hook: Mutex<Option<AdmissionPrecommitHook>>,
     /// Fixture-only one-shot pause between the frozen head/revision read and
     /// the claimed publication terminal. Unarmed production builds never enter
@@ -2511,6 +2515,7 @@ impl GatewayPersistence {
             plugin_control_precommit_gate: Mutex::new(None),
             plugin_retain_precommit_pause: Mutex::new(None),
             plugin_activate_receipt_hook: Mutex::new(None),
+            plugin_activate_ack_loss: std::sync::atomic::AtomicBool::new(false),
             admission_precommit_hook: Mutex::new(None),
             #[cfg(any(test, feature = "workspace-io-fault"))]
             managed_publication_precommit_pause: Mutex::new(None),
@@ -3711,6 +3716,7 @@ impl GatewayPersistence {
             "plugin.lock_list",
             "plugin.ref_list",
             "plugin.activate",
+            "plugin.publish_receipt_get",
             "plugin.activation_get",
             "plugin.activation_history",
             "plugin.retain",
@@ -3759,6 +3765,7 @@ impl GatewayPersistence {
             "plugin.lock_list",
             "plugin.ref_list",
             "plugin.activate",
+            "plugin.publish_receipt_get",
             "plugin.activation_get",
             "plugin.activation_history",
             "plugin.retain",
@@ -3804,6 +3811,17 @@ impl GatewayPersistence {
             return self.plugin_state_collect_command(payload, true);
         }
         let result = self.command_data_with_owner(op, payload, state_owner, None);
+        if op == "plugin.activate"
+            && result.is_ok()
+            && self
+                .plugin_activate_ack_loss
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(StorageError {
+                code: "storage_unavailable".to_string(),
+                message: "gateway storage worker exited unexpectedly".to_string(),
+            });
+        }
         #[cfg(any(test, feature = "workspace-io-fault"))]
         if op == "plugin.state_object_put"
             && result.is_ok()
@@ -4874,6 +4892,14 @@ impl GatewayPersistence {
             .plugin_activate_receipt_hook
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(hook));
+    }
+
+    /// One-shot loss of the next successful `plugin.activate` reply after
+    /// its transaction commits. Durable activation and receipt stand; the
+    /// caller observes an unavailable error and must recover by request key.
+    pub fn inject_plugin_activate_ack_loss(&self) {
+        self.plugin_activate_ack_loss
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn begin_plugin_activate_receipt_attempt(&self) -> PluginActivateReceiptAttempt {

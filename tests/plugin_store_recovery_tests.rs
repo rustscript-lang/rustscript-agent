@@ -1478,12 +1478,17 @@ fn required_graph_identity_survives_replacement_collection_terminal_and_session_
             "plugin_graph_pin_required"
         );
         control.activate(&b.graph_id, 1, &refs_of(&b)).unwrap();
+        // Graph A is now the previous graph of the generation-2 history row.
+        // Collection must keep every graph the publication history names, so
+        // the historical target stays loadable for rollback.
         assert!(
-            control
+            !control
                 .collect_unreferenced()
                 .unwrap()
-                .contains(&a.graph_id)
+                .contains(&a.graph_id),
+            "a history-referenced graph must not be collected"
         );
+        assert!(control.load_lock(&a.graph_id).is_ok());
         p.run_transition(&json!({"run_id":"required-run","from_status":"running","to_status":"completed","error_code":"","error_message":"","recovery_reason":"","now_ms":2000002})).unwrap();
         assert_eq!(
             control.pin_requirement_for_run("required-run").unwrap(),

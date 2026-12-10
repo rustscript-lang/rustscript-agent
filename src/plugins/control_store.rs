@@ -112,6 +112,13 @@ pub struct StoreLockReceipt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishReceipt {
+    pub fingerprint: String,
+    pub approval_id: String,
+    pub receipt: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivationPointer {
     pub graph_id: String,
     pub generation: u64,
@@ -322,6 +329,75 @@ impl<'a> PluginControlStore<'a> {
         expected_generation: u64,
         refs: &[PackageArtifactRef],
     ) -> Result<ActivationPointer, PluginControlError> {
+        self.activate_inner(graph_id, expected_generation, refs, None)
+    }
+
+    /// Activation in the same `plugin.activate` transaction as the durable
+    /// publication receipt. The receipt row is written only when the history
+    /// and pointer writes succeed, keyed by the canonical request key, so a
+    /// lost acknowledgement is resolved by reading that row by key only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_with_receipt(
+        &self,
+        graph_id: &str,
+        expected_generation: u64,
+        refs: &[PackageArtifactRef],
+        receipt_key: &str,
+        receipt_fingerprint: &str,
+        receipt_approval_id: &str,
+        receipt: &Value,
+    ) -> Result<ActivationPointer, PluginControlError> {
+        self.activate_inner(
+            graph_id,
+            expected_generation,
+            refs,
+            Some((
+                receipt_key.to_string(),
+                receipt_fingerprint.to_string(),
+                receipt_approval_id.to_string(),
+                receipt.clone(),
+            )),
+        )
+    }
+
+    /// Reads the durable publication receipt for one canonical request key.
+    /// Absence is `Ok(None)`; a present receipt is returned exactly as stored
+    /// and is never inferred from the activation pointer.
+    pub fn publish_receipt(
+        &self,
+        receipt_key: &str,
+    ) -> Result<Option<PublishReceipt>, PluginControlError> {
+        let data = self.command(
+            "plugin.publish_receipt_get",
+            &json!({ "receipt_key": receipt_key }),
+        )?;
+        let rows = storage_rows(&data)?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let fingerprint = text_at(row, 0)?;
+        let approval_id = text_at(row, 1)?;
+        let encoded = text_at(row, 2)?;
+        let state = text_at(row, 3)?;
+        if state != "completed" {
+            return Err(PluginControlError::unavailable());
+        }
+        let receipt: Value =
+            serde_json::from_str(&encoded).map_err(|_| PluginControlError::unavailable())?;
+        Ok(Some(PublishReceipt {
+            fingerprint,
+            approval_id,
+            receipt,
+        }))
+    }
+
+    fn activate_inner(
+        &self,
+        graph_id: &str,
+        expected_generation: u64,
+        refs: &[PackageArtifactRef],
+        receipt: Option<(String, String, String, Value)>,
+    ) -> Result<ActivationPointer, PluginControlError> {
         let attempt = self.persistence.begin_plugin_activate_receipt_attempt();
         let loaded = match self.load_lock(graph_id) {
             Ok(loaded) => loaded,
@@ -350,6 +426,15 @@ impl<'a> PluginControlStore<'a> {
             .map_err(map_storage)?;
         let next = expected_generation.saturating_add(1);
         let now = now_ms();
+        let (receipt_key, receipt_fingerprint, receipt_approval_id, receipt_json) = match &receipt {
+            Some((key, fingerprint, approval_id, document)) => (
+                json!(key),
+                json!(fingerprint),
+                json!(approval_id),
+                json!(serde_json::to_string(document).map_err(|_| PluginControlError::invalid())?),
+            ),
+            None => (Value::Null, Value::Null, Value::Null, Value::Null),
+        };
         let data = self.command(
             "plugin.activate",
             &json!({
@@ -359,6 +444,10 @@ impl<'a> PluginControlStore<'a> {
                 "package_count": refs.len(),
                 "now_ms": now,
                 "failpoint": self.failpoint(),
+                "receipt_key": receipt_key,
+                "receipt_fingerprint": receipt_fingerprint,
+                "receipt_approval_id": receipt_approval_id,
+                "receipt_json": receipt_json,
             }),
         )?;
         attempt.run();

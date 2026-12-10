@@ -5,11 +5,19 @@
 
 #[test]
 fn commit_step_source_reuses_reserved_event_timestamp() {
+    // The trait `commit_step` delegates to `commit_step_final_locked`, which
+    // owns the single event reservation; the timestamp contract applies to
+    // that final section.
+    let trait_body = trait_commit_step_body(include_str!("../../src/service.rs"));
+    assert!(
+        trait_body.contains("commit_step_final_locked(event_type, data, result, false)"),
+        "trait commit_step must delegate to the final locked section"
+    );
     let body = commit_step_body(include_str!("../../src/service.rs"));
     let marker = "let mut event = event_candidate(";
     let reservation = body
         .find(marker)
-        .expect("commit_step reserves one event_candidate");
+        .expect("commit_step_final reserves one event_candidate");
     assert_eq!(
         body.matches("event_candidate(").count(),
         1,
@@ -39,6 +47,17 @@ fn commit_step_source_reuses_reserved_event_timestamp() {
 }
 
 fn commit_step_body(source: &str) -> &str {
+    let method_rel = source
+        .find("\n    fn commit_step_final_locked(")
+        .expect("commit_step_final_locked method");
+    let method = &source[method_rel + 1..];
+    let next = method
+        .find("\n    fn ")
+        .expect("commit_step_final_locked is followed by another method");
+    &method[..next]
+}
+
+fn trait_commit_step_body(source: &str) -> &str {
     let impl_marker = "impl DurableEventCommitter for ServiceEventCommitter {";
     let impl_at = source
         .find(impl_marker)
@@ -46,11 +65,11 @@ fn commit_step_body(source: &str) -> &str {
     let rest = &source[impl_at..];
     let method_rel = rest
         .find("\n    fn commit_step(")
-        .expect("commit_step method");
+        .expect("trait commit_step method");
     let method = &rest[method_rel + 1..];
     let next = method
         .find("\n    fn ")
-        .expect("commit_step is followed by another method");
+        .expect("trait commit_step is followed by another method");
     &method[..next]
 }
 

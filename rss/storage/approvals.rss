@@ -116,14 +116,78 @@ pub fn storage_approval_resolve(db_id: resource<sqlite.connection>, payload_json
     sqlite::execute(&db_id, "UPDATE approvals SET state = ?, resolver = ?, decision_reason = ?, resolved_at_ms = ? WHERE id = ? AND run_id = ? AND state = 'pending' AND (expires_at_ms <= 0 OR expires_at_ms > ?) AND EXISTS (SELECT 1 FROM runs WHERE runs.id = approvals.run_id AND runs.status IN ('running', 'waiting_approval'))", params)
 }
 
-pub fn storage_approval_expire(db_id: resource<sqlite.connection>, payload_json: string) -> SqliteExecuteResult {
+fn approval_tx_ok(entry: SqliteTransactionResult) -> bool {
+    let mut ok: bool = false;
+    if entry.kind == "execute" {
+        let exec: SqliteExecuteResult = match entry.execute { Some(value) => value, None => {rows_affected: 0, last_insert_rowid: 0}, };
+        ok = exec.rows_affected.copy() >= 0;
+    }
+    ok
+}
+
+fn approval_tx_rows(entry: SqliteTransactionResult) -> int {
+    let mut affected: int = 0;
+    if entry.kind == "execute" {
+        let exec: SqliteExecuteResult = match entry.execute { Some(value) => value, None => {rows_affected: 0, last_insert_rowid: 0}, };
+        affected = exec.rows_affected;
+    }
+    affected
+}
+
+pub fn storage_approval_expire(db_id: resource<sqlite.connection>, payload_json: string) -> map {
     let input: ApprovalExpireInput = json::decode::<ApprovalExpireInput>(payload_json);
     assert(input.force.copy() == 0 || input.force.copy() == 1);
-    let params: array<SqliteValue> = [sql_int(input.now_ms.copy()), sql_int(input.now_ms.copy())];
-    let mut result: SqliteExecuteResult = sqlite::execute(&db_id, "UPDATE approvals SET state = 'expired', resolved_at_ms = ?, resolver = 'storage-expiry' WHERE state = 'pending' AND expires_at_ms > 0 AND expires_at_ms <= ?", params);
-    if input.run_id.copy().length > 0 {
-        let params: array<SqliteValue> = [sql_int(input.now_ms.copy()), sql_text(input.run_id.copy()), sql_int(input.force.copy()), sql_int(input.now_ms.copy())];
-        result = sqlite::execute(&db_id, "UPDATE approvals SET state = 'expired', resolved_at_ms = ?, resolver = 'storage-expiry' WHERE state = 'pending' AND run_id = ? AND (? = 1 OR (expires_at_ms > 0 AND expires_at_ms <= ?))", params);
+    // Staged plugin candidates hold their graph through a run retention keyed
+    // by approval id. Expiring the approval must release that reference in
+    // the same storage step, or the candidate graph can never be collected.
+    // Reference release and approval state update run in one transaction:
+    // either every statement commits or none does, and each statement result
+    // is checked before success is reported.
+    let has_run: bool = input.run_id.copy().length > 0;
+    let mut statements: array<SqliteStatement> = [];
+    statements[statements.length] = {
+        sql: "DELETE FROM plugin_graph_refs WHERE owner_kind = 'run' AND owner_id IN (SELECT id FROM approvals WHERE tool_name = 'plugin_stage' AND state = 'pending' AND expires_at_ms > 0 AND expires_at_ms <= ?)",
+        params: Some([sql_int(input.now_ms.copy())]),
+        query: Some(false),
+        limits: Some(sql_limits(128, 1048576)),
+    };
+    statements[statements.length] = {
+        sql: "UPDATE approvals SET state = 'expired', resolved_at_ms = ?, resolver = 'storage-expiry' WHERE state = 'pending' AND expires_at_ms > 0 AND expires_at_ms <= ?",
+        params: Some([sql_int(input.now_ms.copy()), sql_int(input.now_ms.copy())]),
+        query: Some(false),
+        limits: Some(sql_limits(128, 1048576)),
+    };
+    if has_run {
+        statements[statements.length] = {
+            sql: "DELETE FROM plugin_graph_refs WHERE owner_kind = 'run' AND owner_id IN (SELECT id FROM approvals WHERE tool_name = 'plugin_stage' AND state = 'pending' AND run_id = ? AND (? = 1 OR (expires_at_ms > 0 AND expires_at_ms <= ?)))",
+            params: Some([sql_text(input.run_id.copy()), sql_int(input.force.copy()), sql_int(input.now_ms.copy())]),
+            query: Some(false),
+            limits: Some(sql_limits(128, 1048576)),
+        };
+        statements[statements.length] = {
+            sql: "UPDATE approvals SET state = 'expired', resolved_at_ms = ?, resolver = 'storage-expiry' WHERE state = 'pending' AND run_id = ? AND (? = 1 OR (expires_at_ms > 0 AND expires_at_ms <= ?))",
+            params: Some([sql_int(input.now_ms.copy()), sql_text(input.run_id.copy()), sql_int(input.force.copy()), sql_int(input.now_ms.copy())]),
+            query: Some(false),
+            limits: Some(sql_limits(128, 1048576)),
+        };
+    }
+    let results: array<SqliteTransactionResult> = sqlite::transaction(&db_id, statements);
+    let expected: int = if has_run => { 4 } else => { 2 };
+    let mut committed: bool = results.length == expected;
+    let mut global_affected: int = 0;
+    let mut run_affected: int = 0;
+    if committed {
+        committed = approval_tx_ok(results[0].copy()) && approval_tx_ok(results[1].copy());
+        global_affected = approval_tx_rows(results[1].copy());
+        if has_run && committed {
+            committed = approval_tx_ok(results[2].copy()) && approval_tx_ok(results[3].copy());
+            run_affected = approval_tx_rows(results[3].copy());
+        }
+    }
+    let affected: int = if has_run => { run_affected } else => { global_affected };
+    let mut result: map = { ok: false, code: "approval_expire_failed", message: "approval expiry transaction did not commit every statement", result: { rows_affected: 0, last_insert_rowid: 0 } };
+    if committed {
+        result = { ok: true, code: "ok", message: "", result: { rows_affected: affected, last_insert_rowid: 0 } };
     }
     result
 }

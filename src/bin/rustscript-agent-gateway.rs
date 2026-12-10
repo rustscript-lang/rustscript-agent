@@ -255,6 +255,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state
     };
     let state = bind_host_plugin_control(state).map_err(std::io::Error::other)?;
+    // Plugin self-evolution tools are off by default; the trusted host opts
+    // in explicitly with RUSTSCRIPT_AGENT_PLUGIN_EVOLUTION=1.
+    if std::env::var_os("RUSTSCRIPT_AGENT_PLUGIN_EVOLUTION").is_some_and(|value| value == "1") {
+        state
+            .service()
+            .install_plugin_evolution()
+            .map_err(std::io::Error::other)?;
+    }
 
     // The process-wide Ctrl-C handler is registered before the listener
     // binds and before the ready line is published; the same future is then

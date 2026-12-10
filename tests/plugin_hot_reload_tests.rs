@@ -607,8 +607,17 @@ fn stateful_rollback_advances_generation_and_keeps_referenced_state_root() {
             .as_str(),
         written.payload.as_str()
     );
+    // The replaced graph is still named by the generation-2 history row and
+    // as the previous graph of the rollback row, so collection keeps it.
     let collected = store.collect_unreferenced().expect("collect");
-    assert_eq!(collected, vec![after.graph_id.clone()]);
+    assert_eq!(collected, Vec::<String>::new());
+    assert_eq!(
+        store
+            .load_lock(&after.graph_id)
+            .expect("history-referenced graph loads")
+            .lock,
+        after
+    );
     assert_eq!(
         store
             .load_lock(&before.graph_id)
