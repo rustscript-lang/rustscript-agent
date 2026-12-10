@@ -2251,7 +2251,7 @@ async fn guard468_close_round(
             }
             match close {
                 Guard468FinalClose::Requested => {
-                    original.request(crate::CancellationReason::Requested)
+                    original.request(crate::CancellationReason::Requested);
                 }
                 Guard468FinalClose::Elapsed => std::thread::sleep(
                     original.remaining_deadline().unwrap_or_default()
@@ -3249,7 +3249,7 @@ async fn guard471_native_managed_round(close: Guard468FinalClose) -> Guard471Nat
             close_query_out.store(2, std::sync::atomic::Ordering::SeqCst);
             match close {
                 Guard468FinalClose::Requested => {
-                    original.request(crate::CancellationReason::Requested)
+                    original.request(crate::CancellationReason::Requested);
                 }
                 Guard468FinalClose::Elapsed => std::thread::sleep(
                     original.remaining_deadline().unwrap_or_default()

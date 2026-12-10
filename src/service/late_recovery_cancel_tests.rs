@@ -730,6 +730,47 @@ async fn already_stopped_original_wins_over_elapsed_deadline() {
     drop(fixture.state);
 }
 
+/// The restored stop must publish its label together with the recorded
+/// request. `restore_handle_from_frozen_context` records the original
+/// `Requested` reason before the handle exists, so the label must be part of
+/// the handle's initial state: a reader that obtains the published handle
+/// always sees `Some("requested")` and never depends on the caller fallback.
+///
+/// Pre-fix, the restore path requested the reason bare and left the slot
+/// empty; the later `request_user_stop` lost the first-reason race, so its
+/// `request_cancel_with_label` returned `false` and never wrote the label.
+#[tokio::test]
+async fn restored_stopping_handle_publishes_the_requested_label_with_the_request() {
+    let fixture = cold_extension_run("stopped-label").await;
+    assert_eq!(
+        fixture.service.stop(&fixture.run_id).as_deref(),
+        Some("stopping")
+    );
+    fixture.service.evict_run_handle(&fixture.run_id);
+    let restored = fixture
+        .service
+        .restore_handle_from_frozen_context(&fixture.run_id)
+        .expect("stopping restore must succeed")
+        .expect("stopping restore must publish a handle");
+    assert_eq!(
+        restored.cancel.settled_reason(),
+        Some(CancellationReason::Requested),
+        "the original stop is the recorded first reason"
+    );
+    assert_eq!(
+        *restored.cancel_reason.lock().expect("cancel reason lock"),
+        Some("requested"),
+        "the restored handle must carry the label of the recorded request, not leave the slot for a fallback"
+    );
+    assert_eq!(
+        handle_cancel_reason(&restored, "fallback-must-not-be-read"),
+        "requested",
+        "the settlement must read the recorded label instead of the caller fallback"
+    );
+    fixture.service.shutdown().await.expect("shutdown");
+    drop(fixture.state);
+}
+
 struct PublishGate {
     arrived: usize,
     release: bool,

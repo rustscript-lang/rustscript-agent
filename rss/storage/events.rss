@@ -296,6 +296,32 @@ struct StepCommitInput {
     ordinal: Option<int>
 }
 
+struct StepCommitPairInput {
+    run_id: string,
+    session_id: string,
+    event_id_a: string,
+    event_type_a: string,
+    payload_json_a: string,
+    event_id_b: string,
+    event_type_b: string,
+    payload_json_b: string,
+    now_ms: int,
+    max_events: int,
+    message_id: string,
+    role: string,
+    content_json: string,
+    name: string,
+    tool_call_id: string,
+    parent_message_id: string,
+    token_estimate: int,
+    metadata_json: string,
+    finish_reason: string,
+    failpoint: Option<string>,
+    seq_a: Option<int>,
+    seq_b: Option<int>,
+    ordinal: Option<int>
+}
+
 struct ReconcileEffectsInput {
     now_ms: int,
     max_rows: int
@@ -378,6 +404,109 @@ pub fn storage_step_commit(db_id: resource<sqlite.connection>, payload_json: str
                 result = { ok: true, code: "ok", message: "", result: sqlite::transaction(&db_id, statements) };
                 if failpoint == "after_commit_before_publish" {
                     result = { ok: false, code: "failpoint_after_commit_before_publish", message: "durable commit succeeded; live publish skipped", result: [] };
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Atomically persist one tool result pair: `tool.output`, the tool end event
+/// (`tool.completed` or `tool.failed`) and the canonical `tool_result`
+/// message in a single SQLite transaction. Both event sequences are allocated
+/// inside that transaction and returned so the caller can mirror durable
+/// ordering. Stable event id/message id retries append once.
+pub fn storage_step_commit_pair(db_id: resource<sqlite.connection>, payload_json: string) -> map {
+    let input: StepCommitPairInput = json::decode::<StepCommitPairInput>(payload_json);
+    let failpoint: string = match input.failpoint.copy() { Some(value) => value, None => "" };
+    let mut result = { ok: true, code: "ok", message: "", result: {} };
+    if input.payload_json_a.copy().length > 65536 || input.payload_json_b.copy().length > 65536 {
+        result = { ok: false, code: "payload_too_large", message: "result pair payload exceeds 65536 bytes", result: {} };
+    } else {
+        let params: array<SqliteValue> = [sql_text(input.run_id.copy())];
+        if !(sqlite::query(&db_id, existence::run_exists_sql(), params, sql_limits(1, 4096)).rows.length > 0) {
+            result = { ok: false, code: "run_not_found", message: "result pair commit targets an unknown run", result: {} };
+        } else {
+            let params: array<SqliteValue> = [sql_text(input.session_id.copy())];
+            if input.message_id.copy() != "" && !(sqlite::query(&db_id, existence::session_exists_sql(), params, sql_limits(1, 4096)).rows.length > 0) {
+                result = { ok: false, code: "session_not_found", message: "result pair commit targets an unknown session", result: {} };
+            } else {
+                let encoded: string = messages::storage_message_encode_content(input.content_json.copy());
+                let max_events: int = schema::max_events_limit(input.max_events.copy());
+                let reserved_seq_a: int = match input.seq_a { Some(value) => value, None => 0 };
+                let reserved_seq_b: int = match input.seq_b { Some(value) => value, None => 0 };
+                let reserved_ordinal: int = match input.ordinal { Some(value) => value, None => 0 };
+                let stmt_params_a: array<SqliteValue> = [sql_text(input.run_id.copy()), sql_int(reserved_seq_a.copy()), sql_int(reserved_seq_a.copy()), sql_text(input.run_id.copy()), sql_text(input.event_id_a.copy()), sql_text(input.event_type_a.copy()), sql_text(input.payload_json_a.copy()), sql_int(input.now_ms.copy()), sql_text(input.event_id_a.copy())];
+                let stmt_params_b: array<SqliteValue> = [sql_text(input.run_id.copy()), sql_int(reserved_seq_b.copy()), sql_int(reserved_seq_b.copy()), sql_text(input.run_id.copy()), sql_text(input.event_id_b.copy()), sql_text(input.event_type_b.copy()), sql_text(input.payload_json_b.copy()), sql_int(input.now_ms.copy()), sql_text(input.event_id_b.copy())];
+                let stmt_params_prune: array<SqliteValue> = [sql_text(input.run_id.copy()), sql_text(input.run_id.copy()), sql_int(max_events.copy()), sql_text(input.run_id.copy()), sql_int(max_events.copy())];
+                let stmt_params_retention: array<SqliteValue> = [sql_text(input.run_id.copy()), sql_text(input.run_id.copy()), sql_text(input.run_id.copy()), sql_int(input.now_ms.copy())];
+                let stmt_params_message: array<SqliteValue> = [sql_text(input.message_id.copy()), sql_text(input.session_id.copy()), sql_int(reserved_ordinal.copy()), sql_int(reserved_ordinal.copy()), sql_text(input.session_id.copy()), sql_text(input.role.copy()), sql_text(encoded), sql_text(input.name.copy()), sql_text(input.tool_call_id.copy()), sql_text(input.parent_message_id.copy()), sql_int(input.token_estimate.copy()), sql_text(input.metadata_json.copy()), sql_text(input.run_id.copy()), sql_text(input.finish_reason.copy()), sql_int(input.now_ms.copy()), sql_text(input.message_id.copy())];
+                let stmt_params_session: array<SqliteValue> = [sql_text(input.session_id.copy()), sql_int(input.now_ms.copy()), sql_text(input.session_id.copy()), sql_text(input.message_id.copy())];
+                let stmt_params_run: array<SqliteValue> = [sql_int(input.now_ms.copy()), sql_text(input.run_id.copy())];
+                let stmt_params_failpoint: array<SqliteValue> = [sql_text(failpoint), sql_text(input.message_id.copy())];
+                let stmt_params_seqs: array<SqliteValue> = [sql_text(input.event_id_a.copy()), sql_text(input.event_id_b.copy())];
+                let statements: array<SqliteStatement> = [
+                    {
+                        sql: "INSERT INTO run_events (run_id, seq, event_id, event_type, payload_json, created_at_ms) SELECT ?, CASE WHEN ? > 0 THEN ? ELSE COALESCE((SELECT MAX(events.seq) FROM run_events events WHERE events.run_id = ?), 0) + 1 END, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM run_events existing WHERE existing.event_id = ?)",
+                        params: Some(stmt_params_a),
+                        query: Some(false),
+                        limits: Some(sql_limits(1000, 4194304))
+                        },
+                    {
+                        sql: "INSERT INTO run_events (run_id, seq, event_id, event_type, payload_json, created_at_ms) SELECT ?, CASE WHEN ? > 0 THEN ? ELSE COALESCE((SELECT MAX(events.seq) FROM run_events events WHERE events.run_id = ?), 0) + 1 END, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM run_events existing WHERE existing.event_id = ?)",
+                        params: Some(stmt_params_b),
+                        query: Some(false),
+                        limits: Some(sql_limits(1000, 4194304))
+                        },
+                    {
+                        sql: "DELETE FROM run_events WHERE rowid IN (SELECT rowid FROM run_events WHERE run_id = ? ORDER BY seq ASC LIMIT CASE WHEN (SELECT COUNT(*) FROM run_events WHERE run_id = ?) > ? THEN (SELECT COUNT(*) FROM run_events WHERE run_id = ?) - ? ELSE 0 END)",
+                        params: Some(stmt_params_prune),
+                        query: Some(false),
+                        limits: Some(sql_limits(1000, 4194304))
+                        },
+                    {
+                        sql: "INSERT INTO run_retention (run_id, first_seq, high_water_seq, updated_at_ms) SELECT ?, COALESCE((SELECT MIN(seq) FROM run_events WHERE run_id = ?), 0), COALESCE((SELECT MAX(seq) FROM run_events WHERE run_id = ?), 0), ? ON CONFLICT (run_id) DO UPDATE SET first_seq = excluded.first_seq, high_water_seq = MAX(run_retention.high_water_seq, excluded.high_water_seq), updated_at_ms = excluded.updated_at_ms",
+                        params: Some(stmt_params_retention),
+                        query: Some(false),
+                        limits: Some(sql_limits(1000, 4194304))
+                        },
+                    {
+                        sql: "INSERT OR IGNORE INTO messages (id, session_id, ordinal, role, content_json, name, tool_call_id, parent_message_id, token_estimate, metadata_json, run_id, finish_reason, created_at_ms) SELECT ?, ?, CASE WHEN ? > 0 THEN ? ELSE COALESCE((SELECT MAX(ordinal) FROM messages WHERE session_id = ?), 0) + 1 END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ? != ''",
+                        params: Some(stmt_params_message),
+                        query: Some(false),
+                        limits: Some(sql_limits(1000, 4194304))
+                        },
+                    {
+                        sql: "UPDATE sessions SET last_message_seq = COALESCE((SELECT MAX(ordinal) FROM messages WHERE session_id = ?), 0), updated_at_ms = ? WHERE id = ? AND ? != ''",
+                        params: Some(stmt_params_session),
+                        query: Some(false),
+                        limits: Some(sql_limits(1000, 4194304))
+                        },
+                    {
+                        sql: "UPDATE runs SET updated_at_ms = ? WHERE id = ?",
+                        params: Some(stmt_params_run),
+                        query: Some(false),
+                        limits: Some(sql_limits(1000, 4194304))
+                        },
+                    {
+                        sql: "UPDATE messages SET compacted = 2 WHERE ? = 'after_partial_write' AND id = ?",
+                        params: Some(stmt_params_failpoint),
+                        query: Some(false),
+                        limits: Some(sql_limits(1000, 4194304))
+                        },
+                    {
+                        sql: "SELECT (SELECT seq FROM run_events WHERE event_id = ?) AS seq_a, (SELECT seq FROM run_events WHERE event_id = ?) AS seq_b",
+                        params: Some(stmt_params_seqs),
+                        query: Some(true),
+                        limits: Some(sql_limits(1, 4096))
+                        }
+                ];
+                let transaction: array<SqliteTransactionResult> = sqlite::transaction(&db_id, statements);
+                let seq_a: int = plugins::storage_pin_int(transaction[transaction.length - 1].copy(), 0);
+                let seq_b: int = plugins::storage_pin_int(transaction[transaction.length - 1].copy(), 1);
+                result = { ok: true, code: "ok", message: "", result: { results: transaction, seq_a: seq_a, seq_b: seq_b } };
+                if failpoint == "after_commit_before_publish" {
+                    result = { ok: false, code: "failpoint_after_commit_before_publish", message: "durable commit succeeded; live publish skipped", result: {} };
                 }
             }
         }

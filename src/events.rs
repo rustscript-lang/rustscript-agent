@@ -149,6 +149,32 @@ pub trait DurableEventCommitter: Send + Sync {
         Ok(None)
     }
 
+    /// Persist a tool result pair: `tool.output` followed by the tool end event
+    /// (`tool.completed`/`tool.failed`), plus one canonical `tool_result`
+    /// message. The default is sequential `commit_step` + `commit_step` and is
+    /// explicitly NOT atomic; it exists only so in-memory/test committers keep
+    /// working. Only the production `ServiceEventCommitter` override plus
+    /// `step.commit_pair` writes both events and the message in one
+    /// transaction.
+    fn commit_result_pair(
+        &self,
+        event_type: &str,
+        data: Value,
+        result: &crate::tool_result::ToolResult,
+    ) -> Result<(), EventCommitError> {
+        self.commit_step("tool.output", data.clone(), Some(result))?;
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        self.commit_prepublish_for_test();
+        self.commit_step(event_type, data, Some(result))
+    }
+
+    /// Test-only observation immediately before a successful tool result is
+    /// arbitrated for publication. Default is a no-op; only the production
+    /// committer exposes the injected observer, and it runs outside every
+    /// coordination lock so the observer may accept a cancellation.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    fn commit_prepublish_for_test(&self) {}
+
     /// Persist exactly two typed events atomically. The default is sequential
     /// `commit` + `commit` and is explicitly NOT atomic; it exists only so
     /// in-memory/test committers keep working. Only the production

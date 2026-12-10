@@ -937,18 +937,62 @@ impl RunCancellation {
         self.inner.epoch_advanced.load(Ordering::SeqCst)
     }
 
-    pub fn request(&self, reason: CancellationReason) {
+    /// Records the first terminal cancellation reason. The first reason wins
+    /// permanently: a later request never rewrites an already recorded reason,
+    /// so the call settlement and the run terminal always read the same
+    /// decision. An absolute deadline that already elapsed is frozen into the
+    /// record first, under this same mutex, so a stop, disconnect or halt that
+    /// arrives afterwards loses and returns `false`. Returns `true` only when
+    /// this call itself became the first recorded reason.
+    pub fn request(&self, reason: CancellationReason) -> bool {
         let mut requested = self.inner.requested.lock().expect("requested lock");
-        if requested.is_none() {
-            *requested = Some(reason);
+        if requested.is_none() && self.deadline_passed() {
+            *requested = Some(CancellationReason::Deadline);
         }
+        let recorded = if requested.is_none() {
+            *requested = Some(reason);
+            true
+        } else {
+            false
+        };
         drop(requested);
         self.inner.token.cancel();
         self.inner.cancel_watch.send_replace(true);
+        recorded
     }
 
+    /// The recorded first typed cancellation reason, if any. A frozen deadline
+    /// reason becomes part of the record through [`Self::settled_reason`].
     pub fn requested(&self) -> Option<CancellationReason> {
         *self.inner.requested.lock().expect("requested lock")
+    }
+
+    /// The winning cancellation fact for this run, frozen exactly once.
+    ///
+    /// The read takes the same mutex as [`Self::request`]. If no reason was
+    /// recorded yet and the absolute deadline already elapsed, this read
+    /// records `Deadline` before returning it; every later read — the result
+    /// publication gate, the call settlement, the run terminal and the
+    /// extension boundary — sees that same record and never re-evaluates the
+    /// clock. A stop that arrives after the freeze therefore cannot rewrite
+    /// the reason, and a stop that won before the freeze stays `Requested`.
+    pub fn settled_reason(&self) -> Option<CancellationReason> {
+        let (reason, frozen) = {
+            let mut requested = self.inner.requested.lock().expect("requested lock");
+            match *requested {
+                Some(reason) => (Some(reason), false),
+                None if self.deadline_passed() => {
+                    *requested = Some(CancellationReason::Deadline);
+                    (Some(CancellationReason::Deadline), true)
+                }
+                None => (None, false),
+            }
+        };
+        if frozen {
+            self.inner.token.cancel();
+            self.inner.cancel_watch.send_replace(true);
+        }
+        reason
     }
 
     /// Resolves as soon as this run's cancellation is requested. Native async
@@ -985,6 +1029,14 @@ impl RunCancellation {
 
     pub fn deadline_instant(&self) -> Option<Instant> {
         *self.inner.deadline.lock().expect("deadline lock")
+    }
+
+    /// Test-only seam: move this run's absolute deadline without re-arming the
+    /// watcher. Used to place a run past its deadline at an exact interleaving
+    /// point; production deadlines are fixed at construction and never move.
+    #[cfg(test)]
+    pub(crate) fn set_deadline_for_test(&self, deadline: Instant) {
+        *self.inner.deadline.lock().expect("deadline lock") = Some(deadline);
     }
 
     #[cfg(test)]
@@ -2017,7 +2069,7 @@ impl AgentRunner {
 /// Pure compiler-lowered conversions. They are not recorded as host imports,
 /// but the capability profile still checks them. Effect builtins stay denied
 /// unless the captured program imported them.
-const PINNED_PURE_BUILTINS: &[&str] = &[
+pub(crate) const PINNED_PURE_BUILTINS: &[&str] = &[
     "json::encode",
     "json::decode",
     "bytes::to_utf8",
@@ -2080,61 +2132,27 @@ pub(crate) fn eval_captured_pure_export_with_input(
     }
 }
 
-/// Invoke one captured pure extension. Only `json::` and `bytes::` builtins
-/// are bound; any other import is refused. The caller supplies the context.
+/// Invoke one captured pure extension on the Agent execution boundary.
+///
+/// The pinned identity, the captured entry and the pure-import refusal stay
+/// here; the VM, its pure registry, the result conversion and the exit/quota
+/// accounting run inside [`super::extension_exec`]'s worker. The worker never
+/// receives the run's live cancellation token.
 pub(crate) fn invoke_pure_extension_program(
-    program: Arc<rustscript_vm::Program>,
-    entry: &str,
-    input: serde_json::Value,
-    cancellation: Option<&RunCancellation>,
-) -> std::result::Result<Value, String> {
-    if program
+    job: super::extension_exec::ExtensionJob,
+    cancellation: &RunCancellation,
+) -> super::extension_exec::ExtensionExecution {
+    if job
+        .program
         .imports
         .iter()
         .any(|import| !crate::plugins::extension::import_is_pure(&import.name))
     {
-        return Err("pure extension import denied".into());
+        return super::extension_exec::ExtensionExecution::Failed(
+            "pure extension import denied".to_string(),
+        );
     }
-    if let Some(cancellation) = cancellation
-        && (cancellation.requested().is_some() || cancellation.deadline_passed())
-    {
-        return Err("pure extension cancelled before execution".into());
-    }
-    let mut registry = HostFunctionRegistry::empty();
-    registry.set_capability_profile(CapabilityProfile::deny_all());
-    for name in PINNED_PURE_BUILTINS {
-        registry
-            .allow_builtin(name)
-            .map_err(|error| error.to_string())?;
-    }
-    let mut vm = Vm::try_new(program.as_ref().clone()).map_err(|error| error.to_string())?;
-    registry
-        .bind_vm_cached(&mut vm)
-        .map_err(|error| error.to_string())?;
-    vm.set_fuel(10_000_000);
-    if let Some(cancellation) = cancellation
-        && (cancellation.requested().is_some() || cancellation.deadline_passed())
-    {
-        return Err("pure extension cancelled before execution".into());
-    }
-    if !matches!(vm.run(), Ok(VmStatus::Halted)) {
-        return Err("pure extension root did not halt".into());
-    }
-    let callable = vm
-        .resolve_exported_callable(entry)
-        .map_err(|error| error.to_string())?;
-    let mut invocation = vm
-        .start_invocation(callable, vec![json_to_vm_value(&input)])
-        .map_err(|error| error.to_string())?;
-    let mut cx = Context::from_waker(Waker::noop());
-    match invocation
-        .poll_next_with_context(&mut cx)
-        .map_err(|error| error.to_string())?
-    {
-        InvocationPoll::Ready(Some(Ok(InvocationItem::Complete(value)))) => Ok(value),
-        InvocationPoll::Ready(Some(Err(_))) => Err("pure extension invocation failed".into()),
-        _ => Err("pure extension invocation did not complete".into()),
-    }
+    super::extension_exec::execute(job, cancellation)
 }
 
 /// Prepare immutable tool adapters against the original compile catalog.

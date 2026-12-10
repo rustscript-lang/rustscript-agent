@@ -549,7 +549,9 @@ fn mutation_lock_case(save: bool, invalidation: &str) {
         "must wait for held lock"
     );
     match invalidation {
-        "cancel" => cancellation.request(rustscript_agent::CancellationReason::Requested),
+        "cancel" => {
+            cancellation.request(rustscript_agent::CancellationReason::Requested);
+        }
         "revoke" => host.revoke(),
         "deadline" | "active" => {}
         _ => panic!("invalid test mode"),

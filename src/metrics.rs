@@ -184,7 +184,9 @@ impl StorageOp {
             "session.touch" => Self::SessionTouch,
             "session.delete" => Self::SessionDelete,
             "message.append" => Self::MessageAppend,
-            "event.append" | "step.commit" | "event.append_pair" => Self::EventAppend,
+            "event.append" | "step.commit" | "step.commit_pair" | "event.append_pair" => {
+                Self::EventAppend
+            }
             "run.terminal" | "run.terminal_published" => Self::RunTerminal,
             "run.transition" => Self::RunTransition,
             "run.get" => Self::RunGet,

@@ -4603,6 +4603,27 @@ impl GatewayPersistence {
         self.command_data("event.append_pair", &payload)
     }
 
+    /// Atomic two-event + one-message commit for one tool result pair
+    /// (`tool.output` then the tool end event plus the durable `tool_result`
+    /// message). One SQLite transaction; the returned map carries both
+    /// allocated event sequences under `seq_a`/`seq_b`. Failpoint passthrough
+    /// mirrors [`Self::step_commit`].
+    pub fn step_commit_pair(&self, payload: &Value) -> Result<Value, StorageError> {
+        let mut payload = payload.clone();
+        if self
+            .fail_after_partial_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            payload["failpoint"] = json!("after_partial_write");
+        } else if self
+            .fail_after_commit_before_publish
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            payload["failpoint"] = json!("after_commit_before_publish");
+        }
+        self.command_data("step.commit_pair", &payload)
+    }
+
     /// Reconcile requested/started tool effects that lack durable output.
     pub fn reconcile_effects(&self, payload: &Value) -> Result<Value, StorageError> {
         self.command_data("recovery.reconcile_effects", payload)

@@ -16,6 +16,9 @@ use rustscript_vm::{
 };
 
 use super::cancellation::CancellationReason;
+use super::extension_exec::{
+    ExtensionExecution, ExtensionJob, ExtensionSettleReason, settle_reason,
+};
 use serde_json::{Value as JsonValue, json};
 
 use super::rss_runner::RunCancellation;
@@ -3487,30 +3490,48 @@ impl AgentHostState {
         } else {
             None
         };
-        let value = match super::rss_runner::invoke_pure_extension_program(
-            Arc::clone(&extension.program),
-            &extension.entry,
+        let job = ExtensionJob {
+            program: Arc::clone(&extension.program),
+            entry: extension.entry.clone(),
             input,
-            Some(&self.cancellation),
-        ) {
-            Ok(value) => {
-                let mut value = crate::domain::vm_value_to_json(&value);
-                if value.get("ok").is_none()
-                    && let Some(object) = value.as_object_mut()
-                {
-                    object.insert("ok".to_string(), JsonValue::Bool(true));
-                    object
-                        .entry("content".to_string())
-                        .or_insert(JsonValue::String(String::new()));
-                }
-                value
+            // The sealed registry identity names the deployment pin this call
+            // belongs to; the worker quota bucket is per deployment.
+            deployment: registry_identity.to_string(),
+            deadline: self.cancellation.deadline_instant(),
+            // The one frozen run decision, not a raw request sample: a stop or
+            // an elapsed deadline recorded before this call is carried into
+            // the worker boundary as the caller's recorded value.
+            stop: self.cancellation.settled_reason(),
+            job_id: format!("{run_id}-{call_id}"),
+        };
+        let value = match super::rss_runner::invoke_pure_extension_program(job, &self.cancellation)
+        {
+            ExtensionExecution::Completed(value) => value,
+            ExtensionExecution::Failed(error) => {
+                return self.settle_pure_extension_failure(
+                    execution.as_ref(),
+                    call_id,
+                    "pinned_tool_failed",
+                    &error,
+                );
             }
-            Err(error) => {
-                return self.settle_pure_extension_failure(execution.as_ref(), call_id, &error);
+            ExtensionExecution::Settled(reason) => {
+                return self.settle_closed_pure_extension(execution.as_ref(), call_id, reason);
+            }
+            ExtensionExecution::Rejected(code) => {
+                return self.settle_pure_extension_failure(
+                    execution.as_ref(),
+                    call_id,
+                    code,
+                    "extension worker quota or spawn was refused; built-in tools remain available",
+                );
             }
         };
         if self.original_permit_closed() {
-            return self.settle_closed_pure_extension(execution.as_ref(), call_id);
+            let reason = self
+                .closed_reason()
+                .unwrap_or(ExtensionSettleReason::Canceled);
+            return self.settle_closed_pure_extension(execution.as_ref(), call_id, reason);
         }
         if let (Some(prepared), Some(lifecycle), Some(owner)) = (
             execution.as_ref(),
@@ -3529,7 +3550,10 @@ impl AgentHostState {
                     .and_then(JsonValue::as_str)
                     .unwrap_or("");
                 if code == "cancelled" || code == "deadline_elapsed" || code == "interrupted" {
-                    return self.settle_closed_pure_extension(execution.as_ref(), call_id);
+                    let reason = self
+                        .closed_reason()
+                        .unwrap_or(ExtensionSettleReason::Canceled);
+                    return self.settle_closed_pure_extension(execution.as_ref(), call_id, reason);
                 }
                 return pinned_outcome(
                     false,
@@ -3548,22 +3572,28 @@ impl AgentHostState {
         self.cancellation.requested().is_some() || self.cancellation.deadline_passed()
     }
 
+    /// The first typed settlement reason from the run's one frozen record.
+    fn closed_reason(&self) -> Option<ExtensionSettleReason> {
+        settle_reason(self.cancellation.settled_reason())
+    }
+
     fn settle_pure_extension_failure(
         &self,
         execution: Option<&JsonValue>,
         call_id: &str,
+        code: &str,
         error: &str,
     ) -> JsonValue {
-        let failure = serde_json::to_value(crate::ToolResult::failure("pinned_tool_failed", error))
-            .unwrap_or_else(|_| {
+        let failure =
+            serde_json::to_value(crate::ToolResult::failure(code, error)).unwrap_or_else(|_| {
                 json!({
                     "ok": false,
                     "content": "",
-                    "error": {"code": "pinned_tool_failed", "message": error}
+                    "error": {"code": code, "message": error}
                 })
             });
-        if self.original_permit_closed() {
-            return self.settle_closed_pure_extension(execution, call_id);
+        if let Some(reason) = self.closed_reason() {
+            return self.settle_closed_pure_extension(execution, call_id, reason);
         }
         let (Some(prepared), Some(lifecycle), Some(owner)) = (
             execution,
@@ -3590,7 +3620,14 @@ impl AgentHostState {
             .and_then(JsonValue::as_str)
             .unwrap_or("");
         if code == "cancelled" || code == "deadline_elapsed" || code == "interrupted" {
-            return self.settle_closed_pure_extension(execution, call_id);
+            if let Some(reason) = self.closed_reason() {
+                return self.settle_closed_pure_extension(execution, call_id, reason);
+            }
+            return self.settle_closed_pure_extension(
+                execution,
+                call_id,
+                ExtensionSettleReason::Canceled,
+            );
         }
         if let Ok(settlement) =
             lifecycle.settle_call_terminal(call_id, CallTerminalRequest::Synthetic(&failure))
@@ -3609,10 +3646,14 @@ impl AgentHostState {
         )
     }
 
+    /// Settles one closed call with the caller-supplied typed reason. The
+    /// reason is decided once by the leader (the worker boundary or the run
+    /// gate) and is never re-derived from a later clock read.
     fn settle_closed_pure_extension(
         &self,
         _execution: Option<&JsonValue>,
         call_id: &str,
+        reason: ExtensionSettleReason,
     ) -> JsonValue {
         let Some(lifecycle) = self.lifecycle.as_ref() else {
             return pinned_outcome(
@@ -3632,12 +3673,11 @@ impl AgentHostState {
             "deadline_elapsed",
             "tool call deadline elapsed"
         ));
-        let request = if self.cancellation.requested().is_some() {
-            CallTerminalRequest::Synthetic(&cancelled)
-        } else if self.cancellation.deadline_passed() {
-            CallTerminalRequest::Synthetic(&deadline)
-        } else {
-            CallTerminalRequest::Derived
+        let request = match reason {
+            ExtensionSettleReason::Deadline => CallTerminalRequest::Synthetic(&deadline),
+            ExtensionSettleReason::Requested | ExtensionSettleReason::Canceled => {
+                CallTerminalRequest::Synthetic(&cancelled)
+            }
         };
         if let Ok(settlement) = lifecycle.settle_call_terminal(call_id, request)
             && let Some(receipt) = settlement.result.as_ref()

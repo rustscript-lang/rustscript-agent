@@ -8,8 +8,8 @@ use http_body_util::{BodyExt, Full};
 use rustscript_agent::build_agent_gateway_app;
 use rustscript_agent::plugins::InstallAuthorization;
 use rustscript_agent::{
-    AdmitRunRequest, AgentGatewayConfig, AgentGatewayState, AgentProviderHost, RunCancellation,
-    ScriptedProvider,
+    AdmitRunRequest, AgentGatewayConfig, AgentGatewayState, AgentProviderHost, CancellationReason,
+    EXTENSION_SETTLE_WAIT_BOUND, RunCancellation, ScriptedProvider,
 };
 use serde_json::{Value, json};
 use std::io::BufRead;
@@ -129,10 +129,26 @@ struct GatedState {
     released: bool,
     close_after: bool,
     closed: bool,
+    /// When true the blocked provider returns immediately once the run's
+    /// cancellation records or its absolute deadline passes. When false it
+    /// ignores cancellation and stays blocked until released, which keeps a
+    /// worker alive through the service's cancellation grace.
+    cancel_aware: bool,
 }
 
 impl GatedProvider {
     fn new() -> Self {
+        Self::with_cancel_awareness(true)
+    }
+
+    /// A gate that ignores run cancellation/expiry and only answers an
+    /// explicit release. Used to hold a worker through the cancellation grace
+    /// so a stop can be injected deterministically after a recorded deadline.
+    fn new_ignoring_cancellation() -> Self {
+        Self::with_cancel_awareness(false)
+    }
+
+    fn with_cancel_awareness(cancel_aware: bool) -> Self {
         Self {
             state: Mutex::new(GatedState {
                 requests: Vec::new(),
@@ -140,6 +156,7 @@ impl GatedProvider {
                 released: false,
                 close_after: false,
                 closed: false,
+                cancel_aware,
             }),
             gate: Condvar::new(),
         }
@@ -204,7 +221,9 @@ impl AgentProviderHost for GatedProvider {
                 });
             }
             while state.pending.is_none() {
-                if cancellation.requested().is_some() || cancellation.deadline_passed() {
+                if state.cancel_aware
+                    && (cancellation.requested().is_some() || cancellation.deadline_passed())
+                {
                     return json!({
                         "ok": false,
                         "response": {},
@@ -512,27 +531,33 @@ fn observe_run_terminal(
 
 /// One observation tick bounded by the admitted deadline.
 ///
-/// Ordering is the point: the admission deadline is checked *before* the
-/// terminal predicate, so a tick at or past `deadline` is an observation
-/// timeout even when the store already holds a qualifying `run.completed`.
-/// Only a tick strictly inside the window may read and accept a terminal, and
-/// the loop checks the deadline before reading events at all.
+/// Ordering and re-sampling are the point: the admission deadline is checked
+/// *before* the terminal predicate, and twice per tick. `now_before_read` is
+/// sampled by the loop before it reads events; `now_after_read` is sampled
+/// again once the event and progress reads have returned. A read or wait that
+/// crosses the window turns the tick into an observation timeout even when the
+/// pre-read sample was still inside it, so the observer never accepts a
+/// terminal merely because it was timely on an earlier sample. Only a tick
+/// whose two samples are both strictly inside the window may accept a
+/// terminal, and the loop still checks the deadline before reading events at
+/// all.
 ///
 /// Stored terminals also carry `timestamp`, the epoch-millisecond commit
 /// instant produced by `domain::timestamp()` (the same clock and unit as the
 /// admitted `deadline_at_ms`, see `GatewayEvent::timestamp` in
 /// `src/gateway/store.rs`), so a terminal committed after admission is rejected
-/// even if the loop happened to read it before its next deadline check. A
-/// fixture that omits the stored commit time cannot prove admissibility and is
-/// rejected rather than assumed timely.
+/// even if the loop happened to read it inside the window. A fixture that omits
+/// the stored commit time cannot prove admissibility and is rejected rather
+/// than assumed timely.
 fn observe_terminal_within_deadline(
     events: &[Value],
     progress: ProviderProgress,
-    now: tokio::time::Instant,
+    now_before_read: tokio::time::Instant,
+    now_after_read: tokio::time::Instant,
     deadline: tokio::time::Instant,
     deadline_at_ms: u64,
 ) -> Option<ObservedRunTerminal> {
-    if now >= deadline {
+    if now_before_read >= deadline || now_after_read >= deadline {
         return None;
     }
     let terminal = observe_run_terminal(events, progress)?;
@@ -665,7 +690,14 @@ fn run_observer_rejects_stored_completion_once_admission_deadline_passed() {
     let events = completed_run_events(deadline_at_ms - 1);
     let deadline = tokio::time::Instant::now();
     assert_eq!(
-        observe_terminal_within_deadline(&events, progress, deadline, deadline, deadline_at_ms),
+        observe_terminal_within_deadline(
+            &events,
+            progress,
+            deadline,
+            deadline,
+            deadline,
+            deadline_at_ms
+        ),
         None,
         "a window whose remaining time is now must fail as an observation timeout even when a qualifying run.completed is already stored"
     );
@@ -673,6 +705,7 @@ fn run_observer_rejects_stored_completion_once_admission_deadline_passed() {
         observe_terminal_within_deadline(
             &events,
             progress,
+            deadline + Duration::from_secs(5),
             deadline + Duration::from_secs(5),
             deadline,
             deadline_at_ms
@@ -693,13 +726,20 @@ fn run_observer_rejects_stored_terminal_committed_after_admission() {
     let deadline = now + Duration::from_secs(10);
     let late = completed_run_events(deadline_at_ms + 1);
     assert_eq!(
-        observe_terminal_within_deadline(&late, progress, now, deadline, deadline_at_ms),
+        observe_terminal_within_deadline(&late, progress, now, now, deadline, deadline_at_ms),
         None,
         "a run.completed committed after the admitted deadline is not an admissible success"
     );
     let on_boundary = completed_run_events(deadline_at_ms);
     assert_eq!(
-        observe_terminal_within_deadline(&on_boundary, progress, now, deadline, deadline_at_ms),
+        observe_terminal_within_deadline(
+            &on_boundary,
+            progress,
+            now,
+            now,
+            deadline,
+            deadline_at_ms
+        ),
         Some(ObservedRunTerminal::Completed),
         "a terminal committed exactly at the deadline still satisfies timestamp <= deadline_at_ms"
     );
@@ -708,7 +748,7 @@ fn run_observer_rejects_stored_terminal_committed_after_admission() {
         event.as_object_mut().unwrap().remove("timestamp");
     }
     assert_eq!(
-        observe_terminal_within_deadline(&unstamped, progress, now, deadline, deadline_at_ms),
+        observe_terminal_within_deadline(&unstamped, progress, now, now, deadline, deadline_at_ms),
         None,
         "without a stored commit instant the observer cannot prove admissibility"
     );
@@ -725,7 +765,7 @@ fn run_observer_accepts_completion_before_admission_deadline() {
     let deadline = now + Duration::from_secs(10);
     let events = completed_run_events(deadline_at_ms - 60_000);
     assert_eq!(
-        observe_terminal_within_deadline(&events, progress, now, deadline, deadline_at_ms),
+        observe_terminal_within_deadline(&events, progress, now, now, deadline, deadline_at_ms),
         Some(ObservedRunTerminal::Completed),
         "a terminal committed before the deadline inside the observation window must still be accepted"
     );
@@ -734,9 +774,52 @@ fn run_observer_accepts_completion_before_admission_deadline() {
         returned: 3,
     };
     assert_eq!(
-        observe_terminal_within_deadline(&events, insufficient, now, deadline, deadline_at_ms),
+        observe_terminal_within_deadline(&events, insufficient, now, now, deadline, deadline_at_ms),
         None,
         "the deadline bound must not relax the fourth-response success predicate"
+    );
+}
+
+/// A tick that sampled only *before* the read is not enough: the read itself
+/// can cross the window. The post-read sample is the one that authorizes
+/// acceptance, so a terminal that was timely on the pre-read sample but is
+/// observed after the deadline must still be rejected as an observation
+/// timeout. The control keeps the both-samples-inside tick accepting.
+#[test]
+fn run_observer_rejects_terminal_when_read_crosses_admission_deadline() {
+    let progress = ProviderProgress {
+        entered: 4,
+        returned: 4,
+    };
+    let deadline_at_ms = 5_000_000;
+    let window_end = tokio::time::Instant::now();
+    let before_read = window_end - Duration::from_secs(1);
+    let after_read = window_end + Duration::from_secs(1);
+    // The terminal itself is admissible: it was committed inside admission.
+    let events = completed_run_events(deadline_at_ms - 60_000);
+    assert_eq!(
+        observe_terminal_within_deadline(
+            &events,
+            progress,
+            before_read,
+            after_read,
+            window_end,
+            deadline_at_ms
+        ),
+        None,
+        "a tick whose post-read sample is past the deadline must time out even though its pre-read sample was inside the window and the stored terminal committed before admission"
+    );
+    assert_eq!(
+        observe_terminal_within_deadline(
+            &events,
+            progress,
+            before_read,
+            before_read,
+            window_end,
+            deadline_at_ms
+        ),
+        Some(ObservedRunTerminal::Completed),
+        "a tick whose pre-read and post-read samples are both inside the window still accepts a timely run.completed"
     );
 }
 
@@ -895,10 +978,15 @@ async fn active_graph_pins_registry_and_callable_together() {
         }
         let events = service.run_events(&run_id);
         let progress = *provider_progress.borrow_and_update();
+        // Re-sample after the reads: the store read and the progress snapshot
+        // can themselves cross the admission deadline, so the pre-read sample
+        // must not be the one that authorizes acceptance.
+        let now_after_read = tokio::time::Instant::now();
         if let Some(terminal) = observe_terminal_within_deadline(
             &events,
             progress,
             now,
+            now_after_read,
             observation_deadline,
             deadline_at_ms,
         ) {
@@ -2409,3 +2497,1158 @@ async fn pure_extension_vm_failure_replays_the_same_durable_result() {
 }
 
 include!("cases/plugin_self_evolution_closure.inc.rs");
+
+// ---------------------------------------------------------------------------
+// M2b: cancellation and deadline at the Agent execution boundary.
+// ---------------------------------------------------------------------------
+
+/// Pure program that burns its full 10_000_000 fuel budget doing allocation
+/// work. Roughly 4.6 s on the reference machine, so an elapsed absolute
+/// deadline lands while the worker is still inside the root. The tests never
+/// assert a duration for this program itself.
+fn slow_extension_source() -> &'static str {
+    r#"pub fn run(context: map) -> map {
+    let mut total: int = 0;
+    let mut index: int = 0;
+    while index < 1000000000 {
+        let mut text: string = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut inner: int = 0;
+        while inner < 80 {
+            text = text + "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+            total = total + text.length;
+            inner = inner + 1;
+        }
+        index = index + 1;
+    }
+    {
+        data: {
+            length: total
+        }
+    }
+}
+"#
+}
+
+/// A generous, machine-proportional wall-clock ceiling for a measured phase.
+///
+/// The coded `EXTENSION_SETTLE_WAIT_BOUND` is the engine's internal wait
+/// budget, not an end-to-end host bound: the measurement here also includes
+/// scheduler wakeups, terminal persistence and live delivery. Scaling by the
+/// observed admission-to-entry latency keeps a slow machine from failing
+/// while still catching a real hang.
+fn m2b_generous_bound(baseline: Duration) -> Duration {
+    let scaled = baseline.saturating_mul(8);
+    let floor = EXTENSION_SETTLE_WAIT_BOUND.saturating_mul(4);
+    scaled.max(floor) + Duration::from_secs(2)
+}
+
+/// The worker writes witnesses only while a test lease temp root is set.
+fn m2b_witness_path(run_id: &str, call_id: &str, phase: &str) -> PathBuf {
+    PathBuf::from(std::env::var("RUSTSCRIPT_AGENT_TEST_TMP").expect("lease tmp"))
+        .join("m2b-exec-witness")
+        .join(format!("{run_id}-{call_id}-{phase}.json"))
+}
+
+fn read_witness(path: &Path) -> Option<Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+}
+
+async fn m2b_wait_witness(path: &Path, budget: Duration) -> Value {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(value) = read_witness(path) {
+            return value;
+        }
+        assert!(
+            started.elapsed() < budget,
+            "witness {} did not appear within {budget:?}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+fn has_terminal(events: &[Value]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event["event"].as_str(),
+            Some("run.completed" | "run.failed" | "run.cancelled")
+        )
+    })
+}
+
+async fn wait_any_terminal(service: &rustscript_agent::AgentService, run_id: &str) -> Vec<Value> {
+    let started = std::time::Instant::now();
+    loop {
+        let events = service.run_events(run_id);
+        if has_terminal(&events) {
+            return events;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "run {run_id} never reached a terminal: {events:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+fn terminal_reason(events: &[Value]) -> String {
+    events
+        .iter()
+        .find(|event| event["event"] == "run.cancelled")
+        .and_then(|event| event["data"]["reason"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// No extension output for this call id: no successful tool result carrying
+/// the guest's `data`, and no `tool.completed` for the same call.
+async fn assert_no_extension_output(
+    http: &Http,
+    session_id: &str,
+    call_id: &str,
+    events: &[Value],
+) {
+    assert!(
+        !events.iter().any(|event| {
+            event["event"] == "tool.completed"
+                && event["data"]["tool_call_id"].as_str() == Some(call_id)
+        }),
+        "a closed extension call must not publish tool.completed: {events:?}"
+    );
+    let (status, messages, raw) = http
+        .request(
+            "GET",
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{raw}");
+    let results = tool_results_for(&messages, call_id);
+    assert!(
+        results
+            .iter()
+            .all(|result| !result.contains("\"length\"") && !result.contains("abcdefghijkl")),
+        "closed call {call_id} published extension output: {results:?}"
+    );
+}
+
+/// Builds one slow-extension gateway, installs and activates it, and admits a
+/// run whose first model turn calls the slow extension.
+struct SlowRun {
+    http: Http,
+    service: Arc<rustscript_agent::AgentService>,
+    session_id: String,
+    run_id: String,
+}
+
+async fn admit_slow_run(root: &Path, run_timeout: Duration, call_id: &str) -> SlowRun {
+    write_package(
+        &root.join("controlled-source/dev/slow"),
+        WORDCOUNT_ID,
+        "slow extension descriptor",
+        slow_extension_source(),
+        "[]",
+    );
+    let (mut config, home, source, auth) = host_config(root);
+    config.run_timeout = run_timeout;
+    let db = root.join("gateway.sqlite");
+    let state = AgentGatewayState::with_sqlite_path(config, &db)
+        .unwrap()
+        .with_workspace_home(&home)
+        .with_plugin_control(auth, source, "owner-space")
+        .unwrap();
+    let service = state.service();
+    let provider = ScriptedProvider::new();
+    service.inject_provider_host(Arc::new(provider.clone()));
+    let http = Http::bind(state).await;
+    install_activate(&http, "dev/slow", WORDCOUNT_ID).await;
+    let (status, session, raw) = http.request("POST", "/api/sessions", json!({})).await;
+    assert_eq!(status, 201, "{raw}");
+    let session_id = session["session"]["id"].as_str().unwrap().to_string();
+    provider.push_ok(tool_call(call_id, "wordcount", json!({"text": "never"})));
+    provider.push_ok(stop_turn());
+    let (status, run, raw) = http
+        .request(
+            "POST",
+            "/v1/runs",
+            json!({
+                "session_id": session_id,
+                "input": "slow extension",
+                "workspace": "name:lifecycle"
+            }),
+        )
+        .await;
+    assert_eq!(status, 202, "{raw}");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    SlowRun {
+        http,
+        service,
+        session_id,
+        run_id,
+    }
+}
+
+#[cfg(feature = "workspace-io-fault")]
+#[tokio::test]
+async fn cancelled_extension_call_settles_run_without_committing_result() {
+    let root = private_root("m2b-stop");
+    let admitted_at = std::time::Instant::now();
+    let run = admit_slow_run(&root, Duration::from_secs(60), "slow-1").await;
+    let entry = m2b_wait_witness(
+        &m2b_witness_path(&run.run_id, "slow-1", "entry_root"),
+        Duration::from_secs(30),
+    )
+    .await;
+    // Machine-proportional baseline: the measured admission-to-entry latency
+    // includes compile, admission, worker spawn and VM construction.
+    let baseline = std::time::Instant::now().saturating_duration_since(admitted_at);
+    assert_eq!(
+        entry["fuel"], 10_000_000_u64,
+        "the worker must really enter the captured root before the stop: {entry}"
+    );
+    let quota = m2b_wait_witness(
+        &m2b_witness_path(&run.run_id, "slow-1", "quota"),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        quota["event"], "acquired",
+        "the quota witness must record the acquisition: {quota}"
+    );
+    let deployment_in_use = quota["deployment_in_use"].as_u64().unwrap_or(0);
+    let global_in_use = quota["global_in_use"].as_u64().unwrap_or(0);
+    let deployment_limit = quota["deployment_limit"].as_u64().unwrap_or(0);
+    let global_limit = quota["global_limit"].as_u64().unwrap_or(0);
+    // Other tests in this process may hold extension slots concurrently, so
+    // assert the recorded occupancy is a real, consistent observation rather
+    // than pinning it to one.
+    assert!(
+        deployment_in_use >= 1 && deployment_in_use <= deployment_limit,
+        "the quota witness must record the actual deployment occupancy within the cap: {quota}"
+    );
+    assert!(
+        global_in_use >= deployment_in_use && global_in_use <= global_limit,
+        "the quota witness must record the actual global occupancy within the cap: {quota}"
+    );
+    let stop_at = std::time::Instant::now();
+    assert_eq!(run.service.stop(&run.run_id), Some("stopping".to_string()));
+    // Repeated stop is idempotent: the first reason wins and the status stays.
+    assert_eq!(run.service.stop(&run.run_id), Some("stopping".to_string()));
+    let events = wait_any_terminal(&run.service, &run.run_id).await;
+    let observed_at = std::time::Instant::now();
+    let exit_path = m2b_witness_path(&run.run_id, "slow-1", "exit");
+    let exit_visible_at_terminal = exit_path.exists();
+    eprintln!(
+        "M2B stop: run={} stop_to_terminal_ms={} exit_visible_at_terminal={} events={}",
+        run.run_id,
+        observed_at.duration_since(stop_at).as_millis(),
+        exit_visible_at_terminal,
+        events.len()
+    );
+    assert_eq!(
+        terminal_reason(&events),
+        "requested",
+        "stop must settle the run with the requested reason: {events:?}"
+    );
+    assert!(
+        !exit_visible_at_terminal,
+        "the typed terminal must be durable before the abandoned worker exits: {events:?}"
+    );
+    let bound = m2b_generous_bound(baseline);
+    assert!(
+        observed_at.duration_since(stop_at) <= bound,
+        "stop-to-terminal took {:?}, above the machine-proportional bound {bound:?} \
+         (baseline {baseline:?})",
+        observed_at.duration_since(stop_at)
+    );
+    let settled = m2b_wait_witness(
+        &m2b_witness_path(&run.run_id, "slow-1", "settled"),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        settled["reason"], "requested",
+        "the M2b wait boundary must carry the same typed reason: {settled}"
+    );
+    assert!(
+        settled["elapsed_ms"].as_u64().is_some(),
+        "the settlement witness must record the measured wait, not just a constant: {settled}"
+    );
+    assert_no_extension_output(&run.http, &run.session_id, "slow-1", &events).await;
+    let exit = m2b_wait_witness(&exit_path, Duration::from_secs(40)).await;
+    assert_eq!(
+        exit["detail"], "fuel_exhausted",
+        "the abandoned worker must still exit on its own and record why: {exit}"
+    );
+    assert_eq!(
+        exit["worker_thread_name"], "rss-extension-exec",
+        "the exit witness must be written by the dedicated worker thread: {exit}"
+    );
+    assert!(
+        exit["process_threads"].as_u64().unwrap_or(0) >= 1,
+        "the exit witness must record the real process thread count: {exit}"
+    );
+    assert!(
+        exit["native_exec_count"].as_u64().unwrap_or(0) > 0,
+        "the pinned default JIT must really execute natives, not fall back to the interpreter: {exit}"
+    );
+    eprintln!("M2B native stop exit={exit}");
+    let quota_release = m2b_wait_witness(
+        &m2b_witness_path(&run.run_id, "slow-1", "quota_released"),
+        Duration::from_secs(40),
+    )
+    .await;
+    assert_eq!(quota_release["event"], "released", "{quota_release}");
+    // Re-read after the worker has really left: no late result was written.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let events_after = run.service.run_events(&run.run_id);
+    assert_no_extension_output(&run.http, &run.session_id, "slow-1", &events_after).await;
+    run.http.close().await;
+}
+
+#[cfg(feature = "workspace-io-fault")]
+#[tokio::test]
+async fn extension_deadline_settles_run_without_committing_result() {
+    let root = private_root("m2b-deadline");
+    let admitted_at = std::time::Instant::now();
+    let run = admit_slow_run(&root, Duration::from_secs(60), "slow-d").await;
+    let entry = m2b_wait_witness(
+        &m2b_witness_path(&run.run_id, "slow-d", "entry_root"),
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(entry["fuel"], 10_000_000_u64, "{entry}");
+    // Machine-proportional baseline: the measured admission-to-entry latency
+    // includes compile, admission, worker spawn and VM construction.
+    let baseline = std::time::Instant::now().saturating_duration_since(admitted_at);
+    // The worker is really inside the captured root. Record the deadline reason
+    // exactly as the run timeout path does while the worker is alive, so the
+    // settlement is deterministic instead of racing a wall clock.
+    let handle = run.service.handle(&run.run_id).expect("live run handle");
+    let deadline_recorded_at = std::time::Instant::now();
+    assert!(
+        handle.cancellation().request(CancellationReason::Deadline),
+        "the deadline must record the first reason"
+    );
+    let events = wait_any_terminal(&run.service, &run.run_id).await;
+    let observed_at = std::time::Instant::now();
+    let exit_visible_at_terminal = m2b_witness_path(&run.run_id, "slow-d", "exit").exists();
+    eprintln!(
+        "M2B deadline: run={} deadline_to_terminal_ms={} exit_visible_at_terminal={} events={}",
+        run.run_id,
+        observed_at
+            .saturating_duration_since(deadline_recorded_at)
+            .as_millis(),
+        exit_visible_at_terminal,
+        events.len()
+    );
+    assert_eq!(
+        terminal_reason(&events),
+        "deadline",
+        "an elapsed absolute deadline must settle as typed deadline, not requested: {events:?}"
+    );
+    assert!(
+        !exit_visible_at_terminal,
+        "the deadline terminal must be durable before the abandoned worker exits: {events:?}"
+    );
+    let bound = m2b_generous_bound(baseline);
+    assert!(
+        observed_at.saturating_duration_since(deadline_recorded_at) <= bound,
+        "deadline-to-terminal took {:?}, above the machine-proportional bound {bound:?} \
+         (baseline {baseline:?})",
+        observed_at.saturating_duration_since(deadline_recorded_at)
+    );
+    let settled = m2b_wait_witness(
+        &m2b_witness_path(&run.run_id, "slow-d", "settled"),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        settled["reason"], "deadline",
+        "the M2b wait boundary must prove this deadline settlement: {settled}"
+    );
+    assert_no_extension_output(&run.http, &run.session_id, "slow-d", &events).await;
+    let exit = m2b_wait_witness(
+        &m2b_witness_path(&run.run_id, "slow-d", "exit"),
+        Duration::from_secs(40),
+    )
+    .await;
+    assert_eq!(exit["detail"], "fuel_exhausted", "{exit}");
+    assert_eq!(
+        exit["worker_thread_name"], "rss-extension-exec",
+        "the exit witness must be written by the dedicated worker thread: {exit}"
+    );
+    assert!(
+        exit["process_threads"].as_u64().unwrap_or(0) >= 1,
+        "the exit witness must record the real process thread count: {exit}"
+    );
+    assert!(
+        exit["native_exec_count"].as_u64().unwrap_or(0) > 0,
+        "the pinned default JIT must really execute natives, not fall back to the interpreter: {exit}"
+    );
+    eprintln!("M2B native deadline exit={exit}");
+    run.http.close().await;
+}
+
+/// P1-A regression: once the absolute deadline recorded `Deadline` on the
+/// shared cancellation clock, a later operator stop must not rewrite it. The
+/// run terminal and any call settlement must both read the recorded deadline.
+///
+/// The deadline is recorded directly on the live handle while the worker is
+/// parked in its first provider turn, so the test is deterministic and does
+/// not depend on wall-clock scheduling.
+#[tokio::test]
+async fn recorded_deadline_is_not_rewritten_by_a_later_stop() {
+    let root = private_root("m2b-deadline-stop");
+    let (mut config, home, source, auth) = host_config(&root);
+    config.run_timeout = Duration::from_secs(60);
+    let db = root.join("gateway.sqlite");
+    let state = AgentGatewayState::with_sqlite_path(config, &db)
+        .unwrap()
+        .with_workspace_home(&home)
+        .with_plugin_control(auth, source, "owner-space")
+        .unwrap();
+    let service = state.service();
+    let provider = Arc::new(GatedProvider::new_ignoring_cancellation());
+    service.inject_provider_host(provider.clone());
+    let http = Http::bind(state).await;
+    let (status, session, raw) = http.request("POST", "/api/sessions", json!({})).await;
+    assert_eq!(status, 201, "{raw}");
+    let session_id = session["session"]["id"].as_str().unwrap().to_string();
+    let (status, run, raw) = http
+        .request(
+            "POST",
+            "/v1/runs",
+            json!({
+                "session_id": session_id,
+                "input": "deadline then stop",
+                "workspace": "name:lifecycle"
+            }),
+        )
+        .await;
+    assert_eq!(status, 202, "{raw}");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    assert!(
+        provider
+            .wait_for_index(0, Duration::from_secs(30))
+            .is_some(),
+        "the run never entered its first provider turn"
+    );
+    // The worker is parked inside the provider: its run-level pre-checks have
+    // already passed. Record the deadline reason exactly as the timeout path
+    // would, then accept an operator stop.
+    let handle = service.handle(&run_id).expect("live run handle");
+    assert!(
+        handle.cancellation().request(CancellationReason::Deadline),
+        "the deadline must record the first reason"
+    );
+    assert_eq!(
+        service.stop(&run_id),
+        Some("stopping".to_string()),
+        "the run is still active, so the operator stop is accepted"
+    );
+    assert!(
+        matches!(
+            handle.cancellation().requested(),
+            Some(CancellationReason::Deadline)
+        ),
+        "a later stop must not rewrite the recorded deadline"
+    );
+    provider.release(stop_turn());
+    let events = wait_any_terminal(&service, &run_id).await;
+    assert_eq!(
+        terminal_reason(&events),
+        "deadline",
+        "the run terminal must use the recorded deadline, not requested: {events:?}"
+    );
+    http.close().await;
+}
+
+/// P1-B regression: a stop accepted in the window after the extension token
+/// became `Committed` but before the durable result write must refuse the
+/// result instead of persisting output after the stop.
+#[cfg(feature = "workspace-io-fault")]
+#[tokio::test]
+async fn stop_in_the_prepublish_window_refuses_the_extension_result() {
+    let root = private_root("m2b-prepublish-stop");
+    write_package(
+        &root.join("controlled-source/dev/wordcount"),
+        WORDCOUNT_ID,
+        WORDCOUNT_DESCRIPTION,
+        wordcount_source(),
+        "[]",
+    );
+    let (config, home, source, auth) = host_config(&root);
+    let db = root.join("gateway.sqlite");
+    let state = AgentGatewayState::with_sqlite_path(config, &db)
+        .unwrap()
+        .with_workspace_home(&home)
+        .with_plugin_control(auth, source, "owner-space")
+        .unwrap();
+    let service = state.service();
+    let provider = Arc::new(GatedProvider::new());
+    service.inject_provider_host(provider.clone());
+    let http = Http::bind(state).await;
+    install_activate(&http, "dev/wordcount", WORDCOUNT_ID).await;
+    let (status, session, raw) = http.request("POST", "/api/sessions", json!({})).await;
+    assert_eq!(status, 201, "{raw}");
+    let session_id = session["session"]["id"].as_str().unwrap().to_string();
+    let (status, run, raw) = http
+        .request(
+            "POST",
+            "/v1/runs",
+            json!({
+                "session_id": session_id,
+                "input": "stop in the prepublish window",
+                "workspace": "name:lifecycle"
+            }),
+        )
+        .await;
+    assert_eq!(status, 202, "{raw}");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    assert!(
+        provider
+            .wait_for_index(0, Duration::from_secs(15))
+            .is_some(),
+        "the run never entered its first provider turn"
+    );
+    // Initialize the capability host and install the one-shot observation in
+    // the exact window: token `Committed`, locks released, durable write not
+    // started. The observer accepts an operator stop there.
+    let (lifecycle, _owner) = service
+        .capability_lifecycle(&run_id)
+        .expect("capability host must initialize while the run is gated");
+    let stopping_service = Arc::clone(&service);
+    let stopping_run = run_id.clone();
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_for_observer = Arc::clone(&fired);
+    lifecycle.inject_settle_prepublish_observer_for_test(Arc::new(move || {
+        if !fired_for_observer.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = stopping_service.stop(&stopping_run);
+        }
+    }));
+    provider.release(tool_call(
+        "wc-stop",
+        "wordcount",
+        json!({ "text": "abc def" }),
+    ));
+    let events = wait_any_terminal(&service, &run_id).await;
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the stop must have been accepted in the prepublish window: {events:?}"
+    );
+    assert_eq!(
+        terminal_reason(&events),
+        "requested",
+        "the run must settle with the accepted stop reason: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("tool.output" | "tool.completed")
+            ) && event["data"]["tool_call_id"].as_str() == Some("wc-stop")
+        }),
+        "a stop accepted before the durable write must publish no tool result: {events:?}"
+    );
+    assert_no_extension_output(&http, &session_id, "wc-stop", &events).await;
+    http.close().await;
+}
+
+/// P1-B atomicity regression: a stop accepted in the exact window between the
+/// legacy split `tool.output` write and the tool end write must refuse the
+/// whole result pair. With one atomic transaction neither event is durable and
+/// the call settles with the accepted typed reason.
+#[cfg(feature = "workspace-io-fault")]
+#[tokio::test]
+async fn stop_between_result_output_and_end_refuses_the_whole_pair() {
+    let root = private_root("m2b-result-pair-stop");
+    write_package(
+        &root.join("controlled-source/dev/wordcount"),
+        WORDCOUNT_ID,
+        WORDCOUNT_DESCRIPTION,
+        wordcount_source(),
+        "[]",
+    );
+    let (config, home, source, auth) = host_config(&root);
+    let db = root.join("gateway.sqlite");
+    let state = AgentGatewayState::with_sqlite_path(config, &db)
+        .unwrap()
+        .with_workspace_home(&home)
+        .with_plugin_control(auth, source, "owner-space")
+        .unwrap();
+    let service = state.service();
+    let provider = Arc::new(GatedProvider::new());
+    service.inject_provider_host(provider.clone());
+    let http = Http::bind(state).await;
+    install_activate(&http, "dev/wordcount", WORDCOUNT_ID).await;
+    let (status, session, raw) = http.request("POST", "/api/sessions", json!({})).await;
+    assert_eq!(status, 201, "{raw}");
+    let session_id = session["session"]["id"].as_str().unwrap().to_string();
+    let (status, run, raw) = http
+        .request(
+            "POST",
+            "/v1/runs",
+            json!({
+                "session_id": session_id,
+                "input": "stop between result output and end",
+                "workspace": "name:lifecycle"
+            }),
+        )
+        .await;
+    assert_eq!(status, 202, "{raw}");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    assert!(
+        provider
+            .wait_for_index(0, Duration::from_secs(15))
+            .is_some(),
+        "the run never entered its first provider turn"
+    );
+    // Initialize the capability host exactly as the prepublish case does. The
+    // observer fires at the result-pair midpoint: in the legacy split commit
+    // that is after the `tool.output` write and before the tool end write; in
+    // the atomic commit it is the window before the single durable transaction.
+    let (_lifecycle, _owner) = service
+        .capability_lifecycle(&run_id)
+        .expect("capability host must initialize while the run is gated");
+    let stopping_service = Arc::clone(&service);
+    let stopping_run = run_id.clone();
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_for_observer = Arc::clone(&fired);
+    service.inject_commit_prepublish_observer_for_test(Arc::new(move || {
+        if !fired_for_observer.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = stopping_service.stop(&stopping_run);
+        }
+    }));
+    provider.release(tool_call(
+        "wc-mid",
+        "wordcount",
+        json!({ "text": "abc def" }),
+    ));
+    let events = wait_any_terminal(&service, &run_id).await;
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the stop must have been accepted at the result-pair midpoint: {events:?}"
+    );
+    assert_eq!(
+        terminal_reason(&events),
+        "requested",
+        "the run must settle with the accepted stop reason: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("tool.output" | "tool.completed")
+            ) && event["data"]["tool_call_id"].as_str() == Some("wc-mid")
+        }),
+        "a stop accepted before the durable result pair must publish no tool output: {events:?}"
+    );
+    assert_no_extension_output(&http, &session_id, "wc-mid", &events).await;
+    http.close().await;
+}
+
+/// Deterministic outcome of a race in the tool-result commit's prepublish
+/// window: the early arbitration has already sampled an open publication
+/// window, the injected action runs, then the commit rechecks and either
+/// refuses the result or durably writes it.
+#[cfg(feature = "workspace-io-fault")]
+struct PrepublishRace {
+    http: Http,
+    service: Arc<rustscript_agent::AgentService>,
+    session_id: String,
+    events: Vec<Value>,
+    fired: Arc<std::sync::atomic::AtomicBool>,
+    action_result: Arc<Mutex<Option<String>>>,
+}
+
+/// Drives one installed `wordcount` extension call and runs `accept` once,
+/// after the commit's early recheck and before the final recheck plus durable
+/// write. The injected action is a real stop, last-subscriber disconnect or
+/// halt, depending on the caller.
+#[cfg(feature = "workspace-io-fault")]
+async fn race_in_commit_prepublish_window(
+    root_name: &str,
+    call_id: &str,
+    cancel_on_disconnect: bool,
+    accept: impl Fn(&Arc<rustscript_agent::AgentService>, &str) -> Option<String>
+    + Send
+    + Sync
+    + 'static,
+) -> PrepublishRace {
+    let root = private_root(root_name);
+    write_package(
+        &root.join("controlled-source/dev/wordcount"),
+        WORDCOUNT_ID,
+        WORDCOUNT_DESCRIPTION,
+        wordcount_source(),
+        "[]",
+    );
+    let (mut config, home, source, auth) = host_config(&root);
+    if cancel_on_disconnect {
+        config.client_disconnect_policy =
+            rustscript_agent::config::ClientDisconnectPolicy::CancelOnDisconnect;
+    }
+    let db = root.join("gateway.sqlite");
+    let state = AgentGatewayState::with_sqlite_path(config, &db)
+        .unwrap()
+        .with_workspace_home(&home)
+        .with_plugin_control(auth, source, "owner-space")
+        .unwrap();
+    let service = state.service();
+    let provider = Arc::new(GatedProvider::new());
+    service.inject_provider_host(provider.clone());
+    let http = Http::bind(state).await;
+    install_activate(&http, "dev/wordcount", WORDCOUNT_ID).await;
+    let (status, session, raw) = http.request("POST", "/api/sessions", json!({})).await;
+    assert_eq!(status, 201, "{raw}");
+    let session_id = session["session"]["id"].as_str().unwrap().to_string();
+    let (status, run, raw) = http
+        .request(
+            "POST",
+            "/v1/runs",
+            json!({
+                "session_id": session_id,
+                "input": "race the prepublish window",
+                "workspace": "name:lifecycle"
+            }),
+        )
+        .await;
+    assert_eq!(status, 202, "{raw}");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    assert!(
+        provider
+            .wait_for_index(0, Duration::from_secs(15))
+            .is_some(),
+        "the run never entered its first provider turn"
+    );
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let action_result = Arc::new(Mutex::new(None));
+    let service_for_observer = Arc::clone(&service);
+    let run_for_observer = run_id.clone();
+    let fired_for_observer = Arc::clone(&fired);
+    let result_for_observer = Arc::clone(&action_result);
+    service.inject_commit_prepublish_observer_for_test(Arc::new(move || {
+        if !fired_for_observer.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let outcome = accept(&service_for_observer, &run_for_observer);
+            *result_for_observer.lock().expect("prepublish race result") = outcome;
+        }
+    }));
+    provider.release(tool_call(
+        call_id,
+        "wordcount",
+        json!({ "text": "abc def" }),
+    ));
+    let events = wait_any_terminal(&service, &run_id).await;
+    PrepublishRace {
+        http,
+        service,
+        session_id,
+        events,
+        fired,
+        action_result,
+    }
+}
+
+/// P1-1 regression: a stop accepted after the commit's early recheck but
+/// before the durable result write must refuse the extension result. The
+/// final recheck and the durable write are one gate-held interval, and the
+/// stop's status flip takes the same gate, so it can only land before that
+/// final recheck (zero writes, `requested` settlement) or after the durable
+/// write (the committed call stays successful).
+#[cfg(feature = "workspace-io-fault")]
+#[tokio::test]
+async fn stop_in_the_final_prepublish_window_refuses_the_extension_result() {
+    let race = race_in_commit_prepublish_window(
+        "m2b-final-stop",
+        "wc-final-stop",
+        false,
+        |service, run_id| service.stop(run_id),
+    )
+    .await;
+    assert!(
+        race.fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the stop must be accepted in the prepublish window: {:?}",
+        race.events
+    );
+    assert_eq!(
+        race.action_result
+            .lock()
+            .expect("prepublish race result")
+            .as_deref(),
+        Some("stopping"),
+        "the stop must be accepted while the result is not yet durable"
+    );
+    assert_eq!(
+        terminal_reason(&race.events),
+        "requested",
+        "the run must settle with the accepted stop reason: {:?}",
+        race.events
+    );
+    assert!(
+        !race.events.iter().any(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("tool.output" | "tool.completed")
+            ) && event["data"]["tool_call_id"].as_str() == Some("wc-final-stop")
+        }),
+        "a stop accepted before the final durable write must publish no tool result: {:?}",
+        race.events
+    );
+    assert_no_extension_output(&race.http, &race.session_id, "wc-final-stop", &race.events).await;
+    let _service_kept_alive = &race.service;
+    race.http.close().await;
+}
+
+/// P1-2 regression: a last-subscriber client disconnect accepted after the
+/// commit's early recheck must close publication and settle the run as
+/// `client_disconnect`, with the same reason visible to the call settlement.
+#[cfg(feature = "workspace-io-fault")]
+#[tokio::test]
+async fn client_disconnect_in_the_final_prepublish_window_refuses_the_extension_result() {
+    let race = race_in_commit_prepublish_window(
+        "m2b-final-disconnect",
+        "wc-final-disconnect",
+        true,
+        |service, run_id| {
+            service
+                .drop_last_subscriber_for_test(run_id)
+                .then(|| "client_disconnect".to_string())
+        },
+    )
+    .await;
+    assert!(
+        race.fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the disconnect must be accepted in the prepublish window: {:?}",
+        race.events
+    );
+    assert_eq!(
+        race.action_result
+            .lock()
+            .expect("prepublish race result")
+            .as_deref(),
+        Some("client_disconnect"),
+        "the last subscriber must be dropped while the result is not yet durable"
+    );
+    assert_eq!(
+        terminal_reason(&race.events),
+        "client_disconnect",
+        "the run terminal must use the recorded disconnect reason: {:?}",
+        race.events
+    );
+    assert!(
+        !race.events.iter().any(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("tool.output" | "tool.completed")
+            ) && event["data"]["tool_call_id"].as_str() == Some("wc-final-disconnect")
+        }),
+        "a disconnect accepted before the final durable write must publish no tool result: {:?}",
+        race.events
+    );
+    assert_no_extension_output(
+        &race.http,
+        &race.session_id,
+        "wc-final-disconnect",
+        &race.events,
+    )
+    .await;
+    let _service_kept_alive = &race.service;
+    race.http.close().await;
+}
+
+/// P1-2 regression: a halt accepted after the commit's early recheck must
+/// close publication and settle the run as `resource_closed`, with the same
+/// reason visible to the call settlement.
+#[cfg(feature = "workspace-io-fault")]
+#[tokio::test]
+async fn halt_in_the_final_prepublish_window_refuses_the_extension_result() {
+    let race = race_in_commit_prepublish_window(
+        "m2b-final-halt",
+        "wc-final-halt",
+        false,
+        |service, _run_id| {
+            service.halt();
+            Some("resource_closed".to_string())
+        },
+    )
+    .await;
+    assert!(
+        race.fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the halt must be accepted in the prepublish window: {:?}",
+        race.events
+    );
+    assert_eq!(
+        race.action_result
+            .lock()
+            .expect("prepublish race result")
+            .as_deref(),
+        Some("resource_closed"),
+        "halt must cancel the in-flight run while the result is not yet durable"
+    );
+    assert_eq!(
+        terminal_reason(&race.events),
+        "resource_closed",
+        "the run terminal must use the recorded halt reason: {:?}",
+        race.events
+    );
+    assert!(
+        !race.events.iter().any(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("tool.output" | "tool.completed")
+            ) && event["data"]["tool_call_id"].as_str() == Some("wc-final-halt")
+        }),
+        "a halt accepted before the final durable write must publish no tool result: {:?}",
+        race.events
+    );
+    assert_no_extension_output(&race.http, &race.session_id, "wc-final-halt", &race.events).await;
+    let _service_kept_alive = &race.service;
+    race.http.close().await;
+}
+
+#[cfg(feature = "workspace-io-fault")]
+#[tokio::test]
+async fn pre_cancelled_run_starts_no_extension_worker() {
+    let root = private_root("m2b-pre-cancel");
+    write_package(
+        &root.join("controlled-source/dev/slow"),
+        WORDCOUNT_ID,
+        "slow extension descriptor",
+        slow_extension_source(),
+        "[]",
+    );
+    let (mut config, home, source, auth) = host_config(&root);
+    config.run_timeout = Duration::from_secs(60);
+    let db = root.join("gateway.sqlite");
+    let state = AgentGatewayState::with_sqlite_path(config, &db)
+        .unwrap()
+        .with_workspace_home(&home)
+        .with_plugin_control(auth, source, "owner-space")
+        .unwrap();
+    let service = state.service();
+    let provider = Arc::new(GatedProvider::new());
+    service.inject_provider_host(provider.clone());
+    let http = Http::bind(state).await;
+    install_activate(&http, "dev/slow", WORDCOUNT_ID).await;
+    let (status, session, raw) = http.request("POST", "/api/sessions", json!({})).await;
+    assert_eq!(status, 201, "{raw}");
+    let session_id = session["session"]["id"].as_str().unwrap().to_string();
+    let (status, run, raw) = http
+        .request(
+            "POST",
+            "/v1/runs",
+            json!({
+                "session_id": session_id,
+                "input": "pre cancel",
+                "workspace": "name:lifecycle"
+            }),
+        )
+        .await;
+    assert_eq!(status, 202, "{raw}");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    assert!(
+        provider
+            .wait_for_index(0, Duration::from_secs(15))
+            .is_some(),
+        "the run must have entered its provider call"
+    );
+    assert_eq!(service.stop(&run_id), Some("stopping".to_string()));
+    provider.release(tool_call("pre-1", "wordcount", json!({"text": "never"})));
+    let events = wait_any_terminal(&service, &run_id).await;
+    assert_eq!(terminal_reason(&events), "requested", "{events:?}");
+    for phase in ["worker", "entry_root", "entry_callable", "quota"] {
+        assert!(
+            !m2b_witness_path(&run_id, "pre-1", phase).exists(),
+            "a pre-cancelled call must not start a worker or take quota ({phase})"
+        );
+    }
+    assert!(
+        !events.iter().any(|event| {
+            event["event"] == "tool.started"
+                && event["data"]["tool_call_id"].as_str() == Some("pre-1")
+        }),
+        "a pre-cancelled run must not dispatch the tool: {events:?}"
+    );
+    http.close().await;
+}
+
+#[tokio::test]
+async fn committed_tool_result_survives_a_later_stop_without_an_interrupt_receipt() {
+    let root = private_root("m2b-commit-wins");
+    write_package(
+        &root.join("controlled-source/dev/wordcount"),
+        WORDCOUNT_ID,
+        WORDCOUNT_DESCRIPTION,
+        wordcount_source(),
+        "[]",
+    );
+    let (config, home, source, auth) = host_config(&root);
+    let db = root.join("gateway.sqlite");
+    let state = AgentGatewayState::with_sqlite_path(config, &db)
+        .unwrap()
+        .with_workspace_home(&home)
+        .with_plugin_control(auth, source, "owner-space")
+        .unwrap();
+    let service = state.service();
+    let provider = Arc::new(GatedProvider::new());
+    service.inject_provider_host(provider.clone());
+    let http = Http::bind(state).await;
+    install_activate(&http, "dev/wordcount", WORDCOUNT_ID).await;
+    let (status, session, raw) = http.request("POST", "/api/sessions", json!({})).await;
+    assert_eq!(status, 201, "{raw}");
+    let session_id = session["session"]["id"].as_str().unwrap().to_string();
+    let (status, run, raw) = http
+        .request(
+            "POST",
+            "/v1/runs",
+            json!({
+                "session_id": session_id,
+                "input": "commit then stop",
+                "workspace": "name:lifecycle"
+            }),
+        )
+        .await;
+    assert_eq!(status, 202, "{raw}");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    assert!(
+        provider
+            .wait_for_index(0, Duration::from_secs(15))
+            .is_some(),
+        "run never entered its first provider call"
+    );
+    provider.release(tool_call("wc-7", "wordcount", json!({"text": "abc def"})));
+    // The extension commits before the guest asks for the next provider turn.
+    let committed = loop {
+        let events = service.run_events(&run_id);
+        if events.iter().any(|event| {
+            event["event"] == "tool.completed"
+                && event["data"]["tool_call_id"].as_str() == Some("wc-7")
+        }) {
+            break events;
+        }
+        assert!(
+            !has_terminal(&events),
+            "the tool result did not commit before the run ended: {events:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    // Hold the second provider turn open so the stop lands after the commit.
+    assert!(
+        provider
+            .wait_for_index(1, Duration::from_secs(15))
+            .is_some(),
+        "run never asked for its second provider turn"
+    );
+    assert_eq!(service.stop(&run_id), Some("stopping".to_string()));
+    provider.release(stop_turn());
+    let events = wait_any_terminal(&service, &run_id).await;
+    assert_eq!(
+        terminal_reason(&events),
+        "requested",
+        "the later stop only affects the run terminal: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "tool.completed"
+                && event["data"]["tool_call_id"].as_str() == Some("wc-7")
+        }),
+        "the committed call must stay successful: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            event["event"] == "tool.failed"
+                && event["data"]["tool_call_id"].as_str() == Some("wc-7")
+        }),
+        "a committed call must not receive a later interrupt receipt: {events:?}"
+    );
+    let (status, messages, raw) = http
+        .request(
+            "GET",
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{raw}");
+    let results = tool_results_for(&messages, "wc-7");
+    assert_eq!(
+        results.len(),
+        1,
+        "one committed call has exactly one durable result: {messages}"
+    );
+    assert!(
+        results[0].contains("\"length\":7") || results[0].contains("\"length\": 7"),
+        "the committed result still carries data.length=7: {results:?}"
+    );
+    assert!(
+        committed
+            .iter()
+            .any(|event| event["event"] == "tool.completed"),
+        "the commit witness must precede the terminal"
+    );
+    http.close().await;
+}
+
+#[tokio::test]
+async fn normal_wordcount_after_a_cancelled_run_still_returns_data_length_7() {
+    let root = private_root("m2b-positive");
+    write_package(
+        &root.join("controlled-source/dev/wordcount"),
+        WORDCOUNT_ID,
+        WORDCOUNT_DESCRIPTION,
+        wordcount_source(),
+        "[]",
+    );
+    let (config, home, source, auth) = host_config(&root);
+    let db = root.join("gateway.sqlite");
+    let state = AgentGatewayState::with_sqlite_path(config, &db)
+        .unwrap()
+        .with_workspace_home(&home)
+        .with_plugin_control(auth, source, "owner-space")
+        .unwrap();
+    let service = state.service();
+    let provider = ScriptedProvider::new();
+    service.inject_provider_host(Arc::new(provider.clone()));
+    let http = Http::bind(state).await;
+    install_activate(&http, "dev/wordcount", WORDCOUNT_ID).await;
+    let (status, session, raw) = http.request("POST", "/api/sessions", json!({})).await;
+    assert_eq!(status, 201, "{raw}");
+    let session_id = session["session"]["id"].as_str().unwrap().to_string();
+    provider.push_ok(tool_call("wc-7", "wordcount", json!({"text": "abc def"})));
+    provider.push_ok(stop_turn());
+    let (status, run, raw) = http
+        .request(
+            "POST",
+            "/v1/runs",
+            json!({
+                "session_id": session_id,
+                "input": "count",
+                "workspace": "name:lifecycle"
+            }),
+        )
+        .await;
+    assert_eq!(status, 202, "{raw}");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    let events = wait_run_terminal(&service, &run_id).await;
+    assert!(
+        events.iter().any(|event| event["event"] == "run.completed"),
+        "positive control must complete normally: {events:?}"
+    );
+    let (status, _messages, raw) = http
+        .request(
+            "GET",
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{raw}");
+    let persisted = serde_json::to_string(&events).unwrap() + &raw;
+    assert!(
+        persisted.contains("\"length\":7") || persisted.contains("\"length\": 7"),
+        "positive control must persist data.length=7: {persisted}"
+    );
+    http.close().await;
+}
