@@ -518,6 +518,8 @@ impl CapabilityLifecycleBuilder {
                 #[cfg(any(test, feature = "workspace-io-fault"))]
                 settle_commit_observer: Mutex::new(None),
                 #[cfg(any(test, feature = "workspace-io-fault"))]
+                settle_prepublish_observer: Mutex::new(None),
+                #[cfg(any(test, feature = "workspace-io-fault"))]
                 settle_unpublished_observer: Mutex::new(None),
                 #[cfg(any(test, feature = "workspace-io-fault"))]
                 publisher_copy_observer: Mutex::new(None),
@@ -1608,6 +1610,12 @@ struct LifecycleInner {
     /// fence, after the ledger validation and before the token closure.
     #[cfg(any(test, feature = "workspace-io-fault"))]
     settle_commit_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only seam after the token transitioned to `Committed` (and every
+    /// lock was released) but before the durable result write. A test can stop
+    /// the run exactly in that window and prove a later result publication is
+    /// refused rather than persisting after the stop was accepted.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    settle_prepublish_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Test-only seam of the unpublished-arm decision. In the settlement it
     /// runs while the fence is still held; the fence is never released between
     /// the phase decision and the token closure.
@@ -3759,6 +3767,16 @@ impl CapabilityLifecycle {
         fence_state.closed = true;
         drop(fence_state);
         drop(states);
+        // Test-only: the token is already `Committed` and every lock is
+        // released, but the durable result write has not started. This is the
+        // exact window a stop can land in while recovery only looks at `Open`.
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        {
+            let observer = self.inner.settle_prepublish_observer.lock().clone();
+            if let Some(observer) = observer {
+                observer();
+            }
+        }
         match self.inner.durable.commit_result(&claims.call_id, &result) {
             Ok(committed) => {
                 drop(resources);
@@ -3772,6 +3790,23 @@ impl CapabilityLifecycle {
                 }))
             }
             Err(error) => {
+                if matches!(error, LifecycleError::Cancelled) {
+                    // The durable result writer refused under the commit gate
+                    // because the run already accepted a stop (or its deadline
+                    // elapsed). The token was transitioned to `Committed` before
+                    // that durable write, so restore it to `Interrupted`; a later
+                    // settlement must not read a committed receipt that no durable
+                    // write produced.
+                    let mut states = self.inner.token_states.lock();
+                    if matches!(states.get(token), Some(TokenState::Committed { .. })) {
+                        states.insert(
+                            token.to_string(),
+                            TokenState::Interrupted {
+                                call_id: claims.call_id.clone(),
+                            },
+                        );
+                    }
+                }
                 // The managed path restores base retraction on a commit-storage
                 // failure even after publication; the MCP retention mode keeps
                 // the published object and only rolls back unpublished ones.
@@ -4132,6 +4167,19 @@ impl CapabilityLifecycle {
     #[cfg(any(test, feature = "workspace-io-fault"))]
     pub fn inject_settle_commit_observer_for_test(&self, observer: Arc<dyn Fn() + Send + Sync>) {
         *self.inner.settle_commit_observer.lock() = Some(observer);
+    }
+
+    /// Test-only observation after the settlement transitioned its token to
+    /// `Committed` and released every lock, but before the durable result
+    /// write. A test can accept a stop here and prove the publication gate
+    /// refuses the late result instead of persisting it. The callback runs
+    /// outside every lifecycle lock.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    pub fn inject_settle_prepublish_observer_for_test(
+        &self,
+        observer: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        *self.inner.settle_prepublish_observer.lock() = Some(observer);
     }
 
     /// Test-only observation of the unpublished-arm decision. The fence is

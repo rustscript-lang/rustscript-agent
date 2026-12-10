@@ -4857,7 +4857,9 @@ impl T07OriginalClockClose {
     /// is created on either path.
     fn close(self, original: &crate::RunCancellation) {
         match self {
-            Self::Requested => original.request(crate::CancellationReason::Requested),
+            Self::Requested => {
+                original.request(crate::CancellationReason::Requested);
+            }
             Self::Elapsed => std::thread::sleep(
                 original.remaining_deadline().unwrap_or_default()
                     + std::time::Duration::from_millis(100),

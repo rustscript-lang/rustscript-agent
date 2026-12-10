@@ -85,7 +85,8 @@ pub use runtime::rss_runner::{
     bundled_tool_registry, set_after_snapshot_hook,
 };
 pub use runtime::{
-    AgentHostBridges, AgentProviderHost, ControlCheckHook, ScriptedProvider, agent_host_catalog,
+    AgentHostBridges, AgentProviderHost, ControlCheckHook, EXTENSION_SETTLE_WAIT_BOUND,
+    ScriptedProvider, agent_host_catalog,
 };
 pub use service::{
     AdmitError, AdmitRunRequest, AdmittedRun, AgentService, CleanupOutcome, ProviderCommit,

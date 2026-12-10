@@ -459,7 +459,9 @@ fn revoked_cancelled_and_expired_owners_cannot_derive_transport() {
             .expect("active");
         match invalidate {
             "revoke" => host.revoke(),
-            "cancel" => cancellation.request(rustscript_agent::CancellationReason::Requested),
+            "cancel" => {
+                cancellation.request(rustscript_agent::CancellationReason::Requested);
+            }
             "expire" => std::thread::sleep(
                 active.deadline.saturating_duration_since(Instant::now())
                     + Duration::from_millis(5),

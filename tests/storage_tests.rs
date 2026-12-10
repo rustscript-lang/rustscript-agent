@@ -5233,6 +5233,323 @@ fn load_all_snapshot_stage_leaves_a_colliding_main_table_intact() {
     fs::remove_dir_all(root).expect("temporary storage root should be removed");
 }
 
+/// Payload for `step.commit_pair`: one result event pair plus one message.
+#[allow(clippy::too_many_arguments)]
+fn step_commit_pair_payload(
+    run_id: &str,
+    session_id: &str,
+    event_id_a: &str,
+    event_id_b: &str,
+    message_id: &str,
+    failpoint: &str,
+    now_ms: i64,
+) -> JsonValue {
+    let mut payload = json!({
+        "run_id": run_id,
+        "session_id": session_id,
+        "event_id_a": event_id_a,
+        "event_type_a": "tool.output",
+        "payload_json_a": "{\"tool_call_id\":\"call-1\",\"ok\":true}",
+        "event_id_b": event_id_b,
+        "event_type_b": "tool.completed",
+        "payload_json_b": "{\"tool_call_id\":\"call-1\",\"ok\":true}",
+        "now_ms": now_ms,
+        "max_events": 128,
+        "message_id": message_id,
+        "role": "user",
+        "content_json": json!([{
+            "type": "tool_result",
+            "tool_call_id": "call-1",
+            "content": "ok",
+            "is_error": false
+        }])
+        .to_string(),
+        "name": "wordcount",
+        "tool_call_id": "call-1",
+        "parent_message_id": "",
+        "token_estimate": 0,
+        "metadata_json": "{}",
+        "finish_reason": "",
+    });
+    if !failpoint.is_empty() {
+        payload["failpoint"] = json!(failpoint);
+    }
+    payload
+}
+
+fn result_pair_replay_rows(
+    runner: &AgentRunner,
+    db_name: &str,
+    request_id: &str,
+) -> Vec<JsonMap<String, JsonValue>> {
+    let replay = run_storage(
+        runner,
+        db_name,
+        request_id,
+        "event.replay",
+        json!({"run_id": "run-1", "after_seq": 0, "max_events": 128, "max_bytes": 65_536}),
+        30,
+    );
+    query_rows(&replay)
+}
+
+fn result_pair_message_rows(
+    runner: &AgentRunner,
+    db_name: &str,
+    request_id: &str,
+) -> Vec<JsonMap<String, JsonValue>> {
+    let listed = run_storage(
+        runner,
+        db_name,
+        request_id,
+        "message.list",
+        json!({"session_id": "session-1", "after_ordinal": 0}),
+        31,
+    );
+    query_rows(&listed)
+}
+
+/// Result pair: `step.commit_pair` durably persists `tool.output`, the tool
+/// end event and one `tool_result` message in one transaction, ordered with
+/// contiguous seqs. A stable retry appends neither a second event nor a
+/// second message, and reopen reads both back.
+#[test]
+fn result_pair_atomic_events_and_message_once_on_reopen() {
+    let root = temporary_root("result-pair");
+    let db_name = "result-pair.db";
+    {
+        let runner = storage_runner(&root);
+        run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
+        seed_session_and_run(&runner, db_name, "session-1", "run-1", 10);
+        let committed = run_storage(
+            &runner,
+            db_name,
+            "pair-1",
+            "step.commit_pair",
+            step_commit_pair_payload(
+                "run-1",
+                "session-1",
+                "run-1:call:call-1:tool.output",
+                "run-1:call:call-1:tool.completed",
+                "run-1:result:call-1",
+                "",
+                20,
+            ),
+            20,
+        );
+        assert_eq!(committed["ok"], json!(true), "{committed}");
+        let seq_a = result_data(&committed)["seq_a"]
+            .as_i64()
+            .expect("allocated seq_a");
+        let seq_b = result_data(&committed)["seq_b"]
+            .as_i64()
+            .expect("allocated seq_b");
+        assert_eq!(
+            seq_b,
+            seq_a + 1,
+            "pair seqs must be contiguous: {committed}"
+        );
+        let rows = result_pair_replay_rows(&runner, db_name, "replay-1");
+        let output = rows
+            .iter()
+            .find(|row| row["event_id"] == json!("run-1:call:call-1:tool.output"))
+            .expect("tool.output durable");
+        let end = rows
+            .iter()
+            .find(|row| row["event_id"] == json!("run-1:call:call-1:tool.completed"))
+            .expect("tool.completed durable");
+        assert_eq!(output["event_type"], json!("tool.output"));
+        assert_eq!(end["event_type"], json!("tool.completed"));
+        assert_eq!(
+            output["seq"].as_i64().expect("output seq") + 1,
+            end["seq"].as_i64().expect("end seq"),
+            "output must precede end: {rows:?}"
+        );
+        let messages = result_pair_message_rows(&runner, db_name, "messages-1");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|row| row["id"] == json!("run-1:result:call-1"))
+                .count(),
+            1,
+            "exactly one tool_result message: {messages:?}"
+        );
+        // Stable retry: neither event nor message duplicates.
+        let retried = run_storage(
+            &runner,
+            db_name,
+            "pair-1-retry",
+            "step.commit_pair",
+            step_commit_pair_payload(
+                "run-1",
+                "session-1",
+                "run-1:call:call-1:tool.output",
+                "run-1:call:call-1:tool.completed",
+                "run-1:result:call-1",
+                "",
+                21,
+            ),
+            21,
+        );
+        assert_eq!(retried["ok"], json!(true), "{retried}");
+        assert_eq!(
+            result_data(&retried)["seq_a"].as_i64(),
+            Some(seq_a),
+            "retry must report the original seq_a: {retried}"
+        );
+        assert_eq!(
+            result_data(&retried)["seq_b"].as_i64(),
+            Some(seq_b),
+            "retry must report the original seq_b: {retried}"
+        );
+    }
+    // Reopen: both events and the single message survive restart.
+    let runner = storage_runner(&root);
+    let rows = result_pair_replay_rows(&runner, db_name, "replay-reopen");
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["event_id"] == json!("run-1:call:call-1:tool.output"))
+            .count(),
+        1,
+        "one durable tool.output after reopen: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["event_id"] == json!("run-1:call:call-1:tool.completed"))
+            .count(),
+        1,
+        "one durable tool.completed after reopen: {rows:?}"
+    );
+    let messages = result_pair_message_rows(&runner, db_name, "messages-reopen");
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|row| row["id"] == json!("run-1:result:call-1"))
+            .count(),
+        1,
+        "one durable tool_result after reopen: {messages:?}"
+    );
+    fs::remove_dir_all(root).expect("temporary storage root should be removed");
+}
+
+/// Result pair in-transaction failpoint: the CHECK violation aborts the whole
+/// transaction, so reopen sees neither event nor message.
+#[test]
+fn result_pair_failpoint_after_partial_write_rolls_back_on_reopen() {
+    let root = temporary_root("result-pair-partial");
+    let db_name = "result-pair-partial.db";
+    {
+        let runner = storage_runner(&root);
+        run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
+        seed_session_and_run(&runner, db_name, "session-1", "run-1", 10);
+        let failed = run_storage_result(
+            &runner,
+            db_name,
+            "pair-fail",
+            "step.commit_pair",
+            step_commit_pair_payload(
+                "run-1",
+                "session-1",
+                "run-1:call:partial:tool.output",
+                "run-1:call:partial:tool.completed",
+                "run-1:result:partial",
+                "after_partial_write",
+                20,
+            ),
+            20,
+        );
+        assert!(
+            failed.is_err()
+                || failed
+                    .as_ref()
+                    .is_ok_and(|value| value["ok"] == json!(false)),
+            "in-txn pair failpoint must fail: {failed:?}"
+        );
+    }
+    let runner = storage_runner(&root);
+    let rows = result_pair_replay_rows(&runner, db_name, "replay-reopen");
+    assert!(
+        rows.iter()
+            .all(|row| row["event_id"] != json!("run-1:call:partial:tool.output")),
+        "rollback must leave no tool.output: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row["event_id"] != json!("run-1:call:partial:tool.completed")),
+        "rollback must leave no tool.completed: {rows:?}"
+    );
+    let messages = result_pair_message_rows(&runner, db_name, "messages-reopen");
+    assert!(
+        messages
+            .iter()
+            .all(|row| row["id"] != json!("run-1:result:partial")),
+        "rollback must leave no tool_result message: {messages:?}"
+    );
+    fs::remove_dir_all(root).expect("temporary storage root should be removed");
+}
+
+/// Result pair post-commit failpoint (the "after the durable commit" boundary):
+/// the transaction committed, the caller sees the typed publish failure, and
+/// reopen still reads back both events plus the message exactly once.
+#[test]
+fn result_pair_failpoint_after_commit_keeps_pair_durable() {
+    let root = temporary_root("result-pair-after-commit");
+    let db_name = "result-pair-after-commit.db";
+    {
+        let runner = storage_runner(&root);
+        run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
+        seed_session_and_run(&runner, db_name, "session-1", "run-1", 10);
+        let crashed = run_storage_result(
+            &runner,
+            db_name,
+            "pair-crash",
+            "step.commit_pair",
+            step_commit_pair_payload(
+                "run-1",
+                "session-1",
+                "run-1:call:crash:tool.output",
+                "run-1:call:crash:tool.completed",
+                "run-1:result:crash",
+                "after_commit_before_publish",
+                20,
+            ),
+            20,
+        )
+        .expect("typed failpoint after durable commit");
+        assert_eq!(crashed["ok"], json!(false), "{crashed}");
+        assert_eq!(
+            crashed["code"],
+            json!("failpoint_after_commit_before_publish")
+        );
+    }
+    let runner = storage_runner(&root);
+    let rows = result_pair_replay_rows(&runner, db_name, "replay-reopen");
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["event_id"] == json!("run-1:call:crash:tool.output"))
+            .count(),
+        1,
+        "durable tool.output must survive the post-commit failpoint: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["event_id"] == json!("run-1:call:crash:tool.completed"))
+            .count(),
+        1,
+        "durable tool.completed must survive the post-commit failpoint: {rows:?}"
+    );
+    let messages = result_pair_message_rows(&runner, db_name, "messages-reopen");
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|row| row["id"] == json!("run-1:result:crash"))
+            .count(),
+        1,
+        "durable tool_result must survive the post-commit failpoint: {messages:?}"
+    );
+    fs::remove_dir_all(root).expect("temporary storage root should be removed");
+}
+
 /// Prepare pair: one `event.append_pair` durably persists BOTH tool.requested
 /// and tool.started in a single transaction, ordered requested-before-started
 /// with contiguous seqs. TDD RED on the current generic runner (unknown op).

@@ -2461,7 +2461,9 @@ mod tests {
             &fixture.run_id,
             inner.clone(),
             &cancel,
-            || cancel.request(reason),
+            || {
+                cancel.request(reason);
+            },
         );
         assert!(cancel.deadline_instant().is_none());
         assert_eq!(cancel.requested(), Some(reason));

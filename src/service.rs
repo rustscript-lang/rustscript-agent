@@ -777,9 +777,24 @@ impl RunHandle {
         &self.cancel
     }
 
+    /// Records the winning typed reason and its gateway label in one atomic
+    /// section. The label mutex is held across `request`, so the cancellation
+    /// wake cannot become visible while the label is still missing: a reader
+    /// woken by the request blocks on the label mutex until the label is
+    /// written. Only the first-reason winner writes the label; a concurrent
+    /// stop, disconnect or halt that loses leaves the winner's label intact.
+    fn request_cancel_with_label(&self, reason: CancellationReason, label: &'static str) -> bool {
+        let mut slot = self.cancel_reason.lock().expect("cancel reason lock");
+        if self.cancel.request(reason) {
+            *slot = Some(label);
+            true
+        } else {
+            false
+        }
+    }
+
     fn request_user_stop(&self) {
-        *self.cancel_reason.lock().expect("cancel reason lock") = Some("requested");
-        self.cancel.request(CancellationReason::Requested);
+        self.request_cancel_with_label(CancellationReason::Requested, "requested");
         self.cancel_run_tools();
     }
 
@@ -980,6 +995,9 @@ pub(crate) struct SubscriberGuard {
     /// cancellation. A stream that ends without a terminal (client abort or
     /// closed live channel) stays armed.
     armed: bool,
+    /// The service commit gate, so the winning disconnect reason is serialized
+    /// with the successful-result publication decision.
+    commit_gate: Arc<ParkingMutex<()>>,
 }
 
 impl SubscriberGuard {
@@ -992,26 +1010,43 @@ impl SubscriberGuard {
 
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
-        let mut subscribers = self.handle.subscribers.lock().expect("subscriber lock");
-        subscribers.count = subscribers.count.saturating_sub(1);
-        if !self.armed
-            || subscribers.count != 0
-            || self.handle.disconnect_policy != ClientDisconnectPolicy::CancelOnDisconnect
-            || self.handle.terminal.load(Ordering::Acquire)
-            || subscribers.notified
-        {
+        let notify = {
+            let mut subscribers = self.handle.subscribers.lock().expect("subscriber lock");
+            subscribers.count = subscribers.count.saturating_sub(1);
+            if !self.armed
+                || subscribers.count != 0
+                || self.handle.disconnect_policy != ClientDisconnectPolicy::CancelOnDisconnect
+                || self.handle.terminal.load(Ordering::Acquire)
+                || subscribers.notified
+            {
+                false
+            } else {
+                subscribers.notified = true;
+                true
+            }
+        };
+        if !notify {
             return;
         }
-        subscribers.notified = true;
-        // The gateway's typed reason is recorded before the request so the
-        // worker commits `client_disconnect` (the core VM has no dedicated
-        // variant; the request maps onto the core Requested reason).
-        *self
-            .handle
-            .cancel_reason
-            .lock()
-            .expect("cancel reason lock") = Some("client_disconnect");
-        self.handle.cancel.request(CancellationReason::Requested);
+        // Take the commit gate for the winning reason record: the result commit
+        // holds the same gate across its final recheck and durable write, so a
+        // disconnect either closes the window before that recheck or waits
+        // until the result is durably committed. The slow capability cleanup
+        // runs after the gate is released.
+        {
+            let _serial = self.commit_gate.lock();
+            if self.handle.terminal.load(Ordering::Acquire) {
+                return;
+            }
+            // The gateway's typed reason is recorded only when it wins the
+            // shared first-reason decision, so a disconnect never rewrites an
+            // earlier deadline; the worker then commits exactly the recorded
+            // reason (the core VM has no dedicated variant; the request maps
+            // onto Requested). The label is written in the same section as the
+            // request, so a woken reader never sees a missing label.
+            self.handle
+                .request_cancel_with_label(CancellationReason::Requested, "client_disconnect");
+        }
         self.handle.cancel_run_tools();
     }
 }
@@ -1019,12 +1054,22 @@ impl Drop for SubscriberGuard {
 /// The typed gateway cancellation reason recorded on the handle, or the
 /// fallback when the cancellation was requested by the worker itself
 /// (deadline) or by the core (e.g. parent).
+///
+/// A reason already recorded on the shared cancellation clock always wins:
+/// once the deadline reason is recorded, a later stop/disconnect/halt cannot
+/// rewrite it, so the terminal string is derived from the same decision the
+/// call settlement used. The handle string only distinguishes the winning
+/// `Requested` class (operator stop, client disconnect, resource close).
 fn handle_cancel_reason(handle: &RunHandle, fallback: &'static str) -> &'static str {
-    handle
-        .cancel_reason
-        .lock()
-        .expect("cancel reason lock")
-        .unwrap_or(fallback)
+    match handle.cancel.settled_reason() {
+        Some(CancellationReason::Deadline) => "deadline",
+        Some(_) => handle
+            .cancel_reason
+            .lock()
+            .expect("cancel reason lock")
+            .unwrap_or(fallback),
+        None => fallback,
+    }
 }
 
 /// Admission request built by the transport from the normalized request.
@@ -1574,6 +1619,12 @@ struct AgentServiceInner {
     crash_after_provider_commit: AtomicBool,
     crash_after_provider_request: AtomicBool,
     crash_after_tool_commit: AtomicBool,
+    /// Test-only one-shot rendezvous immediately before a successful tool
+    /// result is arbitrated for publication. It runs outside every
+    /// coordination lock so the observer may accept a stop, client disconnect
+    /// or halt in that window.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    commit_prepublish_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     provider_commit_crashed: AtomicBool,
     tool_packages: Mutex<Option<Arc<crate::plugins::PackageStore>>>,
     plugin_control: Mutex<Option<plugin_admin::PluginControlBinding>>,
@@ -2130,6 +2181,8 @@ impl AgentService {
             crash_after_provider_commit: AtomicBool::new(false),
             crash_after_provider_request: AtomicBool::new(false),
             crash_after_tool_commit: AtomicBool::new(false),
+            #[cfg(any(test, feature = "workspace-io-fault"))]
+            commit_prepublish_observer: Mutex::new(None),
             provider_commit_crashed: AtomicBool::new(false),
             tool_packages: Mutex::new(None),
             plugin_control: Mutex::new(None),
@@ -2569,6 +2622,23 @@ impl AgentService {
         self.inner
             .provider_commit_crashed
             .store(false, Ordering::SeqCst);
+    }
+
+    /// Test seam: one-shot rendezvous immediately before a successful tool
+    /// result is arbitrated for publication. It is the window after the early
+    /// commit recheck and before the final recheck plus durable write. The
+    /// observer runs outside every coordination lock and may accept an
+    /// operator stop, a last-subscriber client disconnect or a service halt.
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    pub fn inject_commit_prepublish_observer_for_test(
+        &self,
+        observer: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        *self
+            .inner
+            .commit_prepublish_observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
     }
 
     pub(crate) fn take_crash_after_provider_commit(&self) -> bool {
@@ -5789,6 +5859,7 @@ impl AgentService {
     fn restored_run_handle(
         &self,
         cancel: RunCancellation,
+        initial_cancel_label: Option<&'static str>,
         prompt: Arc<str>,
         workspace_authority: Option<Arc<crate::runtime::rss_runner::WorkspaceAuthority>>,
         pinned_tool: Option<crate::runtime::agent_host::PinnedToolProgram>,
@@ -5800,7 +5871,12 @@ impl AgentService {
             terminal_at: Mutex::new(None),
             permit: Mutex::new(None),
             terminal: AtomicBool::new(false),
-            cancel_reason: Mutex::new(None),
+            // The label of a reason recorded before the handle existed is part
+            // of the handle's initial state, so publication under the runs
+            // lock reveals the request and its label together. A reader that
+            // obtains the handle can never observe a woken clock with an
+            // empty label and fall back to a caller-supplied string.
+            cancel_reason: Mutex::new(initial_cancel_label),
             subscribers: Mutex::new(SubscriberState {
                 count: 0,
                 notified: false,
@@ -5856,9 +5932,16 @@ impl AgentService {
             RunCancellation::from_wall_deadline_ms(deadline_at_ms, now_ms)
         };
         // A stopped reconstruction is cancellation-only. Do not prepare a new
-        // executable pin before restoring the original stop state.
-        if status == "stopping" {
-            cancel.request(CancellationReason::Requested);
+        // executable pin before restoring the original stop state. The
+        // recorded request's label is carried into the handle constructor
+        // below: the stop reason is recorded here, before any reader can
+        // obtain the handle, and the runs-lock publication only happens once
+        // the label is already in the slot. The post-insert
+        // `request_user_stop` is then only the tool-cancellation step (or a
+        // real stop of an already-published handle), never the label source.
+        let mut restored_cancel_label: Option<&'static str> = None;
+        if status == "stopping" && cancel.request(CancellationReason::Requested) {
+            restored_cancel_label = Some("requested");
         }
         let prompt = context.coding_system_prompt.clone().unwrap_or_default();
         // One local decision for every non-executable reconstruction: the
@@ -5998,7 +6081,8 @@ impl AgentService {
         let registered = if let Some(existing) = runs.get(run_id).cloned() {
             existing
         } else if Self::original_clock_closed(&cancel) {
-            let handle = self.restored_run_handle(cancel, prompt, None, None, None);
+            let handle =
+                self.restored_run_handle(cancel, restored_cancel_label, prompt, None, None, None);
             runs.insert(run_id.to_string(), Arc::clone(&handle));
             handle
         } else {
@@ -6011,6 +6095,7 @@ impl AgentService {
             }
             let handle = self.restored_run_handle(
                 cancel,
+                restored_cancel_label,
                 prompt,
                 workspace_authority,
                 pinned_tool,
@@ -10050,7 +10135,23 @@ impl AgentService {
         Some(SubscriberGuard {
             handle,
             armed: true,
+            commit_gate: Arc::clone(&self.inner.commit_gate),
         })
+    }
+
+    /// Test seam: attach one live subscriber exactly as the SSE transport does
+    /// and then drop it, running the real last-subscriber disconnect logic. A
+    /// test can call this inside a commit window to race a successful result
+    /// with the configured `cancel-on-disconnect` policy.
+    #[cfg(feature = "workspace-io-fault")]
+    pub fn drop_last_subscriber_for_test(&self, run_id: &str) -> bool {
+        match self.attach_subscriber(run_id) {
+            Some(guard) => {
+                drop(guard);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Requests a typed stop for an active run. Idempotent: the first request
@@ -10066,31 +10167,51 @@ impl AgentService {
             .expect("runs lock")
             .get(run_id)
             .cloned()?;
-        let mut store = self.inner.store.write();
-        let status = store
-            .runs
-            .get_mut(run_id)
-            .map(|run| run.status.clone())
-            .unwrap_or_default();
-        if status == "started" {
-            if let Some(run) = store.runs.get_mut(run_id) {
-                run.status = "stopping".to_string();
+        // The stop's durable status flip and typed-reason record are serialized
+        // with the result commit gate. A result commit holds this gate across
+        // its final recheck and durable write, so a stop either lands before
+        // that recheck (which sees `"stopping"` and refuses the result) or
+        // waits until the result is durably committed (the call stays
+        // successful and only the run terminal records the stop). It can never
+        // land between the recheck and the write.
+        let _serial = self.inner.commit_gate.lock();
+        let mut accepted = false;
+        let outcome = {
+            let mut store = self.inner.store.write();
+            let status = store
+                .runs
+                .get_mut(run_id)
+                .map(|run| run.status.clone())
+                .unwrap_or_default();
+            if status == "started" {
+                if let Some(run) = store.runs.get_mut(run_id) {
+                    run.status = "stopping".to_string();
+                }
+                // The durable "stopping" status is recorded, then the typed
+                // reason and its label are recorded only if no earlier reason
+                // (for example an elapsed deadline) already won. A stop never
+                // rewrites that shared decision, so the call settlement and the
+                // run terminal agree, and no woken reader sees a missing label.
+                handle.request_cancel_with_label(CancellationReason::Requested, "requested");
+                accepted = true;
+                Some("stopping".to_string())
+            } else {
+                Some(status)
             }
-            // The typed reason is recorded before the request so any worker
-            // observing the cancellation commits exactly this reason.
-            *handle.cancel_reason.lock().expect("cancel reason lock") = Some("requested");
-            handle.cancel.request(CancellationReason::Requested);
-            drop(store);
+        };
+        // Release both the gate and the store lock before the slow capability
+        // cleanup: it may initialize and recover tokens, and it never needs to
+        // be inside the commit arbitration.
+        drop(_serial);
+        if accepted {
             handle.cancel_run_tools();
             tracing::debug!(
                 run_id,
                 reason = "requested",
                 "typed cancellation requested for the run"
             );
-            Some("stopping".to_string())
-        } else {
-            Some(status)
         }
+        outcome
     }
 
     /// Cancels every active run with the typed resource-closed reason and
@@ -10112,8 +10233,21 @@ impl AgentService {
             "halting the gateway: cancelling every active run"
         );
         for handle in handles {
-            *handle.cancel_reason.lock().expect("cancel reason lock") = Some("resource_closed");
-            handle.cancel.request(CancellationReason::ResourceClosed);
+            // The winning reason is recorded under the same commit gate as the
+            // result publication decision, so a halt either closes the window
+            // before the final publication recheck or waits until the result is
+            // durably committed. It can never land between the recheck and the
+            // write. The gateway label is written in the same section as the
+            // request, so a worker woken by ResourceClosed cannot read a
+            // missing label and fall back to `requested`.
+            let serial = self.inner.commit_gate.lock();
+            if !handle.terminal.load(Ordering::Acquire) {
+                handle.request_cancel_with_label(
+                    CancellationReason::ResourceClosed,
+                    "resource_closed",
+                );
+            }
+            drop(serial);
             handle.cancel_run_tools();
         }
     }
@@ -12504,16 +12638,11 @@ impl DurableToolLifecycle for ServiceDurableLifecycle {
         if !tool_result.artifacts.is_empty() {
             data["artifacts"] = json!(tool_result.artifacts);
         }
+        // One atomic result pair: both events and the `tool_result` message in
+        // a single durable transaction, so a stop can never observe a lone
+        // `tool.output` without the matching tool end event.
         self.events
-            .commit_step("tool.output", data.clone(), Some(&tool_result))
-            .map_err(|error| match error {
-                EventCommitError::PersistFailed(message) => {
-                    LifecycleError::ResultCommitFailed(message)
-                }
-                other => map_event_commit_error(other),
-            })?;
-        self.events
-            .commit_step(event_type, data, Some(&tool_result))
+            .commit_result_pair(event_type, data, &tool_result)
             .map_err(|error| match error {
                 EventCommitError::PersistFailed(message) => {
                     LifecycleError::ResultCommitFailed(message)
@@ -12642,6 +12771,27 @@ struct ServiceEventCommitter {
     service: Weak<AgentServiceInner>,
 }
 
+impl ServiceEventCommitter {
+    /// One arbitration read for a successful tool result, taken under
+    /// `commit_gate` immediately before the durable write. Publication is
+    /// closed once the run's typed cancellation clock has settled: an operator
+    /// stop, a competitor client disconnect or a halt recorded the first
+    /// reason on the shared clock, or the absolute deadline elapsed. A durable
+    /// stop that won before the deadline remains `Requested`; once the
+    /// cancellation clock is closed no later request rewrites it. The call
+    /// settlement and the run terminal read the same
+    /// [`crate::runtime::rss_runner::RunCancellation::settled_reason`] decision.
+    fn result_publication_closed(&self, durable_stopping: bool) -> bool {
+        if durable_stopping {
+            return true;
+        }
+        match self.handle.upgrade() {
+            Some(handle) => handle.cancel.settled_reason().is_some(),
+            None => true,
+        }
+    }
+}
+
 impl DurableEventCommitter for ServiceEventCommitter {
     fn commit_managed_started(
         &self,
@@ -12667,6 +12817,22 @@ impl DurableEventCommitter for ServiceEventCommitter {
             .upgrade()
             .map(|handle| handle.cancel.requested().is_some())
             .unwrap_or(true)
+    }
+
+    #[cfg(any(test, feature = "workspace-io-fault"))]
+    fn commit_prepublish_for_test(&self) {
+        // Clone the observer out of the slot before calling it so the test
+        // callback may accept a cancellation without holding this lock.
+        let observer = self.service.upgrade().and_then(|inner| {
+            inner
+                .commit_prepublish_observer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        });
+        if let Some(observer) = observer {
+            observer();
+        }
     }
 
     fn commit(&self, event_type: &str, data: JsonValue) -> Result<(), EventCommitError> {
@@ -12712,6 +12878,320 @@ impl DurableEventCommitter for ServiceEventCommitter {
         AgentService { inner }.replay_durable_tool_result(&self.run_id, tool_call_id, name)
     }
 
+    fn commit_result_pair(
+        &self,
+        event_type: &str,
+        data: JsonValue,
+        result: &ToolResult,
+    ) -> Result<(), EventCommitError> {
+        if self.is_terminal() {
+            return Err(EventCommitError::Terminal);
+        }
+        let tool_call_id = data
+            .get("tool_call_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let first_event_id = if tool_call_id.is_empty() {
+            String::new()
+        } else {
+            durable_tool_event_id(&self.run_id, &tool_call_id, "tool.output")
+        };
+        let second_event_id = if tool_call_id.is_empty() {
+            String::new()
+        } else {
+            durable_tool_event_id(&self.run_id, &tool_call_id, event_type)
+        };
+        let message_id = if tool_call_id.is_empty() {
+            String::new()
+        } else {
+            durable_message_id(&self.run_id, "result", &tool_call_id)
+        };
+        // Early arbitration: one gate-held read for the idempotent presence
+        // probe and the first publication refusal. It is released before the
+        // test-visible prepublish window; the final recheck below is
+        // authoritative.
+        {
+            let _serial = self.commit_gate.lock();
+            let store = self.store.read();
+            let Some(run) = store.runs.get(&self.run_id) else {
+                return Err(EventCommitError::Terminal);
+            };
+            if run_is_terminal(&run.status) {
+                return Err(EventCommitError::Terminal);
+            }
+            let first_present = !first_event_id.is_empty()
+                && run
+                    .events
+                    .iter()
+                    .any(|event| event.event_id == first_event_id);
+            let second_present = !second_event_id.is_empty()
+                && run
+                    .events
+                    .iter()
+                    .any(|event| event.event_id == second_event_id);
+            if first_present && second_present {
+                return Ok(());
+            }
+            if result.ok && self.result_publication_closed(run.status == "stopping") {
+                return Err(EventCommitError::Cancelled);
+            }
+        }
+        // Test-only prepublish observation: the early arbitration saw an open
+        // publication window and every coordination lock is released. A stop,
+        // client disconnect or halt accepted here must be refused by the final
+        // recheck rather than published.
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        self.commit_prepublish_for_test();
+        // The final recheck and the durable write are one indivisible interval
+        // under the commit gate. Every cancellation-winning flip (stop, client
+        // disconnect, halt) takes the same gate, so it can only land before
+        // this recheck (refused with zero writes) or after the durable write
+        // (the committed call stays successful).
+        let _serial = self.commit_gate.lock();
+        enum ResultPairAction {
+            MissingFirst(ReservedCommit),
+            MissingSecond(ReservedCommit),
+            Pair(ReservedPair),
+        }
+        let action = {
+            let store = self.store.read();
+            let Some(run) = store.runs.get(&self.run_id) else {
+                return Err(EventCommitError::Terminal);
+            };
+            if run_is_terminal(&run.status) {
+                return Err(EventCommitError::Terminal);
+            }
+            let first_present = !first_event_id.is_empty()
+                && run
+                    .events
+                    .iter()
+                    .any(|event| event.event_id == first_event_id);
+            let second_present = !second_event_id.is_empty()
+                && run
+                    .events
+                    .iter()
+                    .any(|event| event.event_id == second_event_id);
+            if first_present && second_present {
+                return Ok(());
+            }
+            // Single arbitration read for a successful tool result, taken
+            // under the commit gate before persistence. A stop already
+            // recording `"stopping"` or an elapsed/recorded deadline refuses
+            // the whole pair with zero writes. A failed result is published
+            // even after a stop, matching `commit_step`.
+            if result.ok && self.result_publication_closed(run.status == "stopping") {
+                return Err(EventCommitError::Cancelled);
+            }
+            let session_id = run.session_id.clone();
+            let (parent_message_id, tool_name) = lookup_run_tool_parent(&store, run, &tool_call_id)
+                .ok_or(EventCommitError::MissingParent)?;
+            let private_action = store.sessions.get(&session_id).is_some_and(|session| {
+                session
+                    .messages
+                    .iter()
+                    .any(|message| message.id == parent_message_id && is_acp_action(message))
+            });
+            let role = if private_action { "tool" } else { "user" };
+            let metadata = if private_action {
+                json!({"acp_action":true})
+            } else {
+                JsonValue::Null
+            };
+            let ordinal = store.sessions.get(&session_id).map(next_message_ordinal);
+            let include_failure_data = data.get("name").and_then(JsonValue::as_str)
+                == Some(acp_session_pins::DELEGATION_TOOL_NAME)
+                && result.data.get("status").is_some();
+            let content =
+                tool_result_content_json_with_data(&tool_call_id, result, include_failure_data);
+            let now = timestamp();
+            let mut first_event = if first_present {
+                None
+            } else {
+                let mut event =
+                    event_candidate(run, "tool.output", data.clone(), self.max_event_bytes);
+                if !first_event_id.is_empty() {
+                    event.event_id = first_event_id.clone();
+                }
+                event.timestamp = now;
+                Some(event)
+            };
+            let mut second_event = if second_present {
+                None
+            } else {
+                let mut event =
+                    event_candidate(run, event_type, data.clone(), self.max_event_bytes);
+                if !second_event_id.is_empty() {
+                    event.event_id = second_event_id.clone();
+                }
+                event.timestamp = now;
+                Some(event)
+            };
+            if let (Some(first), Some(second)) = (first_event.as_mut(), second_event.as_mut()) {
+                second.seq = first.seq + 1;
+            }
+            let message = SessionMessage {
+                id: message_id.clone(),
+                session_id: session_id.clone(),
+                role: role.to_string(),
+                content,
+                created_at: now,
+                run_id: Some(self.run_id.clone()),
+                finish_reason: None,
+                name: if tool_name.is_empty() {
+                    None
+                } else {
+                    Some(tool_name.clone())
+                },
+                tool_call_id: Some(tool_call_id.clone()),
+                parent_message_id: if parent_message_id.is_empty() {
+                    None
+                } else {
+                    Some(parent_message_id.clone())
+                },
+                token_estimate: None,
+                metadata: metadata.clone(),
+                ordinal,
+            };
+            let role_json = role.to_string();
+            let metadata_json = if private_action {
+                metadata.to_string()
+            } else {
+                "{}".into()
+            };
+            let content_json =
+                serde_json::to_string(&message.content).unwrap_or_else(|_| "[]".to_string());
+            match (first_event, second_event) {
+                (Some(first_event), None) => {
+                    let payload_json = serde_json::to_string(&first_event.data)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let persist_payload = json!({
+                        "run_id": self.run_id,
+                        "session_id": session_id,
+                        "event_id": first_event.event_id,
+                        "event_type": first_event.event,
+                        "payload_json": payload_json,
+                        "now_ms": now,
+                        "max_events": self.max_events_per_run,
+                        "message_id": message_id,
+                        "role": role_json,
+                        "content_json": content_json,
+                        "name": tool_name,
+                        "tool_call_id": tool_call_id,
+                        "parent_message_id": parent_message_id,
+                        "token_estimate": 0,
+                        "metadata_json": metadata_json,
+                        "finish_reason": "",
+                        "seq": first_event.seq,
+                        "ordinal": ordinal.unwrap_or(0),
+                    });
+                    ResultPairAction::MissingSecond(ReservedCommit {
+                        event: first_event,
+                        message: Some(message),
+                        persist_payload,
+                        kind: PersistKind::Step,
+                        max_events_per_run: self.max_events_per_run,
+                    })
+                }
+                (None, Some(second_event)) => {
+                    let payload_json = serde_json::to_string(&second_event.data)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let persist_payload = json!({
+                        "run_id": self.run_id,
+                        "session_id": session_id,
+                        "event_id": second_event.event_id,
+                        "event_type": second_event.event,
+                        "payload_json": payload_json,
+                        "now_ms": now,
+                        "max_events": self.max_events_per_run,
+                        "message_id": message_id,
+                        "role": role_json,
+                        "content_json": content_json,
+                        "name": tool_name,
+                        "tool_call_id": tool_call_id,
+                        "parent_message_id": parent_message_id,
+                        "token_estimate": 0,
+                        "metadata_json": metadata_json,
+                        "finish_reason": "",
+                        "seq": second_event.seq,
+                        "ordinal": ordinal.unwrap_or(0),
+                    });
+                    ResultPairAction::MissingFirst(ReservedCommit {
+                        event: second_event,
+                        message: Some(message),
+                        persist_payload,
+                        kind: PersistKind::Step,
+                        max_events_per_run: self.max_events_per_run,
+                    })
+                }
+                (Some(first_event), Some(second_event)) => {
+                    let payload_json_a = serde_json::to_string(&first_event.data)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let payload_json_b = serde_json::to_string(&second_event.data)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let persist_payload = json!({
+                        "run_id": self.run_id,
+                        "session_id": session_id,
+                        "event_id_a": first_event.event_id,
+                        "event_type_a": first_event.event,
+                        "payload_json_a": payload_json_a,
+                        "event_id_b": second_event.event_id,
+                        "event_type_b": second_event.event,
+                        "payload_json_b": payload_json_b,
+                        "now_ms": now,
+                        "max_events": self.max_events_per_run,
+                        "message_id": message_id,
+                        "role": role_json,
+                        "content_json": content_json,
+                        "name": tool_name,
+                        "tool_call_id": tool_call_id,
+                        "parent_message_id": parent_message_id,
+                        "token_estimate": 0,
+                        "metadata_json": metadata_json,
+                        "finish_reason": "",
+                        "seq_a": first_event.seq,
+                        "seq_b": second_event.seq,
+                        "ordinal": ordinal.unwrap_or(0),
+                    });
+                    ResultPairAction::Pair(ReservedPair {
+                        first: first_event,
+                        second: second_event,
+                        message: Some(message),
+                        persist_payload,
+                        max_events_per_run: self.max_events_per_run,
+                    })
+                }
+                (None, None) => {
+                    return Err(EventCommitError::Corrupt(
+                        "result pair has no events to persist".into(),
+                    ));
+                }
+            }
+        };
+        let persisted = match action {
+            ResultPairAction::MissingFirst(reserved)
+            | ResultPairAction::MissingSecond(reserved) => {
+                persist_and_apply(&self.store, self.persistence.as_deref(), reserved)
+            }
+            ResultPairAction::Pair(reserved) => {
+                persist_and_apply_pair(&self.store, self.persistence.as_deref(), reserved)
+            }
+        };
+        if persisted.is_ok()
+            && matches!(event_type, "tool.completed" | "tool.failed")
+            && let Some(inner) = self.service.upgrade()
+        {
+            let failed = event_type == "tool.failed" || !result.ok;
+            let truncated = result.truncated;
+            inner.metrics.account_tool_attempt(failed, truncated);
+            if inner.crash_after_tool_commit.swap(false, Ordering::SeqCst) {
+                inner.provider_commit_crashed.store(true, Ordering::SeqCst);
+                panic!("tool_commit_crash");
+            }
+        }
+        persisted
+    }
+
     fn commit_step(
         &self,
         event_type: &str,
@@ -12721,7 +13201,6 @@ impl DurableEventCommitter for ServiceEventCommitter {
         if self.is_terminal() {
             return Err(EventCommitError::Terminal);
         }
-        let _serial = self.commit_gate.lock();
         let tool_call_id = data
             .get("tool_call_id")
             .and_then(JsonValue::as_str)
@@ -12746,6 +13225,42 @@ impl DurableEventCommitter for ServiceEventCommitter {
                 && result.data.get("status").is_some();
             tool_result_content_json_with_data(&tool_call_id, result, include_failure_data)
         });
+        // Early arbitration: one gate-held read for the idempotent event probe
+        // and the first publication refusal. It is released before the
+        // test-visible prepublish window; the final recheck below is
+        // authoritative.
+        {
+            let _serial = self.commit_gate.lock();
+            let store = self.store.read();
+            let Some(run) = store.runs.get(&self.run_id) else {
+                return Err(EventCommitError::Terminal);
+            };
+            if run_is_terminal(&run.status) {
+                return Err(EventCommitError::Terminal);
+            }
+            if !event_id.is_empty() && run.events.iter().any(|event| event.event_id == event_id) {
+                return Ok(());
+            }
+            if attach_message
+                && result.is_some_and(|tool| tool.ok)
+                && matches!(event_type, "tool.output" | "tool.completed")
+                && self.result_publication_closed(run.status == "stopping")
+            {
+                return Err(EventCommitError::Cancelled);
+            }
+        }
+        // Test-only prepublish observation: the early arbitration saw an open
+        // publication window and every coordination lock is released. A stop,
+        // client disconnect or halt accepted here must be refused by the final
+        // recheck rather than published.
+        #[cfg(any(test, feature = "workspace-io-fault"))]
+        self.commit_prepublish_for_test();
+        // The final recheck and the durable write are one indivisible interval
+        // under the commit gate. Every cancellation-winning flip takes the same
+        // gate, so it can only land before this recheck (refused with zero
+        // writes) or after the durable write (the committed call stays
+        // successful).
+        let _serial = self.commit_gate.lock();
         let reserved = {
             let store = self.store.read();
             let Some(run) = store.runs.get(&self.run_id) else {
@@ -12756,6 +13271,21 @@ impl DurableEventCommitter for ServiceEventCommitter {
             }
             if !event_id.is_empty() && run.events.iter().any(|event| event.event_id == event_id) {
                 return Ok(());
+            }
+            // Re-sample the two facts that close the publication window while
+            // the commit gate is held, immediately before persisting. A
+            // successful tool result must not land after an operator stop
+            // durably accepted `"stopping"` or after the absolute deadline
+            // elapsed; the caller then settles the call with the typed reason
+            // instead of publishing output that the run terminal already
+            // cancelled. The same decision feeds the call settlement and the
+            // run terminal.
+            if attach_message
+                && result.is_some_and(|tool| tool.ok)
+                && matches!(event_type, "tool.output" | "tool.completed")
+                && self.result_publication_closed(run.status == "stopping")
+            {
+                return Err(EventCommitError::Cancelled);
             }
             let session_id = run.session_id.clone();
             let (parent_message_id, tool_name) = if attach_message {
@@ -13051,6 +13581,7 @@ impl DurableEventCommitter for ServiceEventCommitter {
                     PairAction::Pair(ReservedPair {
                         first: first_event,
                         second: second_event,
+                        message: None,
                         persist_payload,
                         max_events_per_run: self.max_events_per_run,
                     })
@@ -13257,6 +13788,10 @@ struct ReservedCommit {
 struct ReservedPair {
     first: GatewayEvent,
     second: GatewayEvent,
+    /// Optional durable session message attached to the second event. It is
+    /// written in the same transaction as both events, so a stop can never
+    /// observe a lone `tool.output` without its tool end event.
+    message: Option<SessionMessage>,
     persist_payload: JsonValue,
     max_events_per_run: usize,
 }
@@ -13319,12 +13854,35 @@ fn apply_reserved(store: &mut GatewayStore, reserved: &ReservedCommit) {
 fn persist_and_apply_pair(
     store: &RwLock<GatewayStore>,
     persistence: Option<&GatewayPersistence>,
-    reserved: ReservedPair,
+    mut reserved: ReservedPair,
 ) -> Result<(), EventCommitError> {
     let durable = match persistence {
-        Some(persistence) => persistence
-            .event_append_pair(&reserved.persist_payload)
-            .map(|_| ()),
+        Some(persistence) => {
+            if reserved.message.is_some() {
+                // Result pair: both events plus the attached `tool_result`
+                // message in one transaction.
+                match persistence.step_commit_pair(&reserved.persist_payload) {
+                    Ok(data) => {
+                        // Mirror the sequences the durable transaction actually
+                        // allocated (identical to the reserved candidates in the
+                        // live path, but authoritative if a retry deduped).
+                        if let Some(seq) = data.get("seq_a").and_then(JsonValue::as_u64) {
+                            reserved.first.seq = seq;
+                        }
+                        if let Some(seq) = data.get("seq_b").and_then(JsonValue::as_u64) {
+                            reserved.second.seq = seq;
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                // Prepare pair: two events, no session message.
+                persistence
+                    .event_append_pair(&reserved.persist_payload)
+                    .map(|_| ())
+            }
+        }
         None => Ok(()),
     };
     match durable {
@@ -13354,6 +13912,17 @@ fn apply_reserved_pair(store: &mut GatewayStore, reserved: &ReservedPair) {
     if let Some(run) = store.runs.get_mut(&reserved.first.run_id) {
         apply_event_locked(run, &reserved.first, reserved.max_events_per_run);
         apply_event_locked(run, &reserved.second, reserved.max_events_per_run);
+    }
+    if let Some(message) = &reserved.message
+        && let Some(session) = store.sessions.get_mut(&message.session_id)
+        && !session
+            .messages
+            .iter()
+            .any(|existing| existing.id == message.id)
+    {
+        session.messages.push(message.clone());
+        session.view.message_count = session.messages.len();
+        session.view.updated_at = timestamp();
     }
 }
 
