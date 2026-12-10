@@ -363,7 +363,7 @@ async fn host_bound_cycle_rejects_caller_authority_and_pins_native_receipts() {
     assert!(generation_b > generation_a);
     assert_eq!(activated_b["graph_id"], graph_b);
     let history_before = PluginControlStore::new(&GatewayPersistence::open(&config, &db).unwrap())
-        .activation_history()
+        .activation_history_for_space("owner-space")
         .unwrap();
     assert!(
         history_before
@@ -387,7 +387,7 @@ async fn host_bound_cycle_rejects_caller_authority_and_pins_native_receipts() {
         format!("owner-space.{generation_a}")
     );
     let history_after = PluginControlStore::new(&GatewayPersistence::open(&config, &db).unwrap())
-        .activation_history()
+        .activation_history_for_space("owner-space")
         .unwrap();
     assert!(
         history_after
@@ -847,7 +847,10 @@ async fn revoked_formal_graph_prepare_and_activate_return_409() {
     assert!(control.graph_revocation(&graph_b).unwrap().is_none());
 
     let active_before = control.activation().unwrap();
-    let history_before = control.activation_history().unwrap().len();
+    let history_before = control
+        .activation_history_for_space("owner-space")
+        .unwrap()
+        .len();
     let mut workspace_before: Vec<_> = std::fs::read_dir(&workspace)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -865,7 +868,13 @@ async fn revoked_formal_graph_prepare_and_activate_return_409() {
     let active_after = control.activation().unwrap();
     assert_eq!(active_after.generation, active_before.generation);
     assert_eq!(active_after.graph_id, active_before.graph_id);
-    assert_eq!(control.activation_history().unwrap().len(), history_before);
+    assert_eq!(
+        control
+            .activation_history_for_space("owner-space")
+            .unwrap()
+            .len(),
+        history_before
+    );
     let mut workspace_after: Vec<_> = std::fs::read_dir(&workspace)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -1429,7 +1438,7 @@ fn control_snapshot(
     let control = PluginControlStore::new(&persistence);
     (
         control.activation().unwrap(),
-        control.activation_history().unwrap(),
+        control.activation_history_for_space("owner-space").unwrap(),
     )
 }
 

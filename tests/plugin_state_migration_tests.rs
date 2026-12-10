@@ -8526,15 +8526,25 @@ async fn stateful_rollback_keeps_referenced_root_through_orphan_collection() {
             .collect::<Vec<_>>()
     };
     let first = control
-        .activate(&before.graph_id, 0, &refs(&before))
+        .activate_for_space(&before.graph_id, 0, &refs(&before), "owner-space")
         .expect("activate stateful graph");
     assert_eq!(first.generation, 1);
     let second = control
-        .activate(&after.graph_id, first.generation, &refs(&after))
+        .activate_for_space(
+            &after.graph_id,
+            first.generation,
+            &refs(&after),
+            "owner-space",
+        )
         .expect("activate next graph");
     assert_eq!(second.generation, 2);
     let third = control
-        .activate(&before.graph_id, second.generation, &refs(&before))
+        .activate_for_space(
+            &before.graph_id,
+            second.generation,
+            &refs(&before),
+            "owner-space",
+        )
         .expect("rollback to stateful graph");
     assert_eq!(third.generation, second.generation + 1);
     assert_eq!(third.graph_id, before.graph_id);

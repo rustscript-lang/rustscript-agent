@@ -655,6 +655,69 @@ pub fn run(input: SqlFixtureInput) -> bool {
         .expect("v1 crafter should compile")
 }
 
+/// Builds a released-v6 database with legacy activation rows: it executes
+/// migrations 1 through 6 exactly as a v6 release would have (the v6
+/// activation tables have no deployment-space column), records versions
+/// 1 through 6, then inserts pointer and history rows in the v6 shape.
+fn released_v6_runner(root: &std::path::Path) -> AgentRunner {
+    for module in STORAGE_FILES {
+        fs::copy(storage_root().join(module), root.join(module))
+            .expect("production schema modules should be copied");
+    }
+    let source = r#"
+use sqlite;
+use self::schema as schema;
+struct SqlFixtureInput { db_name: string }
+pub fn run(input: SqlFixtureInput) -> bool {
+    let limits: SqliteLimits = {
+        max_connections: Some(1),
+        max_statements: Some(64),
+        max_rows: Some(64),
+        max_columns: Some(128),
+        max_result_bytes: Some(65536),
+        max_statement_bytes: Some(1048576),
+        max_parameters: Some(128),
+        max_parameter_bytes: Some(1048576),
+        max_pending_operations: Some(32),
+        max_transaction_ms: Some(5000),
+        busy_timeout_ms: Some(1000)
+    };
+    let options: SqliteOpenOptions = {
+        path: Some(input.db_name),
+        mode: Some("read_write_create"),
+        limits: Some(limits.copy())
+    };
+    let db = sqlite::open(options);
+    sqlite::execute(&db, schema::schema_migrations_table_sql(), []);
+    let mut migration_index = 0;
+    while migration_index < 6 {
+        let mut statement_index = 0;
+        while statement_index < schema::schema_migration_statement_count(migration_index) {
+            sqlite::execute(&db, schema::schema_migration_statement(migration_index, statement_index), []);
+            statement_index += 1;
+        }
+        let params: array<SqliteValue> = [
+            { kind: "int", int_value: Some(schema::schema_migration_version(migration_index)) },
+            { kind: "text", text_value: Some(schema::schema_migration_name(migration_index)) },
+            { kind: "text", text_value: Some(schema::schema_migration_checksum(migration_index)) },
+            { kind: "int", int_value: Some(1) }
+        ];
+        sqlite::execute(&db, schema::schema_migration_record_sql(), params);
+        migration_index += 1;
+    }
+    sqlite::execute(&db, "INSERT INTO plugin_activation_history (generation, graph_id, previous_graph_id, activated_at_ms) VALUES (1, 'graph-legacy-a', '', 900)", []);
+    sqlite::execute(&db, "INSERT INTO plugin_activation_history (generation, graph_id, previous_graph_id, activated_at_ms) VALUES (2, 'graph-legacy', 'graph-legacy-a', 1000)", []);
+    sqlite::execute(&db, "INSERT INTO plugin_activation (id, graph_id, generation, updated_at_ms) VALUES (1, 'graph-legacy', 2, 1000)", []);
+    sqlite::close(db);
+    true
+}
+"#;
+    let path = root.join("craft-v6.rss");
+    fs::write(&path, source).expect("v6 crafter should be written");
+    AgentRunner::from_file(&path, AgentConfig::default().with_sqlite_root(root))
+        .expect("v6 crafter should compile")
+}
+
 #[test]
 fn native_agent_sources_do_not_define_private_host_functions() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -796,7 +859,7 @@ fn production_storage_commands_return_sqlite_results_and_preserve_idempotency() 
 
     let migration = run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
     assert_eq!(migration["ok"], json!(true));
-    assert_eq!(result_data(&migration)["schema_version"], json!(6));
+    assert_eq!(result_data(&migration)["schema_version"], json!(7));
 
     let session_create = run_storage(
         &runner,
@@ -1728,9 +1791,9 @@ fn migrations_are_transactional_idempotent_and_upgrade_from_released_versions() 
     let runner = storage_runner(&root);
 
     let first = run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
-    assert_eq!(result_data(&first)["schema_version"], json!(6));
+    assert_eq!(result_data(&first)["schema_version"], json!(7));
     let second = run_storage(&runner, db_name, "migrate-2", "migrate", json!({}), 2);
-    assert_eq!(result_data(&second)["schema_version"], json!(6));
+    assert_eq!(result_data(&second)["schema_version"], json!(7));
 
     // A released v1 database upgrades to v3 without re-running v1. The
     // crafter builds a real v1 schema by executing the production schema
@@ -1739,7 +1802,7 @@ fn migrations_are_transactional_idempotent_and_upgrade_from_released_versions() 
     let v1_crafter = released_v1_runner(&root);
     run_raw_sql(&v1_crafter, v1_db);
     let upgraded = run_storage(&runner, v1_db, "migrate-upgrade", "migrate", json!({}), 3);
-    assert_eq!(result_data(&upgraded)["schema_version"], json!(6));
+    assert_eq!(result_data(&upgraded)["schema_version"], json!(7));
     let run_created = run_storage(
         &runner,
         v1_db,
@@ -1806,6 +1869,291 @@ fn migrations_are_transactional_idempotent_and_upgrade_from_released_versions() 
         .clone();
     assert_eq!(rows[0][0], json!(0), "no migration record after rollback");
     assert_eq!(rows[1][0], json!(0), "no v1 tables after rollback");
+
+    fs::remove_dir_all(root).expect("temporary storage root should be removed");
+}
+
+/// A v6 store with legacy activation rows opens at v7 with empty-space
+/// rows; the first bind to the configured space backfills the pointer
+/// and every history row to that space inside the bind transaction.
+/// History reads stay space-filtered (a missing space is a mismatch
+/// error, never an unfiltered scan), and a later bind to another space
+/// is refused with zero writes.
+#[test]
+fn v6_legacy_activation_rows_backfill_on_first_space_bind() {
+    let root = temporary_root("v6-space-backfill");
+    let db_name = "v6.db";
+    let v6_crafter = released_v6_runner(&root);
+    run_raw_sql(&v6_crafter, db_name);
+    let runner = storage_runner(&root);
+
+    let migrated = run_storage(&runner, db_name, "v6-migrate", "migrate", json!({}), 1);
+    assert_eq!(result_data(&migrated)["schema_version"], json!(7));
+
+    let legacy_pointer = run_storage(
+        &runner,
+        db_name,
+        "v6-pointer-before-bind",
+        "plugin.activation_get",
+        json!({}),
+        2,
+    );
+    let legacy_row = first_query_row(&legacy_pointer);
+    assert_eq!(legacy_row["graph_id"], json!("graph-legacy"));
+    assert_eq!(legacy_row["generation"], json!(2));
+    assert_eq!(
+        legacy_row["deployment_space"],
+        json!(""),
+        "v7 adds the column with the legacy empty default before any bind"
+    );
+
+    let bound = run_storage(
+        &runner,
+        db_name,
+        "v6-bind-owner",
+        "plugin.deployment_space_bind",
+        json!({"deployment_space": "owner-space", "now_ms": 3}),
+        3,
+    );
+    assert_eq!(bound["ok"], json!(true), "first bind: {bound}");
+    assert_eq!(
+        result_data(&bound)["deployment_space"],
+        json!("owner-space")
+    );
+
+    let pointer = run_storage(
+        &runner,
+        db_name,
+        "v6-pointer-after-bind",
+        "plugin.activation_get",
+        json!({}),
+        4,
+    );
+    let pointer_row = first_query_row(&pointer);
+    assert_eq!(pointer_row["graph_id"], json!("graph-legacy"));
+    assert_eq!(
+        pointer_row["deployment_space"],
+        json!("owner-space"),
+        "first bind backfills the legacy pointer row"
+    );
+
+    let history = run_storage(
+        &runner,
+        db_name,
+        "v6-history-owner",
+        "plugin.activation_history",
+        json!({"deployment_space": "owner-space"}),
+        5,
+    );
+    let history_rows = query_rows(&history);
+    assert_eq!(
+        history_rows.len(),
+        2,
+        "both legacy rows backfilled: {history}"
+    );
+    assert_eq!(history_rows[0]["generation"], json!(1));
+    assert_eq!(history_rows[0]["deployment_space"], json!("owner-space"));
+    assert_eq!(history_rows[1]["generation"], json!(2));
+    assert_eq!(history_rows[1]["deployment_space"], json!("owner-space"));
+
+    let foreign = run_storage(
+        &runner,
+        db_name,
+        "v6-history-foreign",
+        "plugin.activation_history",
+        json!({"deployment_space": "other-space"}),
+        6,
+    );
+    assert!(
+        query_rows(&foreign).is_empty(),
+        "history reads never return another space's rows: {foreign}"
+    );
+
+    let unspaced = run_storage(
+        &runner,
+        db_name,
+        "v6-history-unspaced",
+        "plugin.activation_history",
+        json!({}),
+        7,
+    );
+    assert_eq!(
+        unspaced["ok"],
+        json!(false),
+        "empty space must refuse: {unspaced}"
+    );
+    assert_eq!(unspaced["code"], json!("plugin_deployment_space_mismatch"));
+
+    let rebound = run_storage(
+        &runner,
+        db_name,
+        "v6-rebind-other",
+        "plugin.deployment_space_bind",
+        json!({"deployment_space": "other-space", "now_ms": 8}),
+        8,
+    );
+    assert_eq!(rebound["ok"], json!(false), "rebind must refuse: {rebound}");
+    assert_eq!(rebound["code"], json!("plugin_deployment_space_mismatch"));
+
+    let binding = run_storage(
+        &runner,
+        db_name,
+        "v6-binding-after-rebind",
+        "plugin.deployment_space_get",
+        json!({}),
+        9,
+    );
+    assert_eq!(
+        first_query_row(&binding)["deployment_space"],
+        json!("owner-space"),
+        "refused rebind writes nothing"
+    );
+    let pointer_after = run_storage(
+        &runner,
+        db_name,
+        "v6-pointer-after-rebind",
+        "plugin.activation_get",
+        json!({}),
+        10,
+    );
+    assert_eq!(
+        first_query_row(&pointer_after)["deployment_space"],
+        json!("owner-space")
+    );
+
+    fs::remove_dir_all(root).expect("temporary storage root should be removed");
+}
+
+/// Storage-layer activation with a missing or empty deployment space
+/// is refused inside the `plugin.activate` transaction once the store
+/// is bound. This bypasses the Rust `activate_for_space` pre-check
+/// entirely: the payload goes straight to the storage entrypoint, so
+/// the refusal and its zero writes are decided by the transaction
+/// that reads the binding row itself. The bound space still activates
+/// afterwards.
+#[test]
+fn plugin_activate_with_missing_or_empty_space_is_refused_by_storage_transaction() {
+    let root = temporary_root("plugin-activate-space");
+    let db_name = "plugin-activate-space.db";
+    let runner = storage_runner(&root);
+
+    let migrated = run_storage(&runner, db_name, "migrate-1", "migrate", json!({}), 1);
+    assert_eq!(result_data(&migrated)["schema_version"], json!(7));
+
+    let packages_json = json!([{
+        "package_id": "org.example.tools",
+        "version": "1.0.0",
+        "kind": "tool",
+        "artifact_id": "artifact-storage-space",
+    }])
+    .to_string();
+    let stored = run_storage(
+        &runner,
+        db_name,
+        "lock-put-1",
+        "plugin.lock_put",
+        json!({
+            "graph_id": "graph-storage-space",
+            "lock_json": "{\"graph_id\":\"graph-storage-space\"}",
+            "packages_json": packages_json,
+            "package_count": 1,
+            "now_ms": 2,
+            "failpoint": "",
+        }),
+        2,
+    );
+    assert_eq!(stored["ok"], json!(true), "lock put: {stored}");
+
+    let bound = run_storage(
+        &runner,
+        db_name,
+        "bind-1",
+        "plugin.deployment_space_bind",
+        json!({ "deployment_space": "owner-space", "now_ms": 3 }),
+        3,
+    );
+    assert_eq!(bound["ok"], json!(true), "bind: {bound}");
+
+    let activate = |request_id: &str, space: Option<&str>, now_ms: i64| {
+        let mut payload = serde_json::Map::new();
+        payload.insert("graph_id".to_string(), json!("graph-storage-space"));
+        payload.insert("expected_generation".to_string(), json!(0));
+        payload.insert(
+            "packages_json".to_string(),
+            JsonValue::String(packages_json.clone()),
+        );
+        payload.insert("package_count".to_string(), json!(1));
+        payload.insert("now_ms".to_string(), json!(now_ms));
+        payload.insert("failpoint".to_string(), json!(""));
+        if let Some(space) = space {
+            payload.insert("deployment_space".to_string(), json!(space));
+        }
+        run_storage(
+            &runner,
+            db_name,
+            request_id,
+            "plugin.activate",
+            JsonValue::Object(payload),
+            now_ms,
+        )
+    };
+
+    let missing = activate("activate-missing-space", None, 4);
+    assert_eq!(
+        missing["ok"],
+        json!(false),
+        "missing space must refuse in the transaction: {missing}"
+    );
+    assert_eq!(missing["code"], json!("plugin_deployment_space_mismatch"));
+
+    let empty = activate("activate-empty-space", Some(""), 5);
+    assert_eq!(
+        empty["ok"],
+        json!(false),
+        "empty space must refuse in the transaction: {empty}"
+    );
+    assert_eq!(empty["code"], json!("plugin_deployment_space_mismatch"));
+
+    let pointer = run_storage(
+        &runner,
+        db_name,
+        "pointer-after-refusals",
+        "plugin.activation_get",
+        json!({}),
+        6,
+    );
+    assert!(
+        query_rows(&pointer).is_empty(),
+        "refused activations write no pointer: {pointer}"
+    );
+    let history = run_storage(
+        &runner,
+        db_name,
+        "history-after-refusals",
+        "plugin.activation_history",
+        json!({ "deployment_space": "owner-space" }),
+        7,
+    );
+    assert!(
+        query_rows(&history).is_empty(),
+        "refused activations write no history row: {history}"
+    );
+
+    let activated = activate("activate-bound-space", Some("owner-space"), 8);
+    assert_eq!(
+        activated["ok"],
+        json!(true),
+        "bound space still activates: {activated}"
+    );
+    assert_eq!(
+        result_data(&activated)["graph_id"],
+        json!("graph-storage-space")
+    );
+    assert_eq!(result_data(&activated)["generation"], json!(1));
+    assert_eq!(
+        result_data(&activated)["deployment_space"],
+        json!("owner-space")
+    );
 
     fs::remove_dir_all(root).expect("temporary storage root should be removed");
 }

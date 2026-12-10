@@ -3833,7 +3833,9 @@ async fn t07_open_case(
             artifact_id: package.artifact_id.clone(),
         })
         .collect::<Vec<_>>();
-    control.activate(&lock.graph_id, 0, &refs).unwrap();
+    control
+        .activate_for_space(&lock.graph_id, 0, &refs, "t07-space")
+        .unwrap();
     let run = service
         .admit_external_with_workspace_selector(
             AdmitRunRequest {
@@ -4555,7 +4557,10 @@ async fn t07_unsupported_two_package_shapes_are_refused_by_managed_admission() {
                                 artifact_id: package.artifact_id.clone(),
                             })
                             .collect::<Vec<_>>();
-                        if control.activate(&lock.graph_id, 0, &refs).is_err() {
+                        if control
+                            .activate_for_space(&lock.graph_id, 0, &refs, "t07-space")
+                            .is_err()
+                        {
                             true
                         } else {
                             service

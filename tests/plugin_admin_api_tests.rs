@@ -119,7 +119,9 @@ async fn unset_bearer_rejects_plugin_control_without_partial_native_effects() {
         let before_control = PluginControlStore::new(&before);
         (
             before_control.activation().unwrap(),
-            before_control.activation_history().unwrap(),
+            before_control
+                .activation_history_for_space("owner-space")
+                .unwrap(),
         )
     };
     let http = Http::bind(state.clone()).await;
@@ -150,7 +152,10 @@ async fn unset_bearer_rejects_plugin_control_without_partial_native_effects() {
         let activation = control.activation().unwrap();
         assert_eq!(activation.graph_id, before_activation.graph_id);
         assert_eq!(activation.generation, before_activation.generation);
-        assert_eq!(control.activation_history().unwrap(), before_history);
+        assert_eq!(
+            control.activation_history_for_space("owner-space").unwrap(),
+            before_history
+        );
     }
 
     let http = Http::bind(state).await;
@@ -820,7 +825,7 @@ async fn stateful_rollback_refuses_newer_live_schema_without_advancing_generatio
         .unwrap();
     assert_eq!(before.generation, generation_b);
     let history_before = PluginControlStore::new(&GatewayPersistence::open(&config, &db).unwrap())
-        .activation_history()
+        .activation_history_for_space("owner-space")
         .unwrap();
     assert_eq!(history_before.len(), 2);
 
@@ -840,7 +845,7 @@ async fn stateful_rollback_refuses_newer_live_schema_without_advancing_generatio
         .unwrap();
     assert_eq!(after, before);
     let history_after = PluginControlStore::new(&GatewayPersistence::open(&config, &db).unwrap())
-        .activation_history()
+        .activation_history_for_space("owner-space")
         .unwrap();
     assert_eq!(history_after, history_before);
 

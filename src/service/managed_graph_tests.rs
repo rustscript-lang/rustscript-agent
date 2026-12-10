@@ -37,7 +37,7 @@ async fn revoking_a_does_not_revoke_b_with_the_same_installed_package() {
         })
         .collect();
     let activated = control
-        .activate(&b.graph_id, a.activation_generation, &refs)
+        .activate_for_space(&b.graph_id, a.activation_generation, &refs, "test-space")
         .unwrap();
     control
         .revoke_graph(&service.tool_store().unwrap(), &a.graph_id)
@@ -813,7 +813,7 @@ async fn checkpoint_graph_a_survives_collection_and_b_activation_but_revoked_res
         })
         .collect();
     let active_b = control
-        .activate(&b.graph_id, code.activation_generation, &refs)
+        .activate_for_space(&b.graph_id, code.activation_generation, &refs, "test-space")
         .unwrap();
     control
         .release(&crate::plugins::GraphRetention {

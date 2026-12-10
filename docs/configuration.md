@@ -149,14 +149,18 @@ not ordinary run-token authority.
   This is a development-space path, not a boolean flag; setting it does not
   bypass the install, trust, or effect-policy checks.
 - `RUSTSCRIPT_AGENT_PLUGIN_EVOLUTION`: optional host opt-in (`1` enables).
-  Default: unset, so neither `plugin_stage` nor `plugin_activate` is
-  registered. When set to `1` after the plugin-control binding above, the
-  bundled coding gateway installs both control tools; staged candidates
-  still publish only through the exact human approval and the shared
-  activation transaction. A service manager that inherits this variable
-  from its environment exposes the plugin control plane to every run it
-  serves, so production deployments must manage it explicitly rather than
-  inheriting it ambiently.
+  Default: unset, so no plugin evolution control tool is registered. When
+  set to `1` after the plugin-control binding above, the bundled coding
+  gateway installs the control tools (`plugin_stage`, `plugin_activate`,
+  `plugin_status`, `plugin_disable`, `plugin_rollback`); candidates still
+  publish only through the exact human approval and the shared activation
+  transaction. `plugin_disable` and `plugin_rollback` stage their candidate
+  and publish it in the same call after approval, as a new generation; the
+  rollback target is re-verified and re-prepared from committed history, so
+  no manual prepare step is required after a restart. A service manager
+  that inherits this variable from its environment exposes the plugin
+  control plane to every run it serves, so production deployments must
+  manage it explicitly rather than inheriting it ambiently.
 
 ### Gateway variables and deprecated aliases
 

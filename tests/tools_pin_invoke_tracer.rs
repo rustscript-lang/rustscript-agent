@@ -332,7 +332,9 @@ fn pinned_read_file_bytes_stay_on_program_a_after_activation_of_b() {
         .collect();
     control.store_lock(&lock_a).unwrap();
     control.store_lock(&lock_b).unwrap();
-    control.activate(&lock_a.graph_id, 0, &refs_a).unwrap();
+    control
+        .activate_for_space(&lock_a.graph_id, 0, &refs_a, "test-space")
+        .unwrap();
 
     let workspace = root.join("workspace");
     fs::create_dir(&workspace).unwrap();
@@ -463,7 +465,7 @@ pub fn run(context: map) -> map {
     );
 
     control
-        .activate(&lock_b.graph_id, pinned.generation, &refs_b)
+        .activate_for_space(&lock_b.graph_id, pinned.generation, &refs_b, "test-space")
         .unwrap();
     let second = AgentRunner::from_source(
         r#"
@@ -588,7 +590,9 @@ fn pinned_handle_rejects_other_owner_without_started_effect() {
         })
         .collect();
     control.store_lock(&lock_a).unwrap();
-    control.activate(&lock_a.graph_id, 0, &refs_a).unwrap();
+    control
+        .activate_for_space(&lock_a.graph_id, 0, &refs_a, "test-space")
+        .unwrap();
     let workspace = root.join("workspace");
     fs::create_dir(&workspace).unwrap();
     fs::write(workspace.join("note.txt"), b"untouched").unwrap();
@@ -757,7 +761,9 @@ fn activate(
         })
         .collect();
     control.store_lock(lock).unwrap();
-    control.activate(&lock.graph_id, generation, &refs).unwrap();
+    control
+        .activate_for_space(&lock.graph_id, generation, &refs, "test-space")
+        .unwrap();
 }
 
 #[test]
@@ -1314,7 +1320,7 @@ fn linked_pure_library_labels_authorized_read_and_pins_program_a() {
     let control = PluginControlStore::new(&persistence);
     control.store_lock(&lock_a).unwrap();
     control
-        .activate(&lock_a.graph_id, 0, &lib_refs(&lock_a))
+        .activate_for_space(&lock_a.graph_id, 0, &lib_refs(&lock_a), "test-space")
         .unwrap();
 
     let workspace = root.join("workspace");
@@ -1402,7 +1408,7 @@ fn linked_two_pure_libraries_compose_authorized_read_and_pin_program() {
     let control = PluginControlStore::new(&persistence);
     control.store_lock(&lock).unwrap();
     control
-        .activate(&lock.graph_id, 0, &lib_refs(&lock))
+        .activate_for_space(&lock.graph_id, 0, &lib_refs(&lock), "test-space")
         .unwrap();
 
     let workspace = root.join("workspace");
@@ -1483,7 +1489,7 @@ fn linked_graph_b_relabels_replay_keeps_a_and_missing_package_is_unavailable() {
     control.store_lock(&lock_a).unwrap();
     control.store_lock(&lock_b).unwrap();
     control
-        .activate(&lock_a.graph_id, 0, &lib_refs(&lock_a))
+        .activate_for_space(&lock_a.graph_id, 0, &lib_refs(&lock_a), "test-space")
         .unwrap();
 
     let workspace = root.join("workspace");
@@ -1508,7 +1514,7 @@ fn linked_graph_b_relabels_replay_keeps_a_and_missing_package_is_unavailable() {
     );
 
     control
-        .activate(&lock_b.graph_id, 1, &lib_refs(&lock_b))
+        .activate_for_space(&lock_b.graph_id, 1, &lib_refs(&lock_b), "test-space")
         .unwrap();
     let replayed = rustscript_agent::plugins::admit_pinned_tool_run(
         &persistence,
@@ -1551,7 +1557,7 @@ fn linked_graph_b_relabels_replay_keeps_a_and_missing_package_is_unavailable() {
         .expect("tool A artifact");
     fs::remove_dir_all(root.join("packages").join("artifacts").join(&tool_artifact)).unwrap();
     control
-        .activate(&lock_a.graph_id, 2, &lib_refs(&lock_a))
+        .activate_for_space(&lock_a.graph_id, 2, &lib_refs(&lock_a), "test-space")
         .expect("activation records the lock even when captures are gone");
     let before = control.activation().unwrap();
     assert_eq!(before.graph_id, lock_a.graph_id);
@@ -1621,7 +1627,7 @@ fn revoking_library_graph_a_leaves_shared_leaf_graph_c_readable() {
     control.store_lock(&lock_a).unwrap();
     control.store_lock(&lock_c).unwrap();
     control
-        .activate(&lock_a.graph_id, 0, &lib_refs(&lock_a))
+        .activate_for_space(&lock_a.graph_id, 0, &lib_refs(&lock_a), "test-space")
         .unwrap();
 
     let workspace = root.join("workspace");
@@ -1659,7 +1665,7 @@ fn revoking_library_graph_a_leaves_shared_leaf_graph_c_readable() {
     );
 
     control
-        .activate(&lock_c.graph_id, 1, &lib_refs(&lock_c))
+        .activate_for_space(&lock_c.graph_id, 1, &lib_refs(&lock_c), "test-space")
         .unwrap();
     let pinned_c = rustscript_agent::plugins::admit_pinned_tool_run(
         &persistence,
@@ -2121,7 +2127,7 @@ fn phase_a_open(
         let control = PluginControlStore::new(&persistence);
         control.store_lock(lock).unwrap();
         control
-            .activate(&lock.graph_id, 0, &lib_refs(lock))
+            .activate_for_space(&lock.graph_id, 0, &lib_refs(lock), "test-space")
             .unwrap();
     }
     let workspace = root.join("workspace");
@@ -2212,7 +2218,7 @@ fn phase_a_native_begin_denies_revoked_graph_and_keeps_shared_leaf() {
     );
 
     control
-        .activate(&lock_c.graph_id, 1, &lib_refs(&lock_c))
+        .activate_for_space(&lock_c.graph_id, 1, &lib_refs(&lock_c), "test-space")
         .unwrap();
     let pinned_c = rustscript_agent::plugins::admit_pinned_tool_run(
         &persistence,
@@ -2330,7 +2336,7 @@ fn phase_a_native_shared_leaf_c_succeeds_after_a_revoke() {
         .revoke_graph(&store, &lock_a.graph_id)
         .expect("tool graph A revokes");
     control
-        .activate(&lock_c.graph_id, 1, &lib_refs(&lock_c))
+        .activate_for_space(&lock_c.graph_id, 1, &lib_refs(&lock_c), "test-space")
         .unwrap();
     let pinned_c = rustscript_agent::plugins::admit_pinned_tool_run(
         &persistence,
@@ -2928,7 +2934,7 @@ fn t07_two_package_delegation_admits_both_captured_programs() {
         let control = PluginControlStore::new(&persistence);
         control.store_lock(&lock).unwrap();
         control
-            .activate(&lock.graph_id, 0, &lib_refs(&lock))
+            .activate_for_space(&lock.graph_id, 0, &lib_refs(&lock), "test-space")
             .unwrap();
     }
     let workspace = root.join("workspace");
@@ -3146,7 +3152,7 @@ fn pinned_captured_route_table_stays_on_a_and_new_run_uses_b() {
     let control = PluginControlStore::new(&persistence);
     control.store_lock(&lock_a).unwrap();
     control
-        .activate(&lock_a.graph_id, 0, &lib_refs(&lock_a))
+        .activate_for_space(&lock_a.graph_id, 0, &lib_refs(&lock_a), "test-space")
         .unwrap();
 
     let workspace = root.join("workspace");
@@ -3185,7 +3191,7 @@ fn pinned_captured_route_table_stays_on_a_and_new_run_uses_b() {
     assert!(!Arc::ptr_eq(&program_a, &program_b));
     control.store_lock(&lock_b).unwrap();
     control
-        .activate(&lock_b.graph_id, 1, &lib_refs(&lock_b))
+        .activate_for_space(&lock_b.graph_id, 1, &lib_refs(&lock_b), "test-space")
         .unwrap();
     assert_eq!(control.activation().unwrap().graph_id, lock_b.graph_id);
 

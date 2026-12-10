@@ -134,7 +134,9 @@ fn activate(
         })
         .collect();
     control.store_lock(lock).unwrap();
-    control.activate(&lock.graph_id, generation, &refs).unwrap();
+    control
+        .activate_for_space(&lock.graph_id, generation, &refs, "test-space")
+        .unwrap();
 }
 
 #[derive(Default)]

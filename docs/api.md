@@ -68,7 +68,7 @@ Plugin routes require a verified bearer plus trusted host-side `InstallAuthoriza
 | `POST` | `/v1/plugin-graphs/{graph_id}/prepare` | Compile and validate the stored graph without activating it. |
 | `GET` | `/v1/plugin-graphs/{graph_id}` | Read the stored graph/control view. |
 | `POST` | `/v1/plugin-activations` | Activate a prepared graph through the generationed control store. |
-| `POST` | `/v1/plugin-activations/{activation_id}/rollback` | Roll back through activation history with conflict checks. |
+| `POST` | `/v1/plugin-activations/{activation_id}/rollback` | Roll back through activation history with conflict checks. The target is re-verified and re-prepared from committed history (no prior manual prepare needed); generation 0 is the built-in dispatcher-only baseline. Publishes a new generation; existing runs keep their pins. |
 
 Handlers and authorization are in [`src/gateway/plugins.rs`](../src/gateway/plugins.rs); durable locks, refs, activation generations, history, retention, and revocation are in [`src/plugins/control_store.rs`](../src/plugins/control_store.rs).
 

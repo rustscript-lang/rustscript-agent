@@ -804,7 +804,7 @@ fn execute_pinned_dispatch(context: map, dispatch_input: map, facts: map) -> map
 }
 
 fn builtin_tool_route(name: string) -> bool {
-    name == "read_file" || name == "search_files" || name == "write_file" || name == "patch" || name == "terminal" || name == "process" || name == "delegate_acp" || name == "plugin_stage" || name == "plugin_activate"
+    name == "read_file" || name == "search_files" || name == "write_file" || name == "patch" || name == "terminal" || name == "process" || name == "delegate_acp" || name == "plugin_stage" || name == "plugin_activate" || name == "plugin_status" || name == "plugin_disable" || name == "plugin_rollback"
 }
 
 fn admitted_extension_call(context: map, call: map) -> bool {

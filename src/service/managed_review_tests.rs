@@ -141,7 +141,12 @@ async fn captured_a_survives_same_payload_b_activation_and_future_registry_chang
         })
         .collect();
     control
-        .activate(&b.graph_id, original_code.activation_generation, &refs)
+        .activate_for_space(
+            &b.graph_id,
+            original_code.activation_generation,
+            &refs,
+            "test-space",
+        )
         .unwrap();
     let mut descriptors = original_snapshot.descriptors().to_vec();
     let mut extra = descriptors[0].clone();
@@ -240,7 +245,7 @@ async fn historical_active_builtin_does_not_block_initialization_or_change_activ
         })
         .collect();
     let historical = control
-        .activate(&old.graph_id, active.generation, &refs)
+        .activate_for_space(&old.graph_id, active.generation, &refs, "test-space")
         .unwrap();
     let old_bytes = fs::read(
         root.join(".gateway.sqlite.tool-packages/artifacts")

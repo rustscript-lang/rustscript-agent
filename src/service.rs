@@ -3056,16 +3056,94 @@ impl AgentService {
         Ok(())
     }
 
+    /// The deployment space that gates an existing activation pointer,
+    /// with whether that space came from the durable singleton binding.
+    ///
+    /// A published in-memory binding was durable-verified when it was
+    /// published and is immutable afterwards, so the configured case
+    /// stays an in-memory read only. With no memory binding (a
+    /// restarted service whose plugin control was never published), the
+    /// durable binding is read instead; the boolean is then true and
+    /// the caller must also gate on the newest history row. `None`
+    /// means no space is configured or bound anywhere.
+    fn gating_deployment_space(
+        &self,
+        control: &crate::plugins::PluginControlStore<'_>,
+    ) -> Result<(Option<String>, bool), AdmitError> {
+        match self.configured_deployment_space() {
+            Some(space) => Ok((Some(space), false)),
+            None => {
+                let durable = control
+                    .deployment_space()
+                    .map_err(|error| AdmitError::Persistence(error.message.to_string()))?;
+                let verify_latest_history = durable.is_some();
+                Ok((durable, verify_latest_history))
+            }
+        }
+    }
+
+    /// Fails closed unless `pointer` carries the gating deployment
+    /// space. An empty pointer space never equals a gating space, so it
+    /// is a mismatch. When `verify_latest_history` is set, the newest
+    /// history row for the pointer generation must exist in the gating
+    /// space and name the pointer graph.
+    fn verify_active_pointer_space(
+        control: &crate::plugins::PluginControlStore<'_>,
+        pointer: &crate::plugins::ActivationPointer,
+        expected_space: Option<&str>,
+        verify_latest_history: bool,
+    ) -> Result<(), AdmitError> {
+        let Some(space) = expected_space else {
+            return Ok(());
+        };
+        if pointer.deployment_space != space {
+            return Err(AdmitError::Persistence(
+                "plugin_deployment_space_mismatch".to_string(),
+            ));
+        }
+        if verify_latest_history {
+            let newest = control
+                .activation_history_entry_for_space(pointer.generation, space)
+                .map_err(|error| AdmitError::Persistence(error.message.to_string()))?;
+            let matches = newest.is_some_and(|row| {
+                row.graph_id == pointer.graph_id && row.deployment_space == space
+            });
+            if !matches {
+                return Err(AdmitError::Persistence(
+                    "plugin_deployment_space_mismatch".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_active_tool_graph(
         &self,
         store: &crate::plugins::PackageStore,
         persistence: &GatewayPersistence,
     ) -> Result<crate::plugins::ActivationPointer, AdmitError> {
         let control = crate::plugins::PluginControlStore::new(persistence);
+        // Resolve the gating space before trusting any existing
+        // pointer. With no memory binding, that resolution always
+        // reads the durable binding, whether or not a pointer already
+        // exists, and a bound store then gates the pointer and its
+        // newest history row on the durable space (see
+        // `gating_deployment_space`). Only a deployment with no space
+        // configured or bound anywhere reaches the crate-private
+        // unconfigured activation, whose storage transaction still
+        // refuses if a binding or a space-carrying pointer has
+        // appeared by transaction time.
+        let (expected_space, verify_latest_history) = self.gating_deployment_space(&control)?;
         let current = control
             .activation()
             .map_err(|error| AdmitError::Persistence(error.message.to_string()))?;
         if !current.graph_id.is_empty() {
+            Self::verify_active_pointer_space(
+                &control,
+                &current,
+                expected_space.as_deref(),
+                verify_latest_history,
+            )?;
             return Ok(current);
         }
         let lock = Self::embedding_tool_graph(store)?;
@@ -3082,7 +3160,11 @@ impl AgentService {
                 artifact_id: package.artifact_id.clone(),
             })
             .collect();
-        match control.activate(&lock.graph_id, 0, &refs) {
+        let activation = match expected_space.as_deref() {
+            Some(space) => control.activate_for_space(&lock.graph_id, 0, &refs, space),
+            None => control.activate_unconfigured(&lock.graph_id, 0, &refs),
+        };
+        match activation {
             Ok(activated) => Ok(activated),
             Err(error) if error.code == "plugin_activation_conflict" => {
                 let raced = control
@@ -3091,6 +3173,20 @@ impl AgentService {
                 if raced.graph_id.is_empty() {
                     Err(AdmitError::Persistence(error.message.to_string()))
                 } else {
+                    // Re-resolve the gating space for the raced pointer
+                    // instead of reusing the snapshot taken before the
+                    // activation attempt: a durable binding committed
+                    // in the activation window must gate the raced
+                    // pointer exactly like a published configured
+                    // space gates it.
+                    let (raced_space, raced_verify_latest_history) =
+                        self.gating_deployment_space(&control)?;
+                    Self::verify_active_pointer_space(
+                        &control,
+                        &raced,
+                        raced_space.as_deref(),
+                        raced_verify_latest_history,
+                    )?;
                     Ok(raced)
                 }
             }
@@ -6668,7 +6764,11 @@ impl AgentService {
         let arguments_ok = match row.get(5).and_then(JsonValue::as_str) {
             Some("{}") => true,
             Some(encoded)
-                if binding.tool_name == crate::service::plugin_evolution::PLUGIN_STAGE_TOOL =>
+                if binding.tool_name == crate::service::plugin_evolution::PLUGIN_STAGE_TOOL
+                    || binding.tool_name
+                        == crate::service::plugin_evolution::PLUGIN_DISABLE_TOOL
+                    || binding.tool_name
+                        == crate::service::plugin_evolution::PLUGIN_ROLLBACK_TOOL =>
             {
                 serde_json::from_str::<JsonValue>(encoded)
                     .map(|document| {
@@ -6917,10 +7017,14 @@ impl AgentService {
                 .matching_pending_approval_preview(run_id, &binding, now)
                 .or_else(|| self.validated_rebuilt_plugin_stage_preview(row, now))
             else {
-                // A staged plugin candidate whose durable binding no longer
-                // revalidates at publish strength is a hard refusal, not a
-                // silently omitted approval: nothing approvable is shown.
-                if tool_name == crate::service::plugin_evolution::PLUGIN_STAGE_TOOL {
+                // A staged plugin candidate (stage, disable or rollback)
+                // whose durable binding no longer revalidates at publish
+                // strength is a hard refusal, not a silently omitted
+                // approval: nothing approvable is shown.
+                if tool_name == crate::service::plugin_evolution::PLUGIN_STAGE_TOOL
+                    || tool_name == crate::service::plugin_evolution::PLUGIN_DISABLE_TOOL
+                    || tool_name == crate::service::plugin_evolution::PLUGIN_ROLLBACK_TOOL
+                {
                     return Err("approval_preview_unavailable");
                 }
                 continue;

@@ -140,7 +140,12 @@ impl Effects {
         control.store_lock(&a).unwrap();
         control.store_lock(&b).unwrap();
         let generation = control
-            .activate(&a.graph_id, 0, &signed_tool_effects::artifact_refs(&a))
+            .activate_for_space(
+                &a.graph_id,
+                0,
+                &signed_tool_effects::artifact_refs(&a),
+                "test-space",
+            )
             .unwrap()
             .generation;
         state
@@ -175,10 +180,11 @@ impl Effects {
         let persistence = self.state.persistence().unwrap();
         let control = PluginControlStore::new(persistence.as_ref());
         self.generation = control
-            .activate(
+            .activate_for_space(
                 &self.b.graph_id,
                 self.generation,
                 &signed_tool_effects::artifact_refs(&self.b),
+                "test-space",
             )
             .unwrap()
             .generation;

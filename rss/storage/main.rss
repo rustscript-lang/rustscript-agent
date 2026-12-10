@@ -758,7 +758,15 @@ fn storage_dispatch(db_id: resource<sqlite.connection>, command: StorageCommand)
     } else if command.op == "plugin.activation_get" {
         result = storage_unwrap(request_id, op, plugins::storage_plugin_activation_get(db_id));
     } else if command.op == "plugin.activation_history" {
-        result = storage_unwrap(request_id, op, plugins::storage_plugin_activation_history(db_id));
+        result = storage_unwrap(request_id, op, plugins::storage_plugin_activation_history(db_id, command.payload_json));
+    } else if command.op == "plugin.deployment_space_get" {
+        result = storage_unwrap(request_id, op, plugins::storage_plugin_deployment_space_get(db_id));
+    } else if command.op == "plugin.deployment_space_bind" {
+        result = storage_unwrap(request_id, op, plugins::storage_plugin_deployment_space_bind(db_id, command.payload_json));
+    } else if command.op == "plugin.activation_history_entry" {
+        result = storage_unwrap(request_id, op, plugins::storage_plugin_activation_history_entry(db_id, command.payload_json));
+    } else if command.op == "plugin.activation_history_recent" {
+        result = storage_unwrap(request_id, op, plugins::storage_plugin_activation_history_recent(db_id, command.payload_json));
     } else if command.op == "plugin.retain" {
         result = storage_unwrap(request_id, op, plugins::storage_plugin_retain(db_id, command.payload_json));
     } else if command.op == "plugin.retention_get" {

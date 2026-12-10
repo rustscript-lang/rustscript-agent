@@ -3719,6 +3719,10 @@ impl GatewayPersistence {
             "plugin.publish_receipt_get",
             "plugin.activation_get",
             "plugin.activation_history",
+            "plugin.deployment_space_get",
+            "plugin.deployment_space_bind",
+            "plugin.activation_history_entry",
+            "plugin.activation_history_recent",
             "plugin.retain",
             "plugin.retention_get",
             "plugin.release",
@@ -3768,6 +3772,10 @@ impl GatewayPersistence {
             "plugin.publish_receipt_get",
             "plugin.activation_get",
             "plugin.activation_history",
+            "plugin.deployment_space_get",
+            "plugin.deployment_space_bind",
+            "plugin.activation_history_entry",
+            "plugin.activation_history_recent",
             "plugin.retain",
             "plugin.retention_get",
             "plugin.release",
@@ -5256,7 +5264,7 @@ impl GatewayPersistence {
         let migrated = self
             .command_data("migrate", &json!({}))
             .map_err(|error| format!("migrate gateway state: {error}"))?;
-        if migrated.get("schema_version") != Some(&json!(6)) {
+        if migrated.get("schema_version") != Some(&json!(7)) {
             return Err(format!(
                 "gateway schema migrated to an unexpected version: {migrated}"
             ));

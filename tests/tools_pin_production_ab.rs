@@ -307,7 +307,7 @@ async fn production_signed_a_revoke_denies_worker_execution_before_begin() {
     let control = PluginControlStore::new(persistence.as_ref());
     control.store_lock(&lock_a).unwrap();
     let activated = control
-        .activate(&lock_a.graph_id, 0, &artifact_refs(&lock_a))
+        .activate_for_space(&lock_a.graph_id, 0, &artifact_refs(&lock_a), "test-space")
         .unwrap();
     assert_ne!(
         activated.generation, 0,
@@ -503,7 +503,7 @@ async fn production_signed_a_survives_activation_of_b_and_reopen() {
     control.store_lock(&lock_a).unwrap();
     control.store_lock(&lock_b).unwrap();
     let activated = control
-        .activate(&lock_a.graph_id, 0, &artifact_refs(&lock_a))
+        .activate_for_space(&lock_a.graph_id, 0, &artifact_refs(&lock_a), "test-space")
         .unwrap();
     assert_ne!(
         activated.generation, 0,
@@ -540,10 +540,11 @@ async fn production_signed_a_survives_activation_of_b_and_reopen() {
     assert_eq!(original_receipt["generation"], activated.generation);
     state.service().evict_run_handle(&admitted.run_id);
     let next = control
-        .activate(
+        .activate_for_space(
             &lock_b.graph_id,
             activated.generation,
             &artifact_refs(&lock_b),
+            "test-space",
         )
         .unwrap();
     assert_ne!(next.graph_id, lock_a.graph_id);
@@ -932,7 +933,7 @@ async fn session_delete_releases_native_run_refs_without_collecting_other_owners
     control.store_lock(&a).unwrap();
     control.store_lock(&b).unwrap();
     let active = control
-        .activate(&a.graph_id, 0, &artifact_refs(&a))
+        .activate_for_space(&a.graph_id, 0, &artifact_refs(&a), "test-space")
         .unwrap();
     let provider = ScriptedProvider::new();
     state
@@ -1006,7 +1007,12 @@ async fn session_delete_releases_native_run_refs_without_collecting_other_owners
     };
     control.retain(&checkpoint).unwrap();
     control
-        .activate(&b.graph_id, active.generation, &artifact_refs(&b))
+        .activate_for_space(
+            &b.graph_id,
+            active.generation,
+            &artifact_refs(&b),
+            "test-space",
+        )
         .unwrap();
     assert!(control.collect_unreferenced().unwrap().is_empty());
     assert!(control.load_lock(&a.graph_id).is_ok());
@@ -1181,7 +1187,7 @@ async fn http_explicit_inactive_graph_is_rejected_and_selected_graph_emits_nativ
     control.store_lock(&lock_a).unwrap();
     control.store_lock(&lock_b).unwrap();
     control
-        .activate(&lock_a.graph_id, 0, &artifact_refs(&lock_a))
+        .activate_for_space(&lock_a.graph_id, 0, &artifact_refs(&lock_a), "test-space")
         .unwrap();
     let provider = ScriptedProvider::new();
     queue_read(&provider, "http-a");
@@ -1353,7 +1359,12 @@ async fn http_explicit_inactive_graph_is_rejected_and_selected_graph_emits_nativ
     let retained_b_after = control.retained(&lock_b.graph_id).unwrap();
     let active = control.activation().unwrap();
     control
-        .activate(&lock_b.graph_id, active.generation, &artifact_refs(&lock_b))
+        .activate_for_space(
+            &lock_b.graph_id,
+            active.generation,
+            &artifact_refs(&lock_b),
+            "test-space",
+        )
         .unwrap();
     assert_eq!(control.pin_for_run(&run_a_id).unwrap(), pin_a);
     let (status, denied_a) = json_request(
@@ -1749,7 +1760,7 @@ async fn activation_race_reprepares_inside_original_admission_budget() {
     control.store_lock(&a).unwrap();
     control.store_lock(&b).unwrap();
     let active = control
-        .activate(&a.graph_id, 0, &artifact_refs(&a))
+        .activate_for_space(&a.graph_id, 0, &artifact_refs(&a), "test-space")
         .unwrap();
     let weak = Arc::downgrade(&persistence);
     let b_raced = b.clone();
@@ -1759,10 +1770,11 @@ async fn activation_race_reprepares_inside_original_admission_budget() {
         *recorded.lock().unwrap() = payload.clone();
         let persistence = weak.upgrade().unwrap();
         PluginControlStore::new(persistence.as_ref())
-            .activate(
+            .activate_for_space(
                 &b_raced.graph_id,
                 active.generation,
                 &artifact_refs(&b_raced),
+                "test-space",
             )
             .unwrap();
     });
@@ -1997,7 +2009,7 @@ async fn synchronized_argument_forgery_rejected_before_started() {
     let control = PluginControlStore::new(persistence.as_ref());
     control.store_lock(&lock).unwrap();
     control
-        .activate(&lock.graph_id, 0, &artifact_refs(&lock))
+        .activate_for_space(&lock.graph_id, 0, &artifact_refs(&lock), "test-space")
         .unwrap();
     let admitted = state
         .service()
@@ -2118,7 +2130,7 @@ async fn production_signed_a_whole_captured_artifact_directory_unavailable_stays
     control.store_lock(&lock_a).unwrap();
     control.store_lock(&lock_b).unwrap();
     let activated_a = control
-        .activate(&lock_a.graph_id, 0, &artifact_refs(&lock_a))
+        .activate_for_space(&lock_a.graph_id, 0, &artifact_refs(&lock_a), "test-space")
         .unwrap();
     assert_ne!(activated_a.generation, 0);
 
@@ -2186,10 +2198,11 @@ async fn production_signed_a_whole_captured_artifact_directory_unavailable_stays
 
     // B becomes the active graph; a fallback would silently bind these bytes.
     let activated_b = control
-        .activate(
+        .activate_for_space(
             &lock_b.graph_id,
             activated_a.generation,
             &artifact_refs(&lock_b),
+            "test-space",
         )
         .unwrap();
     assert_eq!(activated_b.graph_id, lock_b.graph_id);
@@ -2476,7 +2489,7 @@ async fn context_prompt_lock_stays_readable_without_a_native_execution_lane() {
         .lock;
     assert_eq!(stored, lock, "the stored ContextPrompt shape changed");
     control
-        .activate(&lock.graph_id, 0, &artifact_refs(&lock))
+        .activate_for_space(&lock.graph_id, 0, &artifact_refs(&lock), "test-space")
         .expect("the readable graph activates");
 
     // Native executable admission through the normal service entrance. The
@@ -2672,10 +2685,11 @@ async fn context_prompt_lock_stays_readable_without_a_native_execution_lane() {
     control.store_lock(&tool_lock).unwrap();
     let activation = control.activation().unwrap();
     control
-        .activate(
+        .activate_for_space(
             &tool_lock.graph_id,
             activation.generation,
             &artifact_refs(&tool_lock),
+            "test-space",
         )
         .expect("the ToolOnly control activates");
     queue_read(&provider, "call-control");

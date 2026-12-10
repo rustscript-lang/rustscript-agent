@@ -205,15 +205,26 @@ fn phase_a_leaf_swap_needs_no_reapproval_and_hot_cut_advances() {
             .collect::<Vec<_>>()
     };
     let pointer = store
-        .activate(&before.graph_id, 0, &refs(&before))
+        .activate_for_space(&before.graph_id, 0, &refs(&before), "test-space")
         .expect("activate A");
     assert_eq!(pointer.graph_id, before.graph_id);
     let pointer = store
-        .activate(&after.graph_id, pointer.generation, &refs(&after))
+        .activate_for_space(
+            &after.graph_id,
+            pointer.generation,
+            &refs(&after),
+            "test-space",
+        )
         .expect("hot cut to B");
     assert_eq!(pointer.graph_id, after.graph_id);
     assert_eq!(pointer.generation, 2);
-    assert_eq!(store.activation_history().expect("history").len(), 2);
+    assert_eq!(
+        store
+            .activation_history_for_space("test-space")
+            .expect("history")
+            .len(),
+        2
+    );
     persistence.shutdown();
 }
 
@@ -230,7 +241,9 @@ fn patch_direct_effect_addition_requires_reapproval_without_writes() {
     store.store_lock(&before).expect("valid old graph");
     store.store_lock(&after).expect("valid patch");
     let activation = store.activation().expect("activation before");
-    let history = store.activation_history().expect("history before");
+    let history = store
+        .activation_history_for_space("test-space")
+        .expect("history before");
     let refs = store.package_refs(&before.graph_id).expect("refs before");
     let diff =
         readonly_diff(&store, &before.graph_id, &after.graph_id).expect("stored permission diff");
@@ -250,7 +263,12 @@ fn patch_direct_effect_addition_requires_reapproval_without_writes() {
     assert_eq!(diff.changes[0].identity.kind, "clock.read");
     assert_eq!(diff.changes[0].identity.relation, "direct");
     assert_eq!(store.activation().expect("activation after"), activation);
-    assert_eq!(store.activation_history().expect("history after"), history);
+    assert_eq!(
+        store
+            .activation_history_for_space("test-space")
+            .expect("history after"),
+        history
+    );
     assert_eq!(
         store.package_refs(&before.graph_id).expect("refs after"),
         refs
@@ -292,7 +310,12 @@ fn callee_effect_expansion_requires_review_for_patch_and_major_versions() {
             .generation,
         0
     );
-    assert!(store.activation_history().expect("no history").is_empty());
+    assert!(
+        store
+            .activation_history_for_space("test-space")
+            .expect("no history")
+            .is_empty()
+    );
     persistence.shutdown();
 }
 
@@ -360,10 +383,12 @@ fn identical_permissions_patch_remains_unchecked_and_explicit_cas_advances() {
     store.retain(&retention).expect("retain previous graph");
     let old_refs = store.package_refs(&before.graph_id).expect("old refs");
     store
-        .activate(&before.graph_id, 0, &old_refs)
+        .activate_for_space(&before.graph_id, 0, &old_refs, "test-space")
         .expect("explicit initial activation");
     let activation = store.activation().expect("before");
-    let history = store.activation_history().expect("history before");
+    let history = store
+        .activation_history_for_space("test-space")
+        .expect("history before");
     let holds = store.retained(&before.graph_id).expect("holds before");
     let new_refs: Vec<PackageArtifactRef> = store.package_refs(&after.graph_id).expect("new refs");
     let diff = readonly_diff(&store, &before.graph_id, &after.graph_id).expect("patch diff");
@@ -378,7 +403,9 @@ fn identical_permissions_patch_remains_unchecked_and_explicit_cas_advances() {
     );
     assert_eq!(store.activation().expect("after diff"), activation);
     assert_eq!(
-        store.activation_history().expect("history after diff"),
+        store
+            .activation_history_for_space("test-space")
+            .expect("history after diff"),
         history
     );
     assert_eq!(
@@ -396,21 +423,28 @@ fn identical_permissions_patch_remains_unchecked_and_explicit_cas_advances() {
         new_refs
     );
     let second = store
-        .activate(&after.graph_id, activation.generation, &new_refs)
+        .activate_for_space(
+            &after.graph_id,
+            activation.generation,
+            &new_refs,
+            "test-space",
+        )
         .expect("explicit CAS");
     assert_eq!(second.generation, activation.generation + 1);
     let third = store
-        .activate(&before.graph_id, second.generation, &old_refs)
+        .activate_for_space(&before.graph_id, second.generation, &old_refs, "test-space")
         .expect("explicit return to retained graph");
     assert_eq!(third.generation, second.generation + 1);
     assert_eq!(store.activation().expect("read back"), third);
-    let history = store.activation_history().expect("three activations");
+    let history = store
+        .activation_history_for_space("test-space")
+        .expect("three activations");
     assert_eq!(history.len(), 3);
     assert_eq!(history[2].previous_graph_id, after.graph_id);
     assert_eq!(history[2].generation, 3);
     assert_eq!(
         store
-            .activate(&after.graph_id, 1, &new_refs)
+            .activate_for_space(&after.graph_id, 1, &new_refs, "test-space")
             .expect_err("stale CAS")
             .code,
         "plugin_activation_conflict"
@@ -565,21 +599,33 @@ fn stateful_rollback_advances_generation_and_keeps_referenced_state_root() {
             .collect::<Vec<_>>()
     };
     let first = store
-        .activate(&before.graph_id, 0, &refs(&before))
+        .activate_for_space(&before.graph_id, 0, &refs(&before), "test-space")
         .expect("activate stateful graph");
     assert_eq!(first.generation, 1);
     let second = store
-        .activate(&after.graph_id, first.generation, &refs(&after))
+        .activate_for_space(
+            &after.graph_id,
+            first.generation,
+            &refs(&after),
+            "test-space",
+        )
         .expect("activate next graph");
     assert_eq!(second.generation, 2);
     let third = store
-        .activate(&before.graph_id, second.generation, &refs(&before))
+        .activate_for_space(
+            &before.graph_id,
+            second.generation,
+            &refs(&before),
+            "test-space",
+        )
         .expect("rollback to stateful graph");
     assert_eq!(third.generation, second.generation + 1);
     assert_eq!(third.generation, 3);
     assert_eq!(third.graph_id, before.graph_id);
     assert_eq!(store.activation().expect("pointer after rollback"), third);
-    let history = store.activation_history().expect("three activations");
+    let history = store
+        .activation_history_for_space("test-space")
+        .expect("three activations");
     assert_eq!(history.len(), 3);
     assert_eq!(history[2].generation, 3);
     assert_eq!(history[2].previous_graph_id, after.graph_id);
@@ -717,7 +763,7 @@ fn concurrent_activation_has_one_cas_winner_then_pinned_rollback_and_retention()
             .collect::<Vec<_>>()
     };
     let first = store
-        .activate(&old.graph_id, 0, &refs(&old))
+        .activate_for_space(&old.graph_id, 0, &refs(&old), "test-space")
         .expect("activate the run-pinned graph");
     assert_eq!(first.generation, 1);
 
@@ -781,7 +827,12 @@ fn concurrent_activation_has_one_cas_winner_then_pinned_rollback_and_retention()
     let spawn = |graph_id: &'static str, lock: GraphLock| {
         let persistence = Arc::clone(&persistence);
         std::thread::spawn(move || {
-            PluginControlStore::new(&persistence).activate(graph_id, 1, &refs(&lock))
+            PluginControlStore::new(&persistence).activate_for_space(
+                graph_id,
+                1,
+                &refs(&lock),
+                "test-space",
+            )
         })
     };
     let left = spawn("graph-t13-next-left", left_candidate.clone());
@@ -830,8 +881,16 @@ fn concurrent_activation_has_one_cas_winner_then_pinned_rollback_and_retention()
     // the loser keeps its lock and refs but has no history or activation root.
     let active = store.activation().expect("persistent pointer");
     assert_eq!(active, *winner_pointer);
-    assert_eq!(store.activation_history().expect("history").len(), 2);
-    let history = store.activation_history().expect("history after race");
+    assert_eq!(
+        store
+            .activation_history_for_space("test-space")
+            .expect("history")
+            .len(),
+        2
+    );
+    let history = store
+        .activation_history_for_space("test-space")
+        .expect("history after race");
     assert_eq!(history[0].graph_id, old.graph_id);
     assert_eq!(history[0].generation, 1);
     assert_eq!(history[1].graph_id, winner_graph);
@@ -862,7 +921,7 @@ fn concurrent_activation_has_one_cas_winner_then_pinned_rollback_and_retention()
 
     // Rollback is a new generation, never a generation rewind.
     let activated_loser = store
-        .activate(
+        .activate_for_space(
             loser_graph,
             winner_pointer.generation,
             &refs(if *loser_graph == "graph-t13-next-left" {
@@ -870,11 +929,17 @@ fn concurrent_activation_has_one_cas_winner_then_pinned_rollback_and_retention()
             } else {
                 &right_candidate
             }),
+            "test-space",
         )
         .expect("activate the losing candidate afterwards");
     assert_eq!(activated_loser.generation, 3);
     let rollback = store
-        .activate(&old.graph_id, activated_loser.generation, &refs(&old))
+        .activate_for_space(
+            &old.graph_id,
+            activated_loser.generation,
+            &refs(&old),
+            "test-space",
+        )
         .expect("rollback to the run-pinned graph");
     assert_eq!(rollback.graph_id, old.graph_id);
     assert_eq!(rollback.generation, 4, "rollback advances, never rewinds");
@@ -882,7 +947,9 @@ fn concurrent_activation_has_one_cas_winner_then_pinned_rollback_and_retention()
         store.activation().expect("pointer after rollback"),
         rollback
     );
-    let history = store.activation_history().expect("four activations");
+    let history = store
+        .activation_history_for_space("test-space")
+        .expect("four activations");
     assert_eq!(history.len(), 4);
     assert_eq!(history[2].graph_id, *loser_graph);
     assert_eq!(history[2].generation, 3);
@@ -891,7 +958,7 @@ fn concurrent_activation_has_one_cas_winner_then_pinned_rollback_and_retention()
     assert_eq!(history[3].generation, 4);
     assert_eq!(history[3].previous_graph_id, *loser_graph);
     let stale = store
-        .activate(&old.graph_id, 1, &refs(&old))
+        .activate_for_space(&old.graph_id, 1, &refs(&old), "test-space")
         .expect_err("stale generation after rollback");
     assert_eq!(stale.code, "plugin_activation_conflict");
     assert_eq!(store.activation().expect("pointer after stale"), rollback);
@@ -964,18 +1031,19 @@ fn concurrent_activation_has_one_cas_winner_then_pinned_rollback_and_retention()
     for checkpoint in &checkpoints {
         store.release(checkpoint).expect("release checkpoint ref");
     }
-    let mut expected_collected = vec![
-        left_candidate.graph_id.clone(),
-        right_candidate.graph_id.clone(),
-    ];
-    expected_collected.sort();
+    // Both candidates are named by committed history rows (the CAS winner
+    // at generation 2, the loser at generation 3, and each as the other's
+    // previous graph), so collection keeps them as rollback targets even
+    // after every checkpoint reference is released.
     assert_eq!(
         store
             .collect_unreferenced()
             .expect("collection after release"),
-        expected_collected,
-        "only released candidates become collectible"
+        Vec::<String>::new(),
+        "history-referenced candidates must survive collection"
     );
+    assert!(store.load_lock(&left_candidate.graph_id).is_ok());
+    assert!(store.load_lock(&right_candidate.graph_id).is_ok());
     assert!(store.load_lock(&old.graph_id).is_ok());
     assert_eq!(
         store
@@ -1125,7 +1193,9 @@ fn readonly_diff(
             ids,
             graphs,
             store.activation().expect("pointer"),
-            store.activation_history().expect("history"),
+            store
+                .activation_history_for_space("test-space")
+                .expect("history"),
         )
     };
     let before = snapshot();
@@ -1256,7 +1326,7 @@ fn revision_replacement_is_distinct_from_logical_callee_expansion() {
     }
     let refs = store.package_refs(&old.graph_id).expect("initial refs");
     store
-        .activate(&old.graph_id, 0, &refs)
+        .activate_for_space(&old.graph_id, 0, &refs, "test-space")
         .expect("explicit starting activation");
     for owner_kind in ["run", "checkpoint"] {
         store
@@ -1557,7 +1627,7 @@ mod solo_signed_tool_revocation {
         let control = PluginControlStore::new(&persistence);
         let activation_before = control.activation().expect("activation before revoke");
         let history_before = control
-            .activation_history()
+            .activation_history_for_space("test-space")
             .expect("activation history before revoke");
         let refs_before = control.package_refs(&graph_a).expect("refs before revoke");
         let held_before = control
@@ -1604,7 +1674,9 @@ mod solo_signed_tool_revocation {
             "revocation must not move the activation pointer"
         );
         assert_eq!(
-            control.activation_history().expect("history after revoke"),
+            control
+                .activation_history_for_space("test-space")
+                .expect("history after revoke"),
             history_before,
             "revocation must not rewrite activation history"
         );

@@ -6,7 +6,7 @@ use self::dispatch as tools;
 use self::types as types;
 
 pub fn is_control(name: string) -> bool {
-    name == "plugin_stage" || name == "plugin_activate"
+    name == "plugin_stage" || name == "plugin_activate" || name == "plugin_status" || name == "plugin_disable" || name == "plugin_rollback"
 }
 
 pub fn admitted(registry: array) -> bool {
@@ -15,7 +15,7 @@ pub fn admitted(registry: array) -> bool {
     while i < registry.length && found == false {
         let candidate: map = registry[i];
         let name: string = types::map_string(candidate, "name", "");
-        found = name == "plugin_stage" || name == "plugin_activate";
+        found = name == "plugin_stage" || name == "plugin_activate" || name == "plugin_status" || name == "plugin_disable" || name == "plugin_rollback";
         i += 1;
     }
     found
