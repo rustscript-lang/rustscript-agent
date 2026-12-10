@@ -2,6 +2,38 @@
 
 All notable changes to `rustscript-agent` source releases are documented here.
 
+## [0.3.0]
+
+### Shipped capabilities
+
+- Opt-in Agent plugin self-evolution: `plugin_stage`, `plugin_activate`,
+  `plugin_status`, `plugin_disable` and `plugin_rollback` stage a pure RSS
+  package from the run workspace and publish it only behind a durable human
+  approval bound to that run, session and deployment space.
+- A `tool_extensions` graph mode pins the builtin dispatcher with ordered
+  extension bindings so model tool schemas and routing come from one snapshot,
+  and an in-flight run keeps its original pin across a cut.
+- Disable removes one tool and keeps the rest; rollback publishes a new
+  generation from a chosen activation, including the builtin baseline.
+- Extension calls run on an owned worker with typed cancellation settlement and
+  one atomic result commit; RustScript Core stays untouched at the pinned
+  revision.
+- The gateway store migrates to schema v7 and binds a database to one
+  deployment space on first spaced activation.
+
+See the [v0.3.0 release notes](docs/releases/v0.3.0.md) for the control-plane,
+graph, cancellation, deployment-space and payload-bound details.
+
+### Current limits
+
+The `v0.3.0` release remains source-only on package registries: no
+`rustscript-agent` crates.io package is published, and this release does not
+claim that RustScript Core crates are published. Its GitHub Release attaches
+`rustscript-agent-v0.3.0-x86_64-unknown-linux-gnu.tar.gz` with both Linux
+x86_64 GNU binaries and production assets. The archive is built from tagged
+source and the committed lockfile. Locked builds use RustScript Core Git revision
+`11c9ee908a29365bd02573311f56e9308eb7dbe6`.
+
 ## [0.2.0]
 
 ### Shipped capabilities

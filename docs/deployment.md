@@ -7,11 +7,11 @@ treated as available.
 
 ## 1. Release delivery: GitHub source release with pinned Core
 
-`v0.2.0` is delivered as a **GitHub source release with one Linux binary bundle**.
-The `v0.2.0` release remains source-only on package registries: no
+`v0.3.0` is delivered as a **GitHub source release with one Linux binary bundle**.
+The `v0.3.0` release remains source-only on package registries: no
 `rustscript-agent` crates.io package is published, and this release does not
 claim that RustScript Core crates are published. Its GitHub Release attaches
-`rustscript-agent-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` with both Linux
+`rustscript-agent-v0.3.0-x86_64-unknown-linux-gnu.tar.gz` with both Linux
 x86_64 GNU binaries and production assets. The tag-triggered workflow creates
 the attachment; the bundle is available after that workflow succeeds.
 
@@ -46,7 +46,7 @@ Consequences, stated plainly:
 ```bash
 git clone https://github.com/rustscript-lang/rustscript-agent.git
 cd rustscript-agent
-git checkout v0.2.0
+git checkout v0.3.0
 cargo build --release --locked
 ```
 
@@ -66,12 +66,12 @@ cargo tree --locked -p rustscript-vm
 A successful local source build produces
 `target/release/rustscript-agent` (single-run runner) and
 `target/release/rustscript-agent-gateway` (HTTP gateway). These are the only
-manifest binaries. After the `v0.2.0` tag workflow succeeds, the downloadable
-`rustscript-agent-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` contains:
+manifest binaries. After the `v0.3.0` tag workflow succeeds, the downloadable
+`rustscript-agent-v0.3.0-x86_64-unknown-linux-gnu.tar.gz` contains:
 
 - executable binaries at `bin/rustscript-agent` and
   `bin/rustscript-agent-gateway`;
-- all 83 required production RSS files, with relative imports preserved, at
+- all 84 required production RSS files, with relative imports preserved, at
   `share/rustscript-agent/rss/`;
 - YAML schemas at `share/rustscript-agent/schemas/` and production examples at
   `share/rustscript-agent/examples/`;
