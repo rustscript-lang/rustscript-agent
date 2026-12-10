@@ -18,6 +18,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::AgentService;
+use crate::domain::MAX_DURABLE_TEXT_CHARS;
 use crate::plugins::{
     GraphRetention, HarnessSelection, HarnessSelectionRequest, PackageRequirement,
     PluginControlStore, ResolveRequest,
@@ -31,6 +32,255 @@ pub const PLUGIN_ACTIVATE_TOOL: &str = "plugin_activate";
 pub const PLUGIN_STATUS_TOOL: &str = "plugin_status";
 pub const PLUGIN_DISABLE_TOOL: &str = "plugin_disable";
 pub const PLUGIN_ROLLBACK_TOOL: &str = "plugin_rollback";
+
+/// Longest extension description a `plugin_status` report repeats, in
+/// characters. The schema allows 512-byte descriptions (`MAX_DESCRIPTION_BYTES`
+/// in `plugins::extension`) and a status window of seventeen entries with eight
+/// tools each, which together exceed the durable text bound; the schema tool
+/// keeps the exact description for previews and activations, while status
+/// reports an excerpt and flags it.
+const STATUS_DESCRIPTION_CHARS: usize = 120;
+
+/// Byte budget for a status report. The durable structured result is bounded at
+/// [`MAX_DURABLE_TEXT_CHARS`] serialized bytes and the model content at the same
+/// count in characters, so this leaves headroom for encoding differences and
+/// keeps both channels inside their bounds whatever the description's Unicode
+/// width. Descriptions are shortened and, if that is still not enough, dropped
+/// until the report fits; names, package ids, versions, artifact ids,
+/// generations and rollback verdicts are kept exactly.
+const STATUS_BYTE_BUDGET: usize = 48 * 1024;
+
+/// Headroom kept while shrinking so the flags written afterwards
+/// (`truncated`, `history_entries_kept`, `history_entries_truncated`) cannot
+/// push the final report back over [`STATUS_BYTE_BUDGET`].
+const STATUS_FLAG_RESERVE: usize = 512;
+
+/// Size the shrink loop aims for: the budget minus the flag reserve.
+const STATUS_SHRINK_TARGET: usize = STATUS_BYTE_BUDGET - STATUS_FLAG_RESERVE;
+
+fn status_serialized_bytes(data: &Value) -> usize {
+    serde_json::to_vec(data)
+        .map(|encoded| encoded.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Shortens (or drops) the free-text descriptions of one tool list. Returns
+/// whether anything changed. `description_chars` records the original length
+/// once, so a second pass cannot overwrite it with the excerpt length.
+fn trim_tool_descriptions(tools: &mut [Value], limit: Option<usize>) -> bool {
+    let mut changed = false;
+    for tool in tools {
+        let Some(object) = tool.as_object_mut() else {
+            continue;
+        };
+        let Some(limit) = limit else {
+            changed |= object.remove("description").is_some();
+            continue;
+        };
+        let (chars, excerpt) = match object.get("description").and_then(Value::as_str) {
+            Some(text) if text.chars().count() > limit => {
+                let chars = text.chars().count();
+                (chars, text.chars().take(limit).collect::<String>())
+            }
+            _ => continue,
+        };
+        if !object.contains_key("description_chars") {
+            object.insert("description_chars".to_string(), Value::from(chars as u64));
+        }
+        object.insert("description".to_string(), Value::String(excerpt));
+        object.insert("description_truncated".to_string(), Value::Bool(true));
+        changed = true;
+    }
+    changed
+}
+
+fn trim_status_descriptions(data: &mut Value, limit: Option<usize>) -> bool {
+    let Some(object) = data.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+        changed |= trim_tool_descriptions(tools, limit);
+    }
+    if let Some(history) = object.get_mut("history").and_then(Value::as_array_mut) {
+        for entry in history {
+            if let Some(tools) = entry.get_mut("tools").and_then(Value::as_array_mut) {
+                changed |= trim_tool_descriptions(tools, limit);
+            }
+        }
+    }
+    changed
+}
+
+/// Drops one optional field from a tool list and reports whether anything
+/// changed.
+fn drop_tool_field(tools: &mut [Value], field: &str) -> bool {
+    let mut changed = false;
+    for tool in tools {
+        let Some(object) = tool.as_object_mut() else {
+            continue;
+        };
+        changed |= object.remove(field).is_some();
+    }
+    changed
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusScope {
+    History,
+    Current,
+}
+
+/// Drops one optional field from either the history tool lists or the current
+/// tool list.
+fn drop_status_field(data: &mut Value, field: &str, scope: StatusScope) -> bool {
+    let Some(object) = data.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if scope == StatusScope::Current
+        && let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut)
+    {
+        changed |= drop_tool_field(tools, field);
+    }
+    if scope == StatusScope::History
+        && let Some(history) = object.get_mut("history").and_then(Value::as_array_mut)
+    {
+        for entry in history.iter_mut() {
+            if let Some(tools) = entry.get_mut("tools").and_then(Value::as_array_mut) {
+                changed |= drop_tool_field(tools, field);
+            }
+        }
+    }
+    changed
+}
+
+/// Removes the oldest history entry, if any, and reports whether one was
+/// dropped. The window is newest-first, so the last element is the oldest
+/// (the baseline row when present).
+fn drop_oldest_history_entry(data: &mut Value) -> bool {
+    let Some(object) = data.as_object_mut() else {
+        return false;
+    };
+    let Some(history) = object.get_mut("history").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if history.len() < 2 {
+        return false;
+    }
+    history.pop();
+    true
+}
+
+fn status_history_len(data: &Value) -> usize {
+    data.get("history")
+        .and_then(Value::as_array)
+        .map(|entries| entries.len())
+        .unwrap_or(0)
+}
+
+/// Bounds a status report by serialized bytes so it fits the model content and
+/// the durable result. It excerpts descriptions first, halves the excerpt until
+/// the report fits, then drops descriptions, then artifact ids, then the oldest
+/// history entries, and finally reports `truncated` plus what was shortened so
+/// the model and the stored metadata agree with what they received.
+fn bounded_status_payload(mut data: Value) -> Value {
+    let mut truncated = trim_status_descriptions(&mut data, Some(STATUS_DESCRIPTION_CHARS));
+    let mut limit = STATUS_DESCRIPTION_CHARS;
+    while status_serialized_bytes(&data) > STATUS_SHRINK_TARGET && limit > 0 {
+        limit /= 2;
+        truncated |= trim_status_descriptions(&mut data, Some(limit));
+    }
+    if status_serialized_bytes(&data) > STATUS_SHRINK_TARGET {
+        truncated |= trim_status_descriptions(&mut data, None);
+    }
+    if status_serialized_bytes(&data) > STATUS_SHRINK_TARGET
+        && drop_status_field(&mut data, "artifact_id", StatusScope::History)
+    {
+        truncated = true;
+    }
+    if status_serialized_bytes(&data) > STATUS_SHRINK_TARGET
+        && drop_status_field(&mut data, "artifact_id", StatusScope::Current)
+    {
+        truncated = true;
+    }
+    let mut history_dropped = 0usize;
+    while status_serialized_bytes(&data) > STATUS_SHRINK_TARGET
+        && drop_oldest_history_entry(&mut data)
+    {
+        history_dropped += 1;
+        truncated = true;
+    }
+    let kept = status_history_len(&data);
+    if truncated && let Some(object) = data.as_object_mut() {
+        object.insert("truncated".to_string(), Value::Bool(true));
+        if history_dropped > 0 {
+            object.insert("history_entries_kept".to_string(), Value::from(kept as u64));
+            object.insert(
+                "history_entries_truncated".to_string(),
+                Value::from(history_dropped as u64),
+            );
+        }
+    }
+    debug_assert!(
+        status_serialized_bytes(&data) <= STATUS_BYTE_BUDGET,
+        "bounded status must stay inside the byte budget"
+    );
+    data
+}
+
+/// Builds a plugin control tool result. The `content` string is what the agent
+/// replays into the next provider request, so it carries the same JSON payload
+/// as the durable result: a bare tool name hides the approval id, candidate id
+/// and generation facts and leaves a live model unable to continue the
+/// stage/approve/activate chain inside one run.
+///
+/// Both channels are bounded: content at [`MAX_DURABLE_TEXT_CHARS`] characters
+/// and the structured result at the same bound in serialized bytes. Status
+/// reports are bounded at the source ([`bounded_status_payload`]); anything
+/// else that would not fit either bound is replaced wholesale by a small marker
+/// carrying the top-level facts a model needs, with `truncated` set on the
+/// result so persistence and metrics agree. A payload that already reports
+/// itself truncated keeps that flag even when its text fits.
+fn plugin_tool_result(data: Value) -> ToolResult {
+    let payload_truncated = data.get("truncated") == Some(&Value::Bool(true));
+    let canonical = serde_json::to_string(&data).unwrap_or_default();
+    if canonical.chars().count() <= MAX_DURABLE_TEXT_CHARS
+        && status_serialized_bytes(&data) <= MAX_DURABLE_TEXT_CHARS
+    {
+        let mut result = ToolResult::success(canonical, data);
+        result.truncated = payload_truncated;
+        return result;
+    }
+    let mut marker = json!({
+        "truncated": true,
+        "note": "tool payload exceeds the text bound; only the top-level facts are repeated",
+    });
+    if let Some(object) = data.as_object() {
+        for key in [
+            "deployment_space",
+            "generation",
+            "activation_id",
+            "graph_id",
+            "expected_generation",
+            "target_generation",
+            "approval_id",
+        ] {
+            if let Some(value) = object.get(key) {
+                marker[key] = value.clone();
+            }
+        }
+        if let Some(entries) = object.get("history").and_then(Value::as_array) {
+            marker["history_entries"] = Value::from(entries.len() as u64);
+        }
+        if let Some(tools) = object.get("tools").and_then(Value::as_array) {
+            marker["tools_count"] = Value::from(tools.len() as u64);
+        }
+    }
+    let mut result = ToolResult::success(marker.to_string(), data);
+    result.truncated = true;
+    result
+}
 
 pub const DEFAULT_STAGE_TTL_MS: u64 = 15 * 60 * 1000;
 const MAX_PENDING_PER_RUN: usize = 4;
@@ -1027,7 +1277,7 @@ impl AgentService {
         outcome: Result<Value, &'static str>,
     ) -> Value {
         let (result, code) = match outcome {
-            Ok(data) => (ToolResult::success(tool_name, data), ""),
+            Ok(data) => (plugin_tool_result(data), ""),
             Err(code) => (
                 ToolResult::failure_with(code, code, tool_name, json!({}), false),
                 code,
@@ -1048,7 +1298,7 @@ impl AgentService {
             "tool_call_id": call_id,
             "name": tool_name,
             "ok": ok,
-            "truncated": false,
+            "truncated": result.truncated,
         });
         if !ok {
             public["error_code"] = json!(code);
@@ -1122,13 +1372,13 @@ impl AgentService {
         match activated {
             Ok(data) => {
                 self.release_staged_ref(&prepared.graph_id, &prepared.approval_id);
-                let result = ToolResult::success(result_tool, data);
+                let result = plugin_tool_result(data);
                 let canonical = serde_json::to_string(&result).unwrap_or_default();
                 let public = json!({
                     "tool_call_id": call_id,
                     "name": result_tool,
                     "ok": true,
-                    "truncated": false,
+                    "truncated": result.truncated,
                 });
                 if canonical.is_empty()
                     || self
@@ -2118,14 +2368,14 @@ impl AgentService {
                 "baseline": true,
             }));
         }
-        Ok(json!({
+        Ok(bounded_status_payload(json!({
             "deployment_space": space,
             "generation": current.generation,
             "activation_id": format!("{space}.{}", current.generation),
             "graph_id": current.graph_id,
             "tools": tools,
             "history": history,
-        }))
+        })))
     }
 
     fn release_staged_ref(&self, graph_id: &str, approval_id: &str) {
@@ -2646,5 +2896,181 @@ impl AgentService {
                 receipt,
             },
         )))
+    }
+}
+
+#[cfg(test)]
+mod plugin_tool_result_tests {
+    use super::*;
+
+    /// The largest `plugin_status` payload the schema allows: sixteen recent
+    /// entries with eight extension tools each, every description using its
+    /// full 512-byte budget as four-byte characters (128 of them), 64-byte
+    /// artifact ids, plus the current tool list.
+    fn oversized_status_data() -> Value {
+        // 128 four-byte characters: 512 bytes, the schema's description bound.
+        let description = "\u{1d521}".repeat(128);
+        let tools: Vec<Value> = (0..8)
+            .map(|index| {
+                json!({
+                    "name": format!("tool_{index}"),
+                    "package_id": "org.example.tools.package",
+                    "version": "1.0.0",
+                    "artifact_id": "a".repeat(68),
+                    "description": description,
+                })
+            })
+            .collect();
+        let history: Vec<Value> = (0..16)
+            .map(|index| {
+                json!({
+                    "activation_id": format!("space.{index}"),
+                    "generation": index + 1,
+                    "graph_id": format!("graph-{index}"),
+                    "rollbackable": true,
+                    "reason": null,
+                    "tools": tools,
+                })
+            })
+            .collect();
+        json!({
+            "deployment_space": "owner-space",
+            "generation": 16,
+            "activation_id": "owner-space.16",
+            "graph_id": "graph-15",
+            "tools": tools,
+            "history": history,
+        })
+    }
+
+    #[test]
+    fn status_payload_fits_both_channels_after_bounding() {
+        let raw = oversized_status_data();
+        assert!(
+            status_serialized_bytes(&raw) > MAX_DURABLE_TEXT_CHARS,
+            "the fixture must exceed the durable byte bound before status bounds it: {}",
+            status_serialized_bytes(&raw)
+        );
+        let bounded = bounded_status_payload(raw);
+        assert!(
+            status_serialized_bytes(&bounded) <= STATUS_BYTE_BUDGET,
+            "bounded status must fit the byte budget: {}",
+            status_serialized_bytes(&bounded)
+        );
+        assert!(
+            serde_json::to_string(&bounded)
+                .expect("bounded payload")
+                .chars()
+                .count()
+                <= MAX_DURABLE_TEXT_CHARS
+        );
+        // Identity and rollback facts survive; only the free text is excerpted.
+        assert_eq!(bounded["activation_id"], json!("owner-space.16"));
+        assert_eq!(bounded["truncated"], json!(true));
+        let first = &bounded["history"][0]["tools"][0];
+        assert_eq!(first["name"], json!("tool_0"));
+        assert_eq!(first["description_truncated"], json!(true));
+        assert_eq!(first["description_chars"], json!(128));
+        // The report keeps its excerpt, and the result reports the truncation.
+        let result = plugin_tool_result(bounded);
+        assert!(
+            result.truncated,
+            "an excerpted report must report truncation"
+        );
+        assert_eq!(
+            result.content,
+            serde_json::to_string(&result.data).expect("canonical")
+        );
+    }
+
+    #[test]
+    fn escaped_graph_ids_still_fit_the_byte_budget() {
+        // A schema-accepted 128-byte id of double quotes serializes to 256
+        // bytes per entry, and artifact ids add 64 bytes per tool; together
+        // these can exceed the bound after the descriptions are gone.
+        let description = "\u{1d521}".repeat(128);
+        let graph_id = "\"".repeat(128);
+        let tools: Vec<Value> = (0..8)
+            .map(|index| {
+                json!({
+                    "name": format!("tool_{index}"),
+                    "package_id": "org.example.tools.package",
+                    "version": "1.0.0",
+                    "artifact_id": "a".repeat(68),
+                    "description": description,
+                })
+            })
+            .collect();
+        let history: Vec<Value> = (0..16)
+            .map(|index| {
+                json!({
+                    "activation_id": format!("space.{index}"),
+                    "generation": index + 1,
+                    "graph_id": graph_id,
+                    "rollbackable": true,
+                    "reason": null,
+                    "tools": tools,
+                })
+            })
+            .collect();
+        let raw = json!({
+            "deployment_space": "owner-space",
+            "generation": 16,
+            "activation_id": "owner-space.16",
+            "graph_id": graph_id,
+            "tools": tools,
+            "history": history,
+        });
+        assert!(status_serialized_bytes(&raw) > MAX_DURABLE_TEXT_CHARS);
+        let bounded = bounded_status_payload(raw);
+        assert!(
+            status_serialized_bytes(&bounded) <= STATUS_BYTE_BUDGET,
+            "escaped ids must still fit: {}",
+            status_serialized_bytes(&bounded)
+        );
+        assert_eq!(bounded["truncated"], json!(true));
+        assert_eq!(bounded["history"][0]["graph_id"], json!(graph_id));
+        // Identity survives even when free text and artifact ids have to go:
+        // whatever was shortened is flagged on the report and on the tool.
+        assert_eq!(bounded["history"][0]["tools"][0]["name"], json!("tool_0"));
+        let first = &bounded["history"][0]["tools"][0];
+        assert!(
+            first.get("description").is_none() || first["description_truncated"] == json!(true),
+            "free text must be shortened or dropped: {first}"
+        );
+        let result = plugin_tool_result(bounded);
+        assert!(result.truncated);
+        assert!(status_serialized_bytes(&result.data) <= MAX_DURABLE_TEXT_CHARS);
+    }
+
+    #[test]
+    fn payload_beyond_the_bound_is_replaced_by_a_marked_marker() {
+        let data = oversized_status_data();
+        let result = plugin_tool_result(data);
+        assert!(result.truncated, "the result must report truncation");
+        assert!(
+            result.content.chars().count() <= MAX_DURABLE_TEXT_CHARS,
+            "model content must fit the bound: {}",
+            result.content.chars().count()
+        );
+        let parsed: Value =
+            serde_json::from_str(&result.content).expect("content stays valid JSON");
+        assert_eq!(parsed["truncated"], json!(true));
+        assert_eq!(parsed["generation"], json!(16));
+        assert_eq!(parsed["history_entries"], json!(16));
+        assert_eq!(parsed["tools_count"], json!(8));
+    }
+
+    #[test]
+    fn payload_within_the_bound_is_returned_unchanged() {
+        let data = json!({
+            "approval_id": "plugin-approval:run:call",
+            "target_generation": 2,
+        });
+        let canonical = serde_json::to_string(&data).expect("canonical payload");
+        let result = plugin_tool_result(data);
+        assert_eq!(result.content, canonical);
+        assert!(result.ok);
+        assert!(!result.truncated);
     }
 }
