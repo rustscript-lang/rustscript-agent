@@ -56,6 +56,7 @@ project is pre-v1, and absent routes or adapters are listed explicitly.
 | --- | --- |
 | Plugin package install and graph resolution | Implemented for trusted host-controlled source roots, bounded manifests/schemas, immutable captures, publisher authorization, and closed graph locks. |
 | Prepare, activate, inspect, and rollback routes | Implemented behind bearer verification plus host-side plugin-control authorization. A bearer alone does not grant install authority. |
+| Agent plugin self-evolution (`plugin_stage` / `plugin_activate`) | Off by default; the trusted host opts in with `RUSTSCRIPT_AGENT_PLUGIN_EVOLUTION=1`. Staging freezes a workspace candidate behind a durable human approval, and publication reuses the activation transaction with a request-keyed receipt. |
 | Admission graph pin | Implemented: the native admission transaction captures graph ID, activation generation, package refs, callable, registry identity, workspace, and durable ref. Caller JSON cannot mint the execution binding. |
 | Hot activation | Implemented for new admissions. Existing runs retain their original graph; replay uses the original pin instead of the current activation. |
 | Revocation and missing artifacts | Fail closed with typed graph/pin/artifact errors. Historical builtin captures can remain retained without becoming executable defaults. |

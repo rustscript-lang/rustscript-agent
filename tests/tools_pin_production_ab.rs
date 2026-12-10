@@ -1076,13 +1076,15 @@ async fn session_delete_releases_native_run_refs_without_collecting_other_owners
     assert!(control.retained(&a.graph_id).unwrap().contains(&checkpoint));
     assert!(control.collect_unreferenced().unwrap().is_empty());
     control.release(&checkpoint).unwrap();
+    // Session deletion and the checkpoint release drop every pin on A, but
+    // the generation-2 history row still names A as its previous graph, so
+    // collection keeps the rollback target instead of collecting it.
     let collected = control.collect_unreferenced().unwrap();
-    assert_eq!(
-        collected,
-        vec![a.graph_id.clone()],
-        "RET-A-001: deleted sessions must no longer pin old A"
+    assert!(
+        !collected.contains(&a.graph_id),
+        "RET-A-001: a history-referenced graph survives collection"
     );
-    assert!(control.load_lock(&a.graph_id).is_err());
+    assert!(control.load_lock(&a.graph_id).is_ok());
     assert!(control.retained(&a.graph_id).unwrap().is_empty());
     assert_eq!(
         after_first_delete.len(),

@@ -1155,6 +1155,7 @@ pub struct AgentRunner {
     bundled_origin: Option<BundledOrigin>,
     expected_call: Option<ExpectedCallGrant>,
     acp_tool: Option<Arc<super::agent_host::AcpToolInvoke>>,
+    plugin_evolution_tool: Option<Arc<super::agent_host::PluginEvolutionInvoke>>,
     /// Crate-private caller-side child plumbing for the one captured
     /// stateless delegation. Install before the caller VM can run.
     pub(crate) child_call: Option<Arc<super::agent_host::ChildCallRuntime>>,
@@ -1472,6 +1473,7 @@ impl AgentRunner {
             child_read: None,
             child_state: None,
             acp_tool: None,
+            plugin_evolution_tool: None,
         })
     }
 
@@ -1561,6 +1563,14 @@ impl AgentRunner {
         tool: Option<Arc<super::agent_host::AcpToolInvoke>>,
     ) -> Self {
         self.acp_tool = tool;
+        self
+    }
+
+    pub(crate) fn with_plugin_evolution_tool(
+        mut self,
+        tool: Option<Arc<super::agent_host::PluginEvolutionInvoke>>,
+    ) -> Self {
+        self.plugin_evolution_tool = tool;
         self
     }
 
@@ -1862,6 +1872,7 @@ impl AgentRunner {
                 .or_else(|| self.child_state.clone()),
             provider_arguments: Default::default(),
             acp_tool: self.acp_tool.clone(),
+            plugin_evolution_tool: self.plugin_evolution_tool.clone(),
             child_call: self.child_call.clone(),
             child_read: self.child_read.clone(),
         });
@@ -2506,6 +2517,7 @@ pub(crate) fn invoke_retained_tool_with_child(
         expected_call,
         child_call,
         acp_tool: None,
+        plugin_evolution_tool: None,
         child_read: None,
         child_state: None,
     };
@@ -2548,6 +2560,7 @@ pub(crate) fn invoke_retained_child(
         expected_call: None,
         child_call: None,
         acp_tool: None,
+        plugin_evolution_tool: None,
         child_read: Some(adapter),
         child_state,
     };

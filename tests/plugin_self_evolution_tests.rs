@@ -3652,3 +3652,1647 @@ async fn normal_wordcount_after_a_cancelled_run_still_returns_data_length_7() {
     );
     http.close().await;
 }
+
+// ---------------------------------------------------------------------------
+// M3: agent staging, exact human approval, one-shot publication.
+// ---------------------------------------------------------------------------
+
+const M3_BASE_ID: &str = "org.example.tools.basecount";
+
+struct M3Setup {
+    root: PathBuf,
+    config: AgentGatewayConfig,
+    home: PathBuf,
+    source: PathBuf,
+    auth: InstallAuthorization,
+    db: PathBuf,
+    workspace: PathBuf,
+}
+
+fn m3_setup(label: &str) -> M3Setup {
+    let root = private_root(label);
+    let (mut config, home, source, mut auth) = host_config(&root);
+    config.approvals.reviewer = Some("auto".to_string());
+    auth.unsigned_dev_space = Some(root.clone());
+    let db = root.join("gateway.sqlite");
+    let workspace = root.join("workspace");
+    M3Setup {
+        root,
+        config,
+        home,
+        source,
+        auth,
+        db,
+        workspace,
+    }
+}
+
+async fn m3_gateway(
+    setup: &M3Setup,
+    install_evolution: bool,
+) -> (Http, Arc<rustscript_agent::AgentService>) {
+    let state = AgentGatewayState::with_sqlite_path(setup.config.clone(), &setup.db)
+        .unwrap()
+        .with_workspace_home(&setup.home)
+        .with_plugin_control(setup.auth.clone(), setup.source.clone(), "owner-space")
+        .unwrap();
+    let service = state.service();
+    if install_evolution {
+        service.install_plugin_evolution().unwrap();
+    }
+    (Http::bind(state).await, service)
+}
+
+async fn m3_baseline(setup: &M3Setup, http: &Http) {
+    let dir = setup.source.join("dev/basecount");
+    write_package(
+        &dir,
+        M3_BASE_ID,
+        "Base count tool",
+        wordcount_source(),
+        "[]",
+    );
+    std::fs::write(
+        dir.join("tool.yaml"),
+        "name: basecount\ndescription: Base count tool\nparameters:\n  type: object\n  additionalProperties: false\n  properties:\n    text:\n      type: string\n  required:\n    - text\n",
+    )
+    .unwrap();
+    let (_artifact, generation) = install_activate(http, "dev/basecount", M3_BASE_ID).await;
+    assert_eq!(generation, 1, "baseline must be generation 1");
+}
+
+fn m3_write_workspace_package(workspace: &Path) {
+    write_package(
+        &workspace.join("wordcount_pkg"),
+        WORDCOUNT_ID,
+        WORDCOUNT_DESCRIPTION,
+        wordcount_source(),
+        "[]",
+    );
+}
+
+fn m3_stage_args(_expected_generation: u64) -> Value {
+    m3_stage_args_for(WORDCOUNT_ID, "1.0.0")
+}
+
+fn m3_stage_args_for(package_id: &str, version: &str) -> Value {
+    json!({
+        "package_id": package_id,
+        "version": version
+    })
+}
+
+fn m3_write_workspace_package_b(workspace: &Path) {
+    let dir = workspace.join("wordcountb_pkg");
+    write_package(
+        &dir,
+        "org.example.tools.wordcountb",
+        "Count characters in another way",
+        wordcount_source(),
+        "[]",
+    );
+    std::fs::write(
+        dir.join("tool.yaml"),
+        "name: wordcountb\ndescription: Count characters in another way\nparameters:\n  type: object\n  additionalProperties: false\n  properties:\n    text:\n      type: string\n  required:\n    - text\n",
+    )
+    .unwrap();
+}
+
+fn m3_activation(config: &AgentGatewayConfig, db: &Path) -> (String, u64) {
+    let persistence =
+        rustscript_agent::GatewayPersistence::open(config, db).expect("reopen persistence");
+    let pointer = rustscript_agent::plugins::PluginControlStore::new(&persistence)
+        .activation()
+        .expect("activation pointer");
+    (pointer.graph_id, pointer.generation)
+}
+
+fn m3_history_len(config: &AgentGatewayConfig, db: &Path) -> usize {
+    let persistence =
+        rustscript_agent::GatewayPersistence::open(config, db).expect("reopen persistence");
+    rustscript_agent::plugins::PluginControlStore::new(&persistence)
+        .activation_history()
+        .expect("activation history")
+        .len()
+}
+
+fn m3_collects(config: &AgentGatewayConfig, db: &Path, graph_id: &str) -> bool {
+    let persistence =
+        rustscript_agent::GatewayPersistence::open(config, db).expect("reopen persistence");
+    let control = rustscript_agent::plugins::PluginControlStore::new(&persistence);
+    match control.collect_unreferenced() {
+        Ok(collected) => collected.iter().any(|id| id == graph_id),
+        Err(_) => false,
+    }
+}
+
+fn m3_assert_pointer_and_history(
+    setup: &M3Setup,
+    graph_id: &str,
+    generation: u64,
+    history_len: usize,
+) {
+    let (pointer_graph, pointer_generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(
+        pointer_graph, graph_id,
+        "activation pointer graph must be untouched"
+    );
+    assert_eq!(
+        pointer_generation, generation,
+        "activation pointer generation must be untouched"
+    );
+    assert_eq!(
+        m3_history_len(&setup.config, &setup.db),
+        history_len,
+        "activation history count must be untouched"
+    );
+}
+
+fn m3_scan_approval_ids(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("plugin-approval:") {
+        let tail = &rest[start..];
+        let end = tail
+            .find(|ch: char| {
+                ch == '"' || ch == '\\' || ch == ',' || ch == '}' || ch.is_whitespace()
+            })
+            .unwrap_or(tail.len());
+        let id = tail[..end].trim_end_matches(['"', '\\']);
+        if !id.is_empty() && !ids.iter().any(|seen: &String| seen == id) {
+            ids.push(id.to_string());
+        }
+        rest = &tail[end.max(1)..];
+    }
+    ids
+}
+
+async fn m3_create_session(http: &Http) -> String {
+    let (status, session, raw) = http.request("POST", "/api/sessions", json!({})).await;
+    assert_eq!(status, 201, "{raw}");
+    session["session"]["id"].as_str().unwrap().to_string()
+}
+
+async fn m3_create_run(http: &Http, session_id: &str, input: &str) -> String {
+    let (status, run, raw) = http
+        .request(
+            "POST",
+            "/v1/runs",
+            json!({
+                "session_id": session_id,
+                "input": input,
+                "workspace": "name:lifecycle"
+            }),
+        )
+        .await;
+    assert_eq!(status, 202, "{raw}");
+    run["run_id"].as_str().unwrap().to_string()
+}
+
+async fn m3_bearer_request(
+    http: &Http,
+    method: &str,
+    path: &str,
+    body: Value,
+    token: &str,
+) -> (u16, Value, String) {
+    let client: hyper_util::client::legacy::Client<_, Full<Bytes>> =
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build_http();
+    let request = hyper::Request::builder()
+        .method(method)
+        .uri(format!("http://{}{path}", http.address))
+        .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(120), client.request(request))
+        .await
+        .unwrap()
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let raw = String::from_utf8_lossy(&bytes).into_owned();
+    let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, parsed, raw)
+}
+
+fn m3_tool_names(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .expect("provider request tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(ToString::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn agent_requests_activation_and_only_exact_human_approval_publishes() {
+    let setup = m3_setup("m3-main");
+    let (http, service) = m3_gateway(&setup, false).await;
+    m3_baseline(&setup, &http).await;
+    let session_id = m3_create_session(&http).await;
+
+    // Default off: no control descriptors are advertised and a call is an
+    // explicit unavailable failure that publishes nothing.
+    let disabled_provider = ScriptedProvider::new();
+    service.inject_provider_host(Arc::new(disabled_provider.clone()));
+    disabled_provider.push_ok(tool_call("stage-off", "plugin_stage", m3_stage_args(1)));
+    disabled_provider.push_ok(stop_turn());
+    let disabled_run = m3_create_run(&http, &session_id, "stage while disabled").await;
+    let disabled_events = wait_run_terminal(&service, &disabled_run).await;
+    assert!(
+        disabled_events
+            .iter()
+            .any(|event| event["event"] == "run.completed"),
+        "disabled run must complete: {disabled_events:?}"
+    );
+    let disabled_request = disabled_provider
+        .requests()
+        .into_iter()
+        .next()
+        .expect("disabled provider request");
+    let disabled_names = m3_tool_names(&disabled_request);
+    assert!(
+        !disabled_names.iter().any(|name| name == "plugin_stage")
+            && !disabled_names.iter().any(|name| name == "plugin_activate"),
+        "control tools must not be advertised while off: {disabled_names:?}"
+    );
+    let (status, disabled_messages, raw) = http
+        .request(
+            "GET",
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{raw}");
+    let disabled_result = tool_result_text(&disabled_messages, "stage-off");
+    assert!(
+        disabled_result.contains("plugin_evolution_unavailable")
+            || raw.contains("plugin_evolution_unavailable"),
+        "disabled call must fail explicitly: {disabled_result} {raw}"
+    );
+    assert_eq!(m3_activation(&setup.config, &setup.db).1, 1);
+
+    // The trusted host opts in; only later runs see the control tools.
+    service.install_plugin_evolution().unwrap();
+
+    // Package template contents the model writes through write_file.
+    let template = setup.root.join("pkg-template");
+    write_package(
+        &template,
+        WORDCOUNT_ID,
+        WORDCOUNT_DESCRIPTION,
+        wordcount_source(),
+        "[]",
+    );
+    let manifest = std::fs::read_to_string(template.join("manifest.yaml")).unwrap();
+    let tool_yaml = std::fs::read_to_string(template.join("tool.yaml")).unwrap();
+    std::fs::create_dir_all(setup.workspace.join("wordcount_pkg")).unwrap();
+
+    let provider = Arc::new(GatedProvider::new());
+    service.inject_provider_host(Arc::clone(&provider) as Arc<dyn AgentProviderHost>);
+    let run_id = m3_create_run(&http, &session_id, "write, stage and activate").await;
+    provider
+        .wait_for_index(0, Duration::from_secs(60))
+        .expect("initial provider call");
+    provider.release(tool_call(
+        "w1",
+        "write_file",
+        json!({"path": "wordcount_pkg/manifest.yaml", "content": manifest}),
+    ));
+    provider
+        .wait_for_index(1, Duration::from_secs(60))
+        .expect("manifest write follow-up");
+    provider.release(tool_call(
+        "w2",
+        "write_file",
+        json!({"path": "wordcount_pkg/run.rss", "content": wordcount_source()}),
+    ));
+    provider
+        .wait_for_index(2, Duration::from_secs(60))
+        .expect("source write follow-up");
+    provider.release(tool_call(
+        "w3",
+        "write_file",
+        json!({"path": "wordcount_pkg/tool.yaml", "content": tool_yaml}),
+    ));
+    let stage_request = provider
+        .wait_for_index(3, Duration::from_secs(60))
+        .expect("stage provider call");
+    let stage_names = m3_tool_names(&stage_request);
+    assert!(
+        stage_names.iter().any(|name| name == "plugin_stage")
+            && stage_names.iter().any(|name| name == "plugin_activate"),
+        "enabled run must advertise control tools: {stage_names:?}"
+    );
+    provider.release(tool_call("stage-1", "plugin_stage", m3_stage_args(1)));
+    let after_stage = provider
+        .wait_for_index(4, Duration::from_secs(60))
+        .expect("post-stage provider call");
+    let approval_ids = m3_scan_approval_ids(&after_stage.to_string());
+    assert!(approval_ids.len() == 1, "one staged approval, tail: {}", {
+        let text = after_stage.to_string();
+        text[text.len().saturating_sub(1800)..].to_string()
+    });
+    let approval_id = approval_ids[0].clone();
+    let binding = service
+        .staged_plugin_binding(&approval_id)
+        .expect("durable staged binding");
+    assert_eq!(binding["expected_generation"], 1);
+    assert_eq!(binding["target_generation"], 2);
+    assert_eq!(binding["package_id"], WORDCOUNT_ID);
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db).1,
+        1,
+        "staging must not advance the generation"
+    );
+
+    let (status, pending, raw) = http
+        .request("GET", &format!("/v1/runs/{run_id}/approvals"), json!({}))
+        .await;
+    assert_eq!(status, 200, "{raw}");
+    let approvals = pending["approvals"].as_array().expect("approvals array");
+    let previewed = approvals
+        .iter()
+        .find(|item| item["approval_id"] == approval_id)
+        .unwrap_or_else(|| panic!("staged approval not listed: {pending}"));
+    let preview = previewed["preview"].as_str().unwrap_or_default();
+    assert!(
+        preview.contains("plugin_stage")
+            && preview.contains(WORDCOUNT_ID)
+            && preview.contains("target generation 2"),
+        "approval preview must name tool, package and target generation: {preview}"
+    );
+    assert_eq!(previewed["tool_name"], "plugin_stage");
+
+    // Wrong bearer and a Guardian resolver string both refuse; the row stays
+    // pending and nothing publishes.
+    let (status, _, _) = m3_bearer_request(
+        &http,
+        "POST",
+        &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+        json!({"decision": "approved"}),
+        "wrong-token",
+    )
+    .await;
+    assert_eq!(status, 401, "wrong bearer must be refused");
+    assert!(
+        service
+            .resolve_pending_approval(&run_id, &approval_id, "approved", "guardian", None)
+            .is_err(),
+        "a Guardian resolver string is not a human decision"
+    );
+    assert_eq!(m3_activation(&setup.config, &setup.db).1, 1);
+
+    provider.release(tool_call(
+        "act-1",
+        "plugin_activate",
+        json!({"approval_id": approval_id}),
+    ));
+    let (status, resolved, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "exact human approval: {raw}");
+    assert_eq!(resolved["state"], "approved");
+    let after_activate = provider
+        .wait_for_index(5, Duration::from_secs(60))
+        .expect("post-activate provider call");
+    let after_activate_text = after_activate.to_string();
+    assert!(
+        after_activate_text.contains("\"generation\":2")
+            || after_activate_text.contains("\"generation\": 2"),
+        "activation must report generation 2: {after_activate_text}"
+    );
+    provider.release_final(stop_turn());
+    let events = wait_run_terminal(&service, &run_id).await;
+    assert!(
+        events.iter().any(|event| event["event"] == "run.completed"),
+        "publishing run must complete: {events:?}"
+    );
+    let (graph_id, generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(generation, 2);
+    assert_eq!(
+        graph_id,
+        binding["graph_id"].as_str().unwrap(),
+        "published graph must be the staged candidate"
+    );
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+
+    // A new run in the same session discovers and calls the published tool.
+    let next_provider = ScriptedProvider::new();
+    service.inject_provider_host(Arc::new(next_provider.clone()));
+    next_provider.push_ok(tool_call("wc-new", "wordcount", json!({"text": "abc def"})));
+    next_provider.push_ok(stop_turn());
+    let next_run = m3_create_run(&http, &session_id, "count with the new tool").await;
+    let next_events = wait_run_terminal(&service, &next_run).await;
+    assert!(
+        next_events
+            .iter()
+            .any(|event| event["event"] == "run.completed"),
+        "new run must complete: {next_events:?}"
+    );
+    let next_request = next_provider
+        .requests()
+        .into_iter()
+        .next()
+        .expect("new run provider request");
+    assert_eq!(
+        tool_by_name(&next_request, "wordcount")["description"],
+        WORDCOUNT_DESCRIPTION
+    );
+    let (status, messages, raw) = http
+        .request(
+            "GET",
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{raw}");
+    let result = tool_result_text(&messages, "wc-new");
+    assert!(
+        result.contains("\"length\":7") || result.contains("\"length\": 7"),
+        "new run must execute the published wordcount: {result}"
+    );
+    http.close().await;
+}
+
+#[tokio::test]
+async fn publication_receipt_survives_lost_ack_and_restart_without_duplicate_generation() {
+    let setup = m3_setup("m3-receipt");
+    let (http, service) = m3_gateway(&setup, true).await;
+    m3_baseline(&setup, &http).await;
+    m3_write_workspace_package(&setup.workspace);
+    m3_write_workspace_package_b(&setup.workspace);
+    let session_id = m3_create_session(&http).await;
+
+    let provider_a = Arc::new(GatedProvider::new());
+    let (run_a, approval_a) =
+        m3_parked_stage(&http, &service, &provider_a, &session_id, m3_stage_args(1)).await;
+    let provider_b = Arc::new(GatedProvider::new());
+    let (run_b, approval_b) = m3_parked_stage(
+        &http,
+        &service,
+        &provider_b,
+        &session_id,
+        m3_stage_args_for("org.example.tools.wordcountb", "1.0.0"),
+    )
+    .await;
+    let binding_a = service
+        .staged_plugin_binding(&approval_a)
+        .expect("binding A");
+    let binding_b = service
+        .staged_plugin_binding(&approval_b)
+        .expect("binding B");
+    assert_ne!(
+        binding_a["graph_id"], binding_b["graph_id"],
+        "candidate B must be a distinct frozen graph"
+    );
+    // True lost acknowledgement: the activation transaction commits, but
+    // its reply is dropped before the caller returns. Publication must
+    // recover the durable receipt by request key, and a same-run replay
+    // must return that same receipt without a second generation.
+    service.inject_plugin_activate_ack_loss();
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_a}/approvals/{approval_a}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "approve A: {raw}");
+    let after_lost_ack = provider_a
+        .wait_for_index(2, Duration::from_secs(60))
+        .expect("post-activate call after lost ack");
+    let lost_ack_text = after_lost_ack.to_string();
+    assert!(
+        lost_ack_text.contains("\"idempotent\":true")
+            || lost_ack_text.contains("\"idempotent\": true"),
+        "lost ack must recover the committed receipt by request key: {lost_ack_text}"
+    );
+    assert!(
+        lost_ack_text.contains("\"generation\":2") || lost_ack_text.contains("\"generation\": 2"),
+        "A must publish generation 2 exactly once: {lost_ack_text}"
+    );
+    provider_a.release(tool_call(
+        "act-2",
+        "plugin_activate",
+        json!({"approval_id": approval_a}),
+    ));
+    let after_replay_same_run = provider_a
+        .wait_for_index(3, Duration::from_secs(60))
+        .expect("post-replay call");
+    let replay_same_run_text = after_replay_same_run.to_string();
+    assert!(
+        replay_same_run_text.contains("\"idempotent\":true")
+            || replay_same_run_text.contains("\"idempotent\": true"),
+        "same-run replay must return the original receipt: {replay_same_run_text}"
+    );
+    assert!(
+        replay_same_run_text.contains("\"generation\":2")
+            || replay_same_run_text.contains("\"generation\": 2"),
+        "same-run replay must report generation 2: {replay_same_run_text}"
+    );
+    provider_a.release_final(stop_turn());
+    let events_a = wait_run_terminal(&service, &run_a).await;
+    assert!(
+        events_a
+            .iter()
+            .any(|event| event["event"] == "run.completed"),
+        "publishing run must complete after lost-ack recovery: {events_a:?}"
+    );
+    assert_eq!(m3_activation(&setup.config, &setup.db).1, 2);
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_b}/approvals/{approval_b}"),
+            json!({"decision": "denied"}),
+        )
+        .await;
+    assert_eq!(status, 200, "deny B: {raw}");
+    let text_b = m3_finish_parked(&service, &provider_b, &run_b).await;
+    assert!(
+        text_b.contains("plugin_approval_denied"),
+        "B must stay unpublished: {text_b}"
+    );
+    http.close().await;
+
+    // Restart on the same durable store: the receipt is read by request key,
+    // replay returns it without a new generation, and the same key with
+    // different parameters is refused without moving the pointer.
+    let (http2, service2) = m3_gateway(&setup, true).await;
+    let receipt_key = format!("plugin-publish:{approval_a}");
+    {
+        let persistence = rustscript_agent::GatewayPersistence::open(&setup.config, &setup.db)
+            .expect("reopen persistence");
+        let control = rustscript_agent::plugins::PluginControlStore::new(&persistence);
+        let receipt = control
+            .publish_receipt(&receipt_key)
+            .expect("receipt read")
+            .expect("durable receipt survives restart");
+        assert_eq!(receipt.receipt["generation"], 2);
+        assert_eq!(
+            receipt.receipt["graph_id"], binding_a["graph_id"],
+            "receipt must bind the published candidate"
+        );
+        assert_eq!(receipt.approval_id, approval_a);
+    }
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+
+    let replay_provider = Arc::new(GatedProvider::new());
+    service2.inject_provider_host(Arc::clone(&replay_provider) as Arc<dyn AgentProviderHost>);
+    let replay_run = m3_create_run(&http2, &session_id, "replay the lost acknowledgement").await;
+    replay_provider
+        .wait_for_index(0, Duration::from_secs(60))
+        .expect("replay call");
+    replay_provider.release(tool_call(
+        "act-replay",
+        "plugin_activate",
+        json!({"approval_id": approval_a}),
+    ));
+    let after_replay = replay_provider
+        .wait_for_index(1, Duration::from_secs(60))
+        .expect("replay result call");
+    let replay_text = after_replay.to_string();
+    assert!(
+        replay_text.contains("plugin_approval_run_mismatch"),
+        "a different run may not consume the published approval again: {replay_text}"
+    );
+    replay_provider.release_final(stop_turn());
+    let replay_events = wait_run_terminal(&service2, &replay_run).await;
+    assert!(
+        replay_events
+            .iter()
+            .any(|event| event["event"] == "run.completed"),
+        "replay run must complete: {replay_events:?}"
+    );
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db).1,
+        2,
+        "replay must not duplicate the generation"
+    );
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+
+    // Same request key, different parameters: refused, pointer untouched.
+    {
+        let persistence = rustscript_agent::GatewayPersistence::open(&setup.config, &setup.db)
+            .expect("reopen persistence");
+        let control = rustscript_agent::plugins::PluginControlStore::new(&persistence);
+        let refs_b: Vec<rustscript_agent::plugins::PackageArtifactRef> = binding_b["packages"]
+            .as_array()
+            .expect("candidate B packages")
+            .iter()
+            .map(|item| rustscript_agent::plugins::PackageArtifactRef {
+                package_id: item["package_id"].as_str().unwrap().to_string(),
+                version: item["version"].as_str().unwrap().to_string(),
+                kind: item["kind"].as_str().unwrap().to_string(),
+                artifact_id: item["artifact_id"].as_str().unwrap().to_string(),
+            })
+            .collect();
+        let refused = control.activate_with_receipt(
+            binding_b["graph_id"].as_str().unwrap(),
+            2,
+            &refs_b,
+            &receipt_key,
+            "different-fingerprint",
+            &approval_a,
+            &json!({"generation": 3}),
+        );
+        assert!(
+            refused.is_err(),
+            "same key with different parameters must be refused"
+        );
+    }
+    let (graph_id, generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(generation, 2);
+    assert_eq!(graph_id, binding_a["graph_id"].as_str().unwrap());
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+    http2.close().await;
+}
+
+async fn m3_parked_stage(
+    http: &Http,
+    service: &Arc<rustscript_agent::AgentService>,
+    provider: &Arc<GatedProvider>,
+    session_id: &str,
+    stage_args: Value,
+) -> (String, String) {
+    service.inject_provider_host(Arc::clone(provider) as Arc<dyn AgentProviderHost>);
+    let run_id = m3_create_run(http, session_id, "stage one candidate").await;
+    provider
+        .wait_for_index(0, Duration::from_secs(60))
+        .expect("stage call");
+    provider.release(tool_call("stage-1", "plugin_stage", stage_args));
+    let after_stage = provider
+        .wait_for_index(1, Duration::from_secs(60))
+        .expect("post-stage call");
+    let mut ids = m3_scan_approval_ids(&after_stage.to_string());
+    ids.retain(|id| id.contains(&run_id));
+    assert_eq!(ids.len(), 1, "one staged approval: {ids:?}");
+    let approval_id = ids[0].clone();
+    provider.release(tool_call(
+        "act-1",
+        "plugin_activate",
+        json!({"approval_id": approval_id}),
+    ));
+    (run_id, approval_id)
+}
+
+async fn m3_finish_parked(
+    service: &Arc<rustscript_agent::AgentService>,
+    provider: &Arc<GatedProvider>,
+    run_id: &str,
+) -> String {
+    let after = provider
+        .wait_for_index(2, Duration::from_secs(60))
+        .unwrap_or_else(|| {
+            panic!(
+                "post-activate call missing: requests={} events={:?}",
+                provider.request_count(),
+                service.run_events(run_id)
+            )
+        });
+    let text = after.to_string();
+    provider.release_final(stop_turn());
+    let events = wait_run_terminal(service, run_id).await;
+    assert!(
+        events.iter().any(|event| event["event"] == "run.completed"),
+        "scenario run must complete: {events:?}"
+    );
+    text
+}
+
+async fn m3_wait_settled_cancelled(service: &Arc<rustscript_agent::AgentService>, run_id: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        let events = service.run_events(run_id);
+        if events.iter().any(|event| {
+            event["event"] == "run.cancelled"
+                || event["event"] == "run.completed"
+                || event["event"] == "run.failed"
+        }) {
+            assert!(
+                events.iter().any(|event| event["event"] == "run.cancelled"),
+                "run must settle cancelled: {events:?}"
+            );
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "run did not settle: {events:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn staged_candidate_rejections_never_publish() {
+    let setup = m3_setup("m3-rejections");
+    let (http, service) = m3_gateway(&setup, true).await;
+    m3_baseline(&setup, &http).await;
+    let (base_graph, base_generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(base_generation, 1);
+    m3_write_workspace_package(&setup.workspace);
+    let session_id = m3_create_session(&http).await;
+
+    // Denied: the retained candidate is held while pending, then released.
+    let provider = Arc::new(GatedProvider::new());
+    let (run_id, approval_id) =
+        m3_parked_stage(&http, &service, &provider, &session_id, m3_stage_args(1)).await;
+    let binding = service
+        .staged_plugin_binding(&approval_id)
+        .expect("staged binding");
+    let graph_id = binding["graph_id"].as_str().unwrap().to_string();
+    assert!(
+        !m3_collects(&setup.config, &setup.db, &graph_id),
+        "a pending candidate must not be collected"
+    );
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+            json!({"decision": "denied"}),
+        )
+        .await;
+    assert_eq!(status, 200, "deny: {raw}");
+    let text = m3_finish_parked(&service, &provider, &run_id).await;
+    assert!(
+        text.contains("plugin_approval_denied"),
+        "denied activation must fail closed: {text}"
+    );
+    assert_eq!(m3_activation(&setup.config, &setup.db).1, 1);
+    m3_assert_pointer_and_history(&setup, &base_graph, base_generation, 1);
+    assert!(
+        m3_collects(&setup.config, &setup.db, &graph_id),
+        "the last reference release must allow collection"
+    );
+
+    // Cross-session reuse: session two cannot spend session one's candidate.
+    let provider = Arc::new(GatedProvider::new());
+    let (run_id, approval_id) =
+        m3_parked_stage(&http, &service, &provider, &session_id, m3_stage_args(1)).await;
+    let other_session = m3_create_session(&http).await;
+    let cross_provider = ScriptedProvider::new();
+    service.inject_provider_host(Arc::new(cross_provider.clone()));
+    cross_provider.push_ok(tool_call(
+        "act-cross",
+        "plugin_activate",
+        json!({"approval_id": approval_id}),
+    ));
+    cross_provider.push_ok(stop_turn());
+    let cross_run = m3_create_run(&http, &other_session, "reuse foreign candidate").await;
+    let cross_events = wait_run_terminal(&service, &cross_run).await;
+    assert!(
+        cross_events
+            .iter()
+            .any(|event| event["event"] == "run.completed"),
+        "cross-session run must complete: {cross_events:?}"
+    );
+    let (status, messages, raw) = http
+        .request(
+            "GET",
+            &format!("/api/sessions/{other_session}/messages"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{raw}");
+    let cross_result = tool_result_text(&messages, "act-cross");
+    assert!(
+        cross_result.contains("plugin_approval_owner_mismatch")
+            || raw.contains("plugin_approval_owner_mismatch"),
+        "cross-session reuse must be refused: {cross_result} {raw}"
+    );
+    assert_eq!(m3_activation(&setup.config, &setup.db).1, 1);
+    m3_assert_pointer_and_history(&setup, &base_graph, base_generation, 1);
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+            json!({"decision": "denied"}),
+        )
+        .await;
+    assert_eq!(status, 200, "deny cross-session source: {raw}");
+    let text = m3_finish_parked(&service, &provider, &run_id).await;
+    assert!(text.contains("plugin_approval_denied"), "{text}");
+    assert_eq!(m3_activation(&setup.config, &setup.db).1, 1);
+    m3_assert_pointer_and_history(&setup, &base_graph, base_generation, 1);
+
+    // Tampered after staging: approval publishes nothing.
+    let provider = Arc::new(GatedProvider::new());
+    let (run_id, approval_id) =
+        m3_parked_stage(&http, &service, &provider, &session_id, m3_stage_args(1)).await;
+    std::fs::write(
+        setup.workspace.join("wordcount_pkg/run.rss"),
+        marked_length_source(),
+    )
+    .unwrap();
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "approve tampered: {raw}");
+    let text = m3_finish_parked(&service, &provider, &run_id).await;
+    assert!(
+        text.contains("plugin_candidate_tampered"),
+        "tampered candidate must be refused: {text}"
+    );
+    assert_eq!(m3_activation(&setup.config, &setup.db).1, 1);
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 1);
+    m3_assert_pointer_and_history(&setup, &base_graph, base_generation, 1);
+    std::fs::write(
+        setup.workspace.join("wordcount_pkg/run.rss"),
+        wordcount_source(),
+    )
+    .unwrap();
+
+    // Expired: resolve answers 410 and activation fails closed.
+    service.set_plugin_stage_ttl_ms(300);
+    let provider = Arc::new(GatedProvider::new());
+    let (run_id, approval_id) =
+        m3_parked_stage(&http, &service, &provider, &session_id, m3_stage_args(1)).await;
+    let expired_binding = service
+        .staged_plugin_binding(&approval_id)
+        .expect("expired staged binding");
+    let expired_graph = expired_binding["graph_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 410, "expired approval must be refused: {raw}");
+    let text = m3_finish_parked(&service, &provider, &run_id).await;
+    assert!(
+        text.contains("plugin_approval_expired"),
+        "expired activation must fail closed: {text}"
+    );
+    assert_eq!(m3_activation(&setup.config, &setup.db).1, 1);
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 1);
+    m3_assert_pointer_and_history(&setup, &base_graph, base_generation, 1);
+    assert!(
+        m3_collects(&setup.config, &setup.db, &expired_graph),
+        "expiry must release the staged candidate so it can be collected"
+    );
+    service.set_plugin_stage_ttl_ms(900_000);
+
+    // Cancelled run: stopping while activation waits publishes nothing and
+    // the pending approval can no longer resolve.
+    let provider = Arc::new(GatedProvider::new());
+    let (run_id, approval_id) =
+        m3_parked_stage(&http, &service, &provider, &session_id, m3_stage_args(1)).await;
+    let cancelled_binding = service
+        .staged_plugin_binding(&approval_id)
+        .expect("cancelled staged binding");
+    let cancelled_graph = cancelled_binding["graph_id"].as_str().unwrap().to_string();
+    assert!(
+        !m3_collects(&setup.config, &setup.db, &cancelled_graph),
+        "a pending candidate must not be collected"
+    );
+    let (status, _, raw) = http
+        .request("POST", &format!("/v1/runs/{run_id}/stop"), json!({}))
+        .await;
+    assert_eq!(status, 200, "stop: {raw}");
+    m3_wait_settled_cancelled(&service, &run_id).await;
+    assert!(
+        service
+            .resolve_pending_approval(&run_id, &approval_id, "approved", "http-bearer", None,)
+            .is_err(),
+        "a cancelled run approval must not resolve"
+    );
+    assert_eq!(m3_activation(&setup.config, &setup.db).1, 1);
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 1);
+    m3_assert_pointer_and_history(&setup, &base_graph, base_generation, 1);
+    assert!(
+        m3_collects(&setup.config, &setup.db, &cancelled_graph),
+        "the cancelled wait must release the staged candidate reference"
+    );
+    http.close().await;
+}
+
+#[tokio::test]
+async fn two_concurrent_approvals_publish_only_the_first_candidate() {
+    let setup = m3_setup("m3-concurrent");
+    let (http, service) = m3_gateway(&setup, true).await;
+    m3_baseline(&setup, &http).await;
+    m3_write_workspace_package(&setup.workspace);
+    m3_write_workspace_package_b(&setup.workspace);
+    let session_id = m3_create_session(&http).await;
+
+    let provider_a = Arc::new(GatedProvider::new());
+    let (run_a, approval_a) =
+        m3_parked_stage(&http, &service, &provider_a, &session_id, m3_stage_args(1)).await;
+    let provider_b = Arc::new(GatedProvider::new());
+    let (run_b, approval_b) = m3_parked_stage(
+        &http,
+        &service,
+        &provider_b,
+        &session_id,
+        m3_stage_args_for("org.example.tools.wordcountb", "1.0.0"),
+    )
+    .await;
+    let binding_a = service
+        .staged_plugin_binding(&approval_a)
+        .expect("binding A");
+    let binding_b = service
+        .staged_plugin_binding(&approval_b)
+        .expect("binding B");
+    assert_ne!(binding_a["graph_id"], binding_b["graph_id"]);
+
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_a}/approvals/{approval_a}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "approve A: {raw}");
+    let text_a = m3_finish_parked(&service, &provider_a, &run_a).await;
+    assert!(
+        text_a.contains("\"generation\":2") || text_a.contains("\"generation\": 2"),
+        "A must publish generation 2: {text_a}"
+    );
+
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_b}/approvals/{approval_b}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "approve B: {raw}");
+    let text_b = m3_finish_parked(&service, &provider_b, &run_b).await;
+    assert!(
+        text_b.contains("plugin_activation_conflict"),
+        "B must lose the generation race without chasing: {text_b}"
+    );
+
+    let (graph_id, generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(generation, 2);
+    assert_eq!(
+        graph_id,
+        binding_a["graph_id"].as_str().unwrap(),
+        "only the first approved candidate may publish"
+    );
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+    http.close().await;
+}
+#[tokio::test]
+async fn guardian_only_reviewer_cannot_approve_publication() {
+    let mut setup = m3_setup("m3-guardian");
+    setup.config.approvals.reviewer = Some("guardian".to_string());
+    let (http, service) = m3_gateway(&setup, true).await;
+    m3_baseline(&setup, &http).await;
+    let (base_graph, _) = m3_activation(&setup.config, &setup.db);
+    m3_write_workspace_package(&setup.workspace);
+    let session_id = m3_create_session(&http).await;
+    // A Guardian-sealed run has no manual approval path for plugin_stage,
+    // so staging itself refuses before any capture, retention or approval
+    // row exists: there is no stranded candidate and nothing can publish.
+    let provider = Arc::new(GatedProvider::new());
+    service.inject_provider_host(Arc::clone(&provider) as Arc<dyn AgentProviderHost>);
+    let run_id = m3_create_run(&http, &session_id, "stage under guardian").await;
+    provider
+        .wait_for_index(0, Duration::from_secs(60))
+        .expect("stage call");
+    provider.release(tool_call("stage-1", "plugin_stage", m3_stage_args(1)));
+    let after_stage = provider
+        .wait_for_index(1, Duration::from_secs(60))
+        .expect("post-stage call");
+    let after_text = after_stage.to_string();
+    assert!(
+        after_text.contains("plugin_human_review_required"),
+        "guardian staging must refuse before capture: {after_text}"
+    );
+    assert!(
+        !after_text.contains("plugin-approval:"),
+        "no approval may be created for a guardian-sealed run: {after_text}"
+    );
+    provider.release_final(stop_turn());
+    let events = wait_run_terminal(&service, &run_id).await;
+    assert!(
+        events.iter().any(|event| event["event"] == "run.completed"),
+        "guardian run must complete without publishing: {events:?}"
+    );
+    let (graph_id, generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(generation, 1);
+    assert_eq!(
+        graph_id, base_graph,
+        "pointer must stay on the baseline graph"
+    );
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 1);
+    http.close().await;
+}
+
+#[tokio::test]
+async fn same_session_wrong_run_cannot_consume_approval() {
+    let setup = m3_setup("m3-wrong-run");
+    let (http, service) = m3_gateway(&setup, true).await;
+    m3_baseline(&setup, &http).await;
+    let (base_graph, base_generation) = m3_activation(&setup.config, &setup.db);
+    m3_write_workspace_package(&setup.workspace);
+    let session_id = m3_create_session(&http).await;
+
+    let provider = Arc::new(GatedProvider::new());
+    let (run_id, approval_id) =
+        m3_parked_stage(&http, &service, &provider, &session_id, m3_stage_args(1)).await;
+    let binding = service
+        .staged_plugin_binding(&approval_id)
+        .expect("staged binding");
+    let graph_id = binding["graph_id"].as_str().unwrap().to_string();
+    let (row_before, retained_before) = {
+        let persistence = rustscript_agent::GatewayPersistence::open(&setup.config, &setup.db)
+            .expect("reopen persistence");
+        let control = rustscript_agent::plugins::PluginControlStore::new(&persistence);
+        (
+            persistence
+                .approval_get(&approval_id)
+                .expect("approval row before"),
+            control.retained(&graph_id).expect("retention before"),
+        )
+    };
+
+    // A second run in the same session presents the first run's approval.
+    // Session matches, run does not: refuse with zero writes, and do not
+    // release the rightful run's staged reference.
+    let wrong_provider = ScriptedProvider::new();
+    service.inject_provider_host(Arc::new(wrong_provider.clone()));
+    wrong_provider.push_ok(tool_call(
+        "act-wrong-run",
+        "plugin_activate",
+        json!({"approval_id": approval_id}),
+    ));
+    wrong_provider.push_ok(stop_turn());
+    let wrong_run = m3_create_run(&http, &session_id, "consume foreign run approval").await;
+    let wrong_events = wait_run_terminal(&service, &wrong_run).await;
+    assert!(
+        wrong_events
+            .iter()
+            .any(|event| event["event"] == "run.completed"),
+        "wrong-run attempt must complete as a refusal: {wrong_events:?}"
+    );
+    let (status, messages, raw) = http
+        .request(
+            "GET",
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{raw}");
+    let wrong_result = tool_result_text(&messages, "act-wrong-run");
+    assert!(
+        wrong_result.contains("plugin_approval_run_mismatch")
+            || raw.contains("plugin_approval_run_mismatch"),
+        "wrong run must be refused by run binding: {wrong_result} {raw}"
+    );
+    m3_assert_pointer_and_history(&setup, &base_graph, base_generation, 1);
+    assert!(
+        !m3_collects(&setup.config, &setup.db, &graph_id),
+        "the wrong run must not release the staged candidate reference"
+    );
+    let (row_after, retained_after) = {
+        let persistence = rustscript_agent::GatewayPersistence::open(&setup.config, &setup.db)
+            .expect("reopen persistence");
+        let control = rustscript_agent::plugins::PluginControlStore::new(&persistence);
+        (
+            persistence
+                .approval_get(&approval_id)
+                .expect("approval row after"),
+            control.retained(&graph_id).expect("retention after"),
+        )
+    };
+    assert_eq!(
+        row_after["rows"][0][7], "pending",
+        "the wrong run must not decide the approval row itself"
+    );
+    assert_eq!(
+        row_after, row_before,
+        "the wrong run must leave the approval row byte for byte unchanged"
+    );
+    assert_eq!(
+        retained_after, retained_before,
+        "the wrong run must leave the staged retention records unchanged"
+    );
+
+    // The owning run still publishes its exact approved candidate.
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "approve owning run: {raw}");
+    let text = m3_finish_parked(&service, &provider, &run_id).await;
+    assert!(
+        text.contains("\"generation\":2") || text.contains("\"generation\": 2"),
+        "owning run must publish generation 2: {text}"
+    );
+    let (pointer_graph, pointer_generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(pointer_generation, 2);
+    assert_eq!(pointer_graph, graph_id);
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+    http.close().await;
+}
+
+/// A stop accepted after human approval but before the publication gate is
+/// taken must refuse with zero activation writes: the settled-reason read
+/// inside the single gate hold is the linearization point shared by the
+/// cancellation decision, the activation transaction and the tool result.
+#[cfg(feature = "workspace-io-fault")]
+#[tokio::test]
+async fn stop_after_approval_before_activation_publishes_nothing() {
+    let setup = m3_setup("m3-gate-stop");
+    let (http, service) = m3_gateway(&setup, true).await;
+    m3_baseline(&setup, &http).await;
+    let (base_graph, base_generation) = m3_activation(&setup.config, &setup.db);
+    m3_write_workspace_package(&setup.workspace);
+    let session_id = m3_create_session(&http).await;
+
+    let provider = Arc::new(GatedProvider::new());
+    let (run_id, approval_id) =
+        m3_parked_stage(&http, &service, &provider, &session_id, m3_stage_args(1)).await;
+    let binding = service
+        .staged_plugin_binding(&approval_id)
+        .expect("staged binding");
+    let graph_id = binding["graph_id"].as_str().unwrap().to_string();
+
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let service_for_observer = Arc::clone(&service);
+    let run_for_observer = run_id.clone();
+    let fired_for_observer = Arc::clone(&fired);
+    service.inject_commit_prepublish_observer_for_test(Arc::new(move || {
+        if !fired_for_observer.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = service_for_observer.stop(&run_for_observer);
+        }
+    }));
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "approve before stop lands: {raw}");
+    m3_wait_settled_cancelled(&service, &run_id).await;
+    assert!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        "the pre-gate observer must fire before the gate is taken"
+    );
+    m3_assert_pointer_and_history(&setup, &base_graph, base_generation, 1);
+    assert!(
+        m3_collects(&setup.config, &setup.db, &graph_id),
+        "the gate-cancelled publication must release the staged reference"
+    );
+    let (status, messages, raw) = http
+        .request(
+            "GET",
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{raw}");
+    let messages_text = messages.to_string();
+    assert!(
+        !messages_text.contains("\"generation\":2") && !messages_text.contains("\"generation\": 2"),
+        "no successful publication result may be durable: {messages_text}"
+    );
+    http.close().await;
+}
+
+#[tokio::test]
+async fn history_graph_survives_collect_and_remains_rollback_target() {
+    let setup = m3_setup("m3-history-collect");
+    let (http, _service) = m3_gateway(&setup, false).await;
+    m3_baseline(&setup, &http).await;
+    let (graph_a, generation_a) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(generation_a, 1);
+
+    // Publish a replacement graph through the admin path (generation 2), so
+    // graph A survives only as this history row's previous graph.
+    let dir_b = setup.source.join("dev/wordcountb");
+    write_package(
+        &dir_b,
+        "org.example.tools.wordcountb",
+        "Count characters in another way",
+        wordcount_source(),
+        "[]",
+    );
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            "/v1/plugins/install",
+            json!({"package": "dev/wordcountb", "deployment_space": "owner-space"}),
+        )
+        .await;
+    assert_eq!(status, 200, "install B: {raw}");
+    let (status, resolved_b, raw) = http
+        .request(
+            "POST",
+            "/v1/plugin-graphs/resolve",
+            json!({
+                "roots": [
+                    {"id": EMBEDDING_PACKAGE, "version": "1.0.0"},
+                    {"id": "org.example.tools.wordcountb", "version": "1.0.0"}
+                ],
+                "tool_package": EMBEDDING_PACKAGE,
+                "extensions": ["org.example.tools.wordcountb"],
+                "deployment_space": "owner-space"
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "resolve B: {raw}");
+    let graph_b = resolved_b["graph_id"].as_str().unwrap().to_string();
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/plugin-graphs/{graph_b}/prepare"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "prepare B: {raw}");
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            "/v1/plugin-activations",
+            json!({
+                "graph_id": graph_b,
+                "deployment_space": "owner-space",
+                "expected_generation": generation_a
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "activate B: {raw}");
+    let (pointer_graph, pointer_generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(pointer_graph, graph_b);
+    assert_eq!(pointer_generation, 2);
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+
+    // Explicit collection must not delete the graph the history still names
+    // as its previous target, and its lock must stay loadable afterwards.
+    assert!(
+        !m3_collects(&setup.config, &setup.db, &graph_a),
+        "a history-referenced graph must survive explicit collection"
+    );
+    {
+        let persistence = rustscript_agent::GatewayPersistence::open(&setup.config, &setup.db)
+            .expect("reopen persistence");
+        let control = rustscript_agent::plugins::PluginControlStore::new(&persistence);
+        assert!(
+            control.load_lock(&graph_a).is_ok(),
+            "the historical graph lock must remain loadable after collection"
+        );
+    }
+
+    // Rollback to generation 1 must still work and advance past generation 2.
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/plugin-activations/owner-space.{generation_a}/rollback"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "rollback to history target: {raw}");
+    let (pointer_graph, pointer_generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(pointer_graph, graph_a, "rollback must restore graph A");
+    assert_eq!(pointer_generation, 3);
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 3);
+    http.close().await;
+}
+
+#[tokio::test]
+async fn pending_stage_approval_survives_restart_eviction_and_publishes() {
+    let setup = m3_setup("m3-restart-pending");
+    let (http, service) = m3_gateway(&setup, true).await;
+    m3_baseline(&setup, &http).await;
+    m3_write_workspace_package(&setup.workspace);
+    let session_id = m3_create_session(&http).await;
+
+    let provider = Arc::new(GatedProvider::new());
+    let (run_id, approval_id) =
+        m3_parked_stage(&http, &service, &provider, &session_id, m3_stage_args(1)).await;
+    let binding = service
+        .staged_plugin_binding(&approval_id)
+        .expect("staged binding");
+    let graph_id = binding["graph_id"].as_str().unwrap().to_string();
+
+    // Simulate the restart loss of the in-memory structures the approval
+    // paths used to depend on: the cached context and the preview map. The
+    // durable run row, persisted context and approval binding remain, and
+    // the live worker handle stays registered. This eviction is not a real
+    // process restart: load recovery terminates active runs as
+    // `gateway_restart` and does not restore a live handle, so a pending
+    // stage cannot continue in a brand-new process on the same run-id.
+    service.evict_cached_run_context(&run_id);
+    service.evict_pending_approval_previews_for_test(&run_id);
+
+    // Listing rebuilds the preview from the durable binding alone.
+    let (status, pending, raw) = http
+        .request("GET", &format!("/v1/runs/{run_id}/approvals"), json!({}))
+        .await;
+    assert_eq!(status, 200, "list after restart eviction: {raw}");
+    let approvals = pending["approvals"].as_array().expect("approvals array");
+    let rebuilt = approvals
+        .iter()
+        .find(|item| item["approval_id"] == approval_id)
+        .unwrap_or_else(|| panic!("rebuilt approval must be listed: {pending}"));
+    let preview = rebuilt["preview"].as_str().unwrap_or_default();
+    assert!(
+        preview.contains("plugin_stage")
+            && preview.contains(WORDCOUNT_ID)
+            && preview.contains("target generation 2"),
+        "rebuilt preview must describe the durable candidate: {preview}"
+    );
+
+    // Approval also succeeds without the in-memory preview, and the parked
+    // activation publishes exactly the staged candidate.
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "approve after restart eviction: {raw}");
+    let text = m3_finish_parked(&service, &provider, &run_id).await;
+    assert!(
+        text.contains("\"generation\":2") || text.contains("\"generation\": 2"),
+        "restart-surviving approval must publish generation 2: {text}"
+    );
+    let (pointer_graph, pointer_generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(pointer_generation, 2);
+    assert_eq!(pointer_graph, graph_id);
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+    http.close().await;
+}
+
+/// Direct no-handle case: with the live handle, the cached context and the
+/// in-memory preview all evicted, listing and approval must fall back to
+/// the durable run record and persisted context and rebuild the preview at
+/// publish strength. The parked worker publishes the approved candidate,
+/// but its next provider turn cannot refresh without a registered live
+/// handle (`plugin_graph_pin_required`): mid-flight handle loss is restored
+/// by a respawned worker re-registering the handle, not by the approval
+/// paths, so the run settles failed after publication instead of making a
+/// further provider call.
+#[tokio::test]
+async fn pending_stage_lists_and_resolves_without_live_handle() {
+    let setup = m3_setup("m3-no-handle");
+    let (http, service) = m3_gateway(&setup, true).await;
+    m3_baseline(&setup, &http).await;
+    m3_write_workspace_package(&setup.workspace);
+    let session_id = m3_create_session(&http).await;
+
+    let provider = Arc::new(GatedProvider::new());
+    let (run_id, approval_id) =
+        m3_parked_stage(&http, &service, &provider, &session_id, m3_stage_args(1)).await;
+    let binding = service
+        .staged_plugin_binding(&approval_id)
+        .expect("staged binding");
+    let graph_id = binding["graph_id"].as_str().unwrap().to_string();
+
+    service.evict_run_handle(&run_id);
+    service.evict_cached_run_context(&run_id);
+    service.evict_pending_approval_previews_for_test(&run_id);
+    assert!(
+        service.handle(&run_id).is_none(),
+        "the live handle must be gone for the durable branch"
+    );
+
+    let approvals = service
+        .pending_approvals(&run_id, Some(&session_id))
+        .expect("durable listing without a live handle");
+    let rebuilt = approvals
+        .iter()
+        .find(|item| item["approval_id"] == approval_id)
+        .unwrap_or_else(|| panic!("approval must be listed without a handle: {approvals:?}"));
+    let preview = rebuilt["preview"].as_str().unwrap_or_default();
+    assert!(
+        preview.contains("plugin_stage")
+            && preview.contains(WORDCOUNT_ID)
+            && preview.contains("target generation 2"),
+        "rebuilt preview must describe the durable candidate: {preview}"
+    );
+
+    service
+        .resolve_pending_approval(
+            &run_id,
+            &approval_id,
+            "approved",
+            "http-bearer",
+            Some(&session_id),
+        )
+        .expect("durable resolve without a live handle");
+    let persistence = rustscript_agent::GatewayPersistence::open(&setup.config, &setup.db)
+        .expect("reopen persistence");
+    let row = persistence
+        .approval_get(&approval_id)
+        .expect("approval row after durable resolve");
+    assert_eq!(
+        row["rows"][0][7], "approved",
+        "the durable resolve must decide the row exactly once"
+    );
+
+    // The parked worker publishes the durable-branch approval even though
+    // no further provider turn can refresh without the live handle.
+    let publish_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let (pointer_graph, pointer_generation) = m3_activation(&setup.config, &setup.db);
+        if pointer_generation == 2 {
+            assert_eq!(pointer_graph, graph_id);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < publish_deadline,
+            "handle-less approval must publish generation 2"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let events = wait_run_terminal(&service, &run_id).await;
+    assert!(
+        events.iter().any(|event| event["event"] == "run.failed"),
+        "without a live handle the next turn refresh must fail the run: {events:?}"
+    );
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+    http.close().await;
+}
+
+/// Test fixture SQL on the test-owned database through the same SQLite host
+/// used by storage.rss. Only used to tamper a staged binding in place.
+#[cfg(feature = "workspace-io-fault")]
+fn m3_fixture_sql(root: &Path, sql: &str) {
+    use rustscript_agent::runtime::{AgentConfig, AgentRunner};
+    let source = format!(
+        r#"
+use sqlite;
+pub fn run(input: int) -> bool {{
+    let opts: SqliteOpenOptions = {{ path: Some("gateway.sqlite"), mode: Some("read_write") }};
+    let db = sqlite::open(opts);
+    sqlite::execute(&db, {}, []);
+    sqlite::close(db);
+    true
+}}
+"#,
+        serde_json::to_string(sql).expect("quote fixture SQL")
+    );
+    let runner = AgentRunner::from_source(&source, AgentConfig::default().with_sqlite_root(root))
+        .expect("fixture SQL compiles");
+    runner
+        .run_with_context(rustscript_vm::Value::Int(0))
+        .expect("fixture SQL succeeds");
+}
+
+#[cfg(feature = "workspace-io-fault")]
+fn m3_set_binding_json(root: &Path, approval_id: &str, binding_json: &str) {
+    let escaped = binding_json.replace('\'', "''");
+    m3_fixture_sql(
+        root,
+        &format!("UPDATE approvals SET arguments_json = '{escaped}' WHERE id = '{approval_id}'"),
+    );
+}
+
+/// After the in-memory preview is evicted, a rebuilt preview must refuse a
+/// binding with a required field missing, a tampered schema diff, and
+/// workspace bytes that no longer match the installed artifact. The
+/// refusal happens before any approval decision is written; restoring the
+/// exact binding and bytes makes the same approval publishable again.
+#[cfg(feature = "workspace-io-fault")]
+#[tokio::test]
+async fn rebuilt_preview_refuses_tampered_binding_and_workspace_bytes() {
+    let setup = m3_setup("m3-preview-tamper");
+    let (http, service) = m3_gateway(&setup, true).await;
+    m3_baseline(&setup, &http).await;
+    m3_write_workspace_package(&setup.workspace);
+    let session_id = m3_create_session(&http).await;
+
+    let provider = Arc::new(GatedProvider::new());
+    let (run_id, approval_id) =
+        m3_parked_stage(&http, &service, &provider, &session_id, m3_stage_args(1)).await;
+    let binding = service
+        .staged_plugin_binding(&approval_id)
+        .expect("staged binding");
+    let graph_id = binding["graph_id"].as_str().unwrap().to_string();
+    let original_json = {
+        let persistence = rustscript_agent::GatewayPersistence::open(&setup.config, &setup.db)
+            .expect("reopen persistence");
+        let row = persistence
+            .approval_get(&approval_id)
+            .expect("approval row");
+        row["rows"][0][5]
+            .as_str()
+            .expect("binding text")
+            .to_string()
+    };
+
+    service.evict_pending_approval_previews_for_test(&run_id);
+    let listed = service
+        .pending_approvals(&run_id, Some(&session_id))
+        .expect("untampered rebuilt listing");
+    assert!(
+        listed.iter().any(|item| item["approval_id"] == approval_id),
+        "untampered approval must be listed: {listed:?}"
+    );
+
+    let assert_refused = |label: &str| {
+        let listed = service.pending_approvals(&run_id, Some(&session_id));
+        assert_eq!(
+            listed.err(),
+            Some("approval_preview_unavailable"),
+            "{label}: listing must refuse the rebuilt preview"
+        );
+        let resolved = service.resolve_pending_approval(
+            &run_id,
+            &approval_id,
+            "approved",
+            "http-bearer",
+            Some(&session_id),
+        );
+        assert_eq!(
+            resolved.err(),
+            Some("approval_preview_unavailable"),
+            "{label}: approval must refuse before any decision write"
+        );
+        let persistence = rustscript_agent::GatewayPersistence::open(&setup.config, &setup.db)
+            .expect("reopen persistence");
+        let row = persistence
+            .approval_get(&approval_id)
+            .expect("approval row after refusal");
+        assert_eq!(
+            row["rows"][0][7], "pending",
+            "{label}: a refused preview must leave the row pending"
+        );
+    };
+
+    // Required field missing: no inferred target generation.
+    let mut missing = binding.clone();
+    missing
+        .as_object_mut()
+        .expect("binding object")
+        .remove("target_generation");
+    m3_set_binding_json(
+        &setup.root,
+        &approval_id,
+        &serde_json::to_string(&missing).expect("missing-field binding"),
+    );
+    assert_refused("missing target_generation");
+    m3_set_binding_json(&setup.root, &approval_id, &original_json);
+
+    // Tampered schema diff: recomputation disagrees with the binding.
+    let mut diff_tampered = binding.clone();
+    diff_tampered["schema_diff"]["added_tools"] = json!(["bogus_tool"]);
+    m3_set_binding_json(
+        &setup.root,
+        &approval_id,
+        &serde_json::to_string(&diff_tampered).expect("diff-tampered binding"),
+    );
+    assert_refused("tampered schema_diff");
+    m3_set_binding_json(&setup.root, &approval_id, &original_json);
+
+    // Workspace bytes no longer match the installed artifact.
+    std::fs::write(
+        setup.workspace.join("wordcount_pkg/run.rss"),
+        marked_length_source(),
+    )
+    .unwrap();
+    assert_refused("tampered workspace bytes");
+    std::fs::write(
+        setup.workspace.join("wordcount_pkg/run.rss"),
+        wordcount_source(),
+    )
+    .unwrap();
+
+    // Restored exactly: the rebuilt preview lists and publishes again.
+    let listed = service
+        .pending_approvals(&run_id, Some(&session_id))
+        .expect("restored rebuilt listing");
+    assert!(
+        listed.iter().any(|item| item["approval_id"] == approval_id),
+        "restored approval must be listed again: {listed:?}"
+    );
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "approve restored candidate: {raw}");
+    let text = m3_finish_parked(&service, &provider, &run_id).await;
+    assert!(
+        text.contains("\"generation\":2") || text.contains("\"generation\": 2"),
+        "restored candidate must publish generation 2: {text}"
+    );
+    let (pointer_graph, pointer_generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(pointer_generation, 2);
+    assert_eq!(pointer_graph, graph_id);
+    http.close().await;
+}

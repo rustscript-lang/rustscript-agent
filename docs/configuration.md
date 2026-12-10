@@ -127,7 +127,7 @@ limits are described with the native field below.
 
 ### Host plugin control (primary-only)
 
-The gateway reads these four primary-only variables directly; they have no
+The gateway reads these primary-only variables directly; they have no
 `PD_EDGE_AGENT_*` aliases. They configure the host plugin-control binding,
 not ordinary run-token authority.
 
@@ -148,6 +148,15 @@ not ordinary run-token authority.
   as `InstallAuthorization::unsigned_dev_space`. Default: unset (`None`).
   This is a development-space path, not a boolean flag; setting it does not
   bypass the install, trust, or effect-policy checks.
+- `RUSTSCRIPT_AGENT_PLUGIN_EVOLUTION`: optional host opt-in (`1` enables).
+  Default: unset, so neither `plugin_stage` nor `plugin_activate` is
+  registered. When set to `1` after the plugin-control binding above, the
+  bundled coding gateway installs both control tools; staged candidates
+  still publish only through the exact human approval and the shared
+  activation transaction. A service manager that inherits this variable
+  from its environment exposes the plugin control plane to every run it
+  serves, so production deployments must manage it explicitly rather than
+  inheriting it ambiently.
 
 ### Gateway variables and deprecated aliases
 

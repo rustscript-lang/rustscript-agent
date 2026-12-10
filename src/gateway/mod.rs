@@ -519,6 +519,13 @@ impl AgentGatewayState {
         Ok(self)
     }
 
+    /// Host startup opt-in for the agent plugin evolution tools. Default
+    /// off: neither descriptor is registered until this is called.
+    pub fn with_plugin_evolution(self) -> Result<Self, String> {
+        self.service.install_plugin_evolution()?;
+        Ok(self)
+    }
+
     /// The bounded metrics registry shared by the service, delivery, storage
     /// worker, and API handlers.
     pub fn metrics(&self) -> Arc<Metrics> {

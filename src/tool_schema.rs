@@ -57,22 +57,63 @@ pub(crate) fn acp_delegation_descriptor() -> ToolDescriptor {
     )
 }
 
+/// Host-provided plugin evolution control tools. Off by default: neither
+/// descriptor is registered until the trusted host installs the capability,
+/// so a disabled deployment neither advertises nor resolves them.
+pub(crate) fn plugin_stage_descriptor() -> ToolDescriptor {
+    ToolDescriptor::new(
+        crate::service::plugin_evolution::PLUGIN_STAGE_TOOL,
+        "Stage a workspace plugin package for human approval. Captures a frozen candidate and creates a pending human approval; nothing is published.",
+        Toolset::PLUGIN_EVOLUTION,
+        "execute",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["package_id", "version"],
+            "properties": {
+                "package_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "version": { "type": "string", "minLength": 1, "maxLength": 32 }
+            }
+        }),
+    )
+}
+
+pub(crate) fn plugin_activate_descriptor() -> ToolDescriptor {
+    ToolDescriptor::new(
+        crate::service::plugin_evolution::PLUGIN_ACTIVATE_TOOL,
+        "Publish a staged plugin candidate after its exact human approval. Waits for the approval decision and publishes only the approved candidate.",
+        Toolset::PLUGIN_EVOLUTION,
+        "execute",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["approval_id"],
+            "properties": {
+                "approval_id": { "type": "string", "minLength": 1, "maxLength": 512 }
+            }
+        }),
+    )
+}
+
 /// The only toolsets enabled by the RSS registry policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Toolset {
     Coding,
     Process,
+    PluginEvolution,
 }
 
 impl Toolset {
     pub const CODING: &'static str = "coding";
     pub const PROCESS: &'static str = "process";
+    pub const PLUGIN_EVOLUTION: &'static str = "plugin_evolution";
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Coding => Self::CODING,
             Self::Process => Self::PROCESS,
+            Self::PluginEvolution => Self::PLUGIN_EVOLUTION,
         }
     }
 }
@@ -90,6 +131,7 @@ impl TryFrom<&str> for Toolset {
         match value {
             Self::CODING => Ok(Self::Coding),
             Self::PROCESS => Ok(Self::Process),
+            Self::PLUGIN_EVOLUTION => Ok(Self::PluginEvolution),
             _ => Err(UnsupportedToolset {
                 value: bounded_policy_value(value),
             }),

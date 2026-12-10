@@ -139,6 +139,14 @@ struct PluginActivateInput {
     package_count: int,
     now_ms: int,
     failpoint: string,
+    receipt_key: Option<string>,
+    receipt_fingerprint: Option<string>,
+    receipt_approval_id: Option<string>,
+    receipt_json: Option<string>,
+}
+
+struct PluginPublishReceiptGetInput {
+    receipt_key: string,
 }
 
 struct PluginRetainInput {
@@ -213,7 +221,9 @@ pub fn storage_plugin_ref_list(db_id: resource<sqlite.connection>, payload_json:
 pub fn storage_plugin_activate(db_id: resource<sqlite.connection>, payload_json: string) -> map {
     let input: PluginActivateInput = json::decode::<PluginActivateInput>(payload_json);
     let next_generation: int = input.expected_generation.copy() + 1;
-    let statements: array<SqliteStatement> = [
+    let receipt_key: string = match input.receipt_key.copy() { Some(value) => value, None => "" };
+    let has_receipt: bool = receipt_key.copy() != "";
+    let mut statements: array<SqliteStatement> = [
         {
             sql: "INSERT INTO plugin_activation_history (graph_id, generation, previous_graph_id, activated_at_ms) SELECT ?, ?, COALESCE((SELECT graph_id FROM plugin_activation), ''), ? WHERE EXISTS (SELECT 1 FROM plugin_graph_locks WHERE graph_id = ?) AND (SELECT COUNT(*) FROM plugin_package_refs WHERE graph_id = ?) = ? AND (SELECT COUNT(*) FROM json_each(?) AS provided WHERE EXISTS (SELECT 1 FROM plugin_package_refs AS stored WHERE stored.graph_id = ? AND stored.package_id = json_extract(provided.value, '$.package_id') AND stored.version = json_extract(provided.value, '$.version') AND stored.kind = json_extract(provided.value, '$.kind') AND stored.artifact_id = json_extract(provided.value, '$.artifact_id'))) = ? AND (((SELECT COUNT(*) FROM plugin_activation) = 0 AND ? = 0) OR (SELECT generation FROM plugin_activation) = ?)",
             params: Some([sql_text(input.graph_id.copy()), sql_int(next_generation.copy()), sql_int(input.now_ms.copy()), sql_text(input.graph_id.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(input.packages_json.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_int(input.expected_generation.copy()), sql_int(input.expected_generation.copy())]),
@@ -225,34 +235,49 @@ pub fn storage_plugin_activate(db_id: resource<sqlite.connection>, payload_json:
             params: Some([sql_text(input.graph_id.copy()), sql_int(next_generation.copy()), sql_int(input.now_ms.copy())]),
             query: Some(false),
             limits: Some(plugin_limits()),
-        },
-        {
-            sql: "INSERT INTO plugin_control_guard (id) SELECT 2 WHERE ? = 'after_partial_write'",
-            params: Some([sql_text(input.failpoint.copy())]),
-            query: Some(false),
-            limits: Some(plugin_limits()),
-        },
-        {
-            sql: "SELECT CASE WHEN EXISTS (SELECT 1 FROM plugin_graph_locks WHERE graph_id = ?) THEN 1 ELSE 0 END, COALESCE((SELECT generation FROM plugin_activation), -1), CASE WHEN (SELECT COUNT(*) FROM plugin_package_refs WHERE graph_id = ?) = ? AND (SELECT COUNT(*) FROM json_each(?) AS provided WHERE EXISTS (SELECT 1 FROM plugin_package_refs AS stored WHERE stored.graph_id = ? AND stored.package_id = json_extract(provided.value, '$.package_id') AND stored.version = json_extract(provided.value, '$.version') AND stored.kind = json_extract(provided.value, '$.kind') AND stored.artifact_id = json_extract(provided.value, '$.artifact_id'))) = ? THEN 1 ELSE 0 END",
-            params: Some([sql_text(input.graph_id.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(input.packages_json.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy())]),
-            query: Some(true),
-            limits: Some(plugin_limits()),
         }
     ];
+    if has_receipt {
+        let receipt_fingerprint: string = match input.receipt_fingerprint.copy() { Some(value) => value, None => "" };
+        let receipt_approval_id: string = match input.receipt_approval_id.copy() { Some(value) => value, None => "" };
+        let receipt_json: string = match input.receipt_json.copy() { Some(value) => value, None => "{}" };
+        statements[statements.length] = {
+            sql: "INSERT INTO idempotency_records (scope, key, request_hash, resource_type, resource_id, state, response_json, created_at_ms, expires_at_ms, completed_at_ms) SELECT 'plugin.evolution.publish', ?, ?, 'plugin_activation', ?, 'completed', ?, ?, 0, ? WHERE (SELECT changes()) = 1",
+            params: Some([sql_text(receipt_key.copy()), sql_text(receipt_fingerprint.copy()), sql_text(receipt_approval_id.copy()), sql_text(receipt_json.copy()), sql_int(input.now_ms.copy()), sql_int(input.now_ms.copy())]),
+            query: Some(false),
+            limits: Some(plugin_limits()),
+        };
+    }
+    statements[statements.length] = {
+        sql: "INSERT INTO plugin_control_guard (id) SELECT 2 WHERE ? = 'after_partial_write'",
+        params: Some([sql_text(input.failpoint.copy())]),
+        query: Some(false),
+        limits: Some(plugin_limits()),
+    };
+    statements[statements.length] = {
+        sql: "SELECT CASE WHEN EXISTS (SELECT 1 FROM plugin_graph_locks WHERE graph_id = ?) THEN 1 ELSE 0 END, COALESCE((SELECT generation FROM plugin_activation), -1), CASE WHEN (SELECT COUNT(*) FROM plugin_package_refs WHERE graph_id = ?) = ? AND (SELECT COUNT(*) FROM json_each(?) AS provided WHERE EXISTS (SELECT 1 FROM plugin_package_refs AS stored WHERE stored.graph_id = ? AND stored.package_id = json_extract(provided.value, '$.package_id') AND stored.version = json_extract(provided.value, '$.version') AND stored.kind = json_extract(provided.value, '$.kind') AND stored.artifact_id = json_extract(provided.value, '$.artifact_id'))) = ? THEN 1 ELSE 0 END",
+        params: Some([sql_text(input.graph_id.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(input.packages_json.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy())]),
+        query: Some(true),
+        limits: Some(plugin_limits()),
+    };
     let transaction_result: array<SqliteTransactionResult> = sqlite::transaction(&db_id, statements);
     let mut result: map = plugin_control_error("plugin_control_unavailable", "plugin control storage is unavailable");
-    if transaction_result.length >= 4 {
-        let history_rows: int = plugin_tx_rows(transaction_result[0]);
-        let pointer_rows: int = plugin_tx_rows(transaction_result[1]);
-        if history_rows == 1 && pointer_rows == 1 {
+    let classify_index: int = if has_receipt => { 4 } else => { 3 };
+    if transaction_result.length > classify_index {
+        let history_rows: int = plugin_tx_rows(transaction_result[0].copy());
+        let pointer_rows: int = plugin_tx_rows(transaction_result[1].copy());
+        let receipt_rows: int = if has_receipt => { plugin_tx_rows(transaction_result[2].copy()) } else => { 1 };
+        if history_rows == 1 && pointer_rows == 1 && receipt_rows == 1 {
             let stored: map = {
                 graph_id: input.graph_id.copy(),
                 generation: next_generation.copy(),
                 updated_at_ms: input.now_ms.copy()
             };
             result = ok_value(stored);
+        } else if history_rows == 1 && pointer_rows == 1 {
+            result = plugin_control_error("plugin_control_unavailable", "plugin publish receipt was not written");
         } else if history_rows == 0 && pointer_rows == 0 {
-            let classification: SqliteTransactionResult = transaction_result[3].copy();
+            let classification: SqliteTransactionResult = transaction_result[classify_index].copy();
             let graph_present: int = plugin_query_int(classification.copy(), 0);
             let refs_ok: int = plugin_query_int(classification, 2);
             if graph_present == 0 {
@@ -265,6 +290,12 @@ pub fn storage_plugin_activate(db_id: resource<sqlite.connection>, payload_json:
         }
     }
     result
+}
+
+pub fn storage_plugin_publish_receipt_get(db_id: resource<sqlite.connection>, payload_json: string) -> map {
+    let input: PluginPublishReceiptGetInput = json::decode::<PluginPublishReceiptGetInput>(payload_json);
+    let params: array<SqliteValue> = [sql_text(input.receipt_key.copy())];
+    ok_query(sqlite::query(&db_id, "SELECT request_hash, resource_id, response_json, state FROM idempotency_records WHERE scope = 'plugin.evolution.publish' AND key = ? LIMIT 1", params, plugin_limits()))
 }
 
 pub fn storage_plugin_activation_get(db_id: resource<sqlite.connection>) -> map {
@@ -306,7 +337,7 @@ pub fn storage_plugin_retain(db_id: resource<sqlite.connection>, payload_json: s
     let transaction_result: array<SqliteTransactionResult> = sqlite::transaction(&db_id, statements);
     let mut result: map = plugin_control_error("plugin_control_unavailable", "plugin control storage is unavailable");
     if transaction_result.length >= 3 {
-        let inserted: int = plugin_tx_rows(transaction_result[0]);
+        let inserted: int = plugin_tx_rows(transaction_result[0].copy());
         let classification: SqliteTransactionResult = transaction_result[2].copy();
         let graph_present: int = plugin_query_int(classification.copy(), 0);
         let live_ref: string = plugin_query_text(classification, 1);
@@ -362,7 +393,7 @@ pub fn storage_plugin_release(db_id: resource<sqlite.connection>, payload_json: 
     let transaction_result: array<SqliteTransactionResult> = sqlite::transaction(&db_id, statements);
     let mut result: map = plugin_control_error("plugin_control_unavailable", "plugin control storage is unavailable");
     if transaction_result.length >= 3 {
-        let deleted: int = plugin_tx_rows(transaction_result[0]);
+        let deleted: int = plugin_tx_rows(transaction_result[0].copy());
         let live_ref: string = plugin_query_text(transaction_result[2], 0);
         if deleted == 1 && live_ref.copy() == "" {
             result = ok_value({ graph_id: input.graph_id.copy(), ref_id: input.ref_id.copy(), deleted: deleted.copy() });
@@ -460,16 +491,16 @@ pub fn storage_plugin_graph_revocation_get(db_id: resource<sqlite.connection>, p
 
 pub fn storage_plugin_collect(db_id: resource<sqlite.connection>, payload_json: string) -> map {
     let input: PluginFailpointInput = json::decode::<PluginFailpointInput>(payload_json);
-    let before: SqliteQueryResult = sqlite::query(&db_id, "SELECT graph_id FROM plugin_graph_locks WHERE graph_id NOT IN (SELECT graph_id FROM plugin_activation) AND graph_id NOT IN (SELECT graph_id FROM plugin_graph_refs) ORDER BY graph_id", [], plugin_limits());
+    let before: SqliteQueryResult = sqlite::query(&db_id, "SELECT graph_id FROM plugin_graph_locks WHERE graph_id NOT IN (SELECT graph_id FROM plugin_activation) AND graph_id NOT IN (SELECT graph_id FROM plugin_graph_refs) AND graph_id NOT IN (SELECT graph_id FROM plugin_activation_history) AND graph_id NOT IN (SELECT previous_graph_id FROM plugin_activation_history) ORDER BY graph_id", [], plugin_limits());
     let statements: array<SqliteStatement> = [
         {
-            sql: "DELETE FROM plugin_package_refs WHERE graph_id IN (SELECT graph_id FROM plugin_graph_locks WHERE graph_id NOT IN (SELECT graph_id FROM plugin_activation) AND graph_id NOT IN (SELECT graph_id FROM plugin_graph_refs))",
+            sql: "DELETE FROM plugin_package_refs WHERE graph_id IN (SELECT graph_id FROM plugin_graph_locks WHERE graph_id NOT IN (SELECT graph_id FROM plugin_activation) AND graph_id NOT IN (SELECT graph_id FROM plugin_graph_refs) AND graph_id NOT IN (SELECT graph_id FROM plugin_activation_history) AND graph_id NOT IN (SELECT previous_graph_id FROM plugin_activation_history))",
             params: no_params(),
             query: Some(false),
             limits: Some(plugin_limits()),
         },
         {
-            sql: "DELETE FROM plugin_graph_locks WHERE graph_id NOT IN (SELECT graph_id FROM plugin_activation) AND graph_id NOT IN (SELECT graph_id FROM plugin_graph_refs)",
+            sql: "DELETE FROM plugin_graph_locks WHERE graph_id NOT IN (SELECT graph_id FROM plugin_activation) AND graph_id NOT IN (SELECT graph_id FROM plugin_graph_refs) AND graph_id NOT IN (SELECT graph_id FROM plugin_activation_history) AND graph_id NOT IN (SELECT previous_graph_id FROM plugin_activation_history)",
             params: no_params(),
             query: Some(false),
             limits: Some(plugin_limits()),

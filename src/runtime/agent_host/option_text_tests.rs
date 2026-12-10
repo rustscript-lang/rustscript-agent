@@ -157,6 +157,7 @@ fn probe_vm(provider: Arc<dyn AgentProviderHost>) -> Vm {
         allow_stateless_pin: false,
         expected_call: None,
         plugin_state_call: None,
+        plugin_evolution_tool: None,
         provider_arguments: Default::default(),
     });
     assert!(matches!(
@@ -535,6 +536,7 @@ fn main_loop_vm(provider: Arc<dyn AgentProviderHost>) -> Vm {
         allow_stateless_pin: true,
         expected_call: None,
         plugin_state_call: None,
+        plugin_evolution_tool: None,
         provider_arguments: Default::default(),
     });
     assert!(matches!(

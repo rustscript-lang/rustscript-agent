@@ -650,7 +650,7 @@ fn storage_dispatch(db_id: resource<sqlite.connection>, command: StorageCommand)
     } else if command.op == "approval.handoff" {
         result = storage_unwrap(request_id, op, approvals::storage_approval_handoff(db_id, command.payload_json));
     } else if command.op == "approval.expire" {
-        result = storage_execute_ok(request_id, op, approvals::storage_approval_expire(db_id, command.payload_json));
+        result = storage_unwrap(request_id, op, approvals::storage_approval_expire(db_id, command.payload_json));
     } else if command.op == "compaction.start" {
         result = storage_unwrap(request_id, op, compactions::storage_compaction_start(db_id, command.payload_json, command.max_rows, command.max_bytes));
     } else if command.op == "compaction.get" {
@@ -753,6 +753,8 @@ fn storage_dispatch(db_id: resource<sqlite.connection>, command: StorageCommand)
         result = storage_unwrap(request_id, op, plugins::storage_plugin_ref_list(db_id, command.payload_json));
     } else if command.op == "plugin.activate" {
         result = storage_unwrap(request_id, op, plugins::storage_plugin_activate(db_id, command.payload_json));
+    } else if command.op == "plugin.publish_receipt_get" {
+        result = storage_unwrap(request_id, op, plugins::storage_plugin_publish_receipt_get(db_id, command.payload_json));
     } else if command.op == "plugin.activation_get" {
         result = storage_unwrap(request_id, op, plugins::storage_plugin_activation_get(db_id));
     } else if command.op == "plugin.activation_history" {

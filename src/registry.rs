@@ -179,7 +179,7 @@ const MAX_DIAGNOSTIC_BYTES: usize = 512;
 const MAX_ERROR_FIELD_BYTES: usize = 128;
 const MAX_POINTER_BYTES: usize = 256;
 const MAX_RISK_CLASS_BYTES: usize = 7;
-const MAX_TOOLSET_BYTES: usize = 7;
+const MAX_TOOLSET_BYTES: usize = 32;
 
 /// Admitted public descriptor after structural bounds checks.
 #[derive(Clone, Debug, PartialEq)]

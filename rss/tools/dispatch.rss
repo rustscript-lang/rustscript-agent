@@ -510,7 +510,8 @@ pub fn approval_failure(input: map, code: string, message: string) -> map {
         || code == "guardian_malformed_assessment"
         || code == "guardian_provider_failed"
         || code == "approval_preview_unavailable"
-        || code == "approval_terminal_uninformed";
+        || code == "approval_terminal_uninformed"
+        || code == "plugin_evolution_unavailable";
     failure.terminal = !recoverable;
     failure
 }
