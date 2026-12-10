@@ -1,11 +1,15 @@
 //! Host-provided plugin evolution control tools (`plugin_stage`,
-//! `plugin_activate`). Off by default: the descriptors are registered only
+//! `plugin_activate`, `plugin_status`, `plugin_disable`,
+//! `plugin_rollback`). Off by default: the descriptors are registered only
 //! when the trusted host installs this capability, mirroring ACP delegation.
 //! The model may only ask for a staged candidate and reference its durable
 //! approval; deployment, generation, artifact, graph and workspace bindings
 //! are all computed and re-verified server-side. Publication reuses the
 //! admin activation transaction (`plugin.activate`) extended with a durable
-//! receipt row keyed by the canonical request key.
+//! receipt row keyed by the canonical request key. Disable and rollback
+//! stage their candidate internally and then publish it in the same call
+//! through the same approval wait, commit-gate linearization, transaction
+//! and receipt path as `plugin_activate`.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -24,9 +28,13 @@ use crate::tool_result::ToolResult;
 
 pub const PLUGIN_STAGE_TOOL: &str = "plugin_stage";
 pub const PLUGIN_ACTIVATE_TOOL: &str = "plugin_activate";
+pub const PLUGIN_STATUS_TOOL: &str = "plugin_status";
+pub const PLUGIN_DISABLE_TOOL: &str = "plugin_disable";
+pub const PLUGIN_ROLLBACK_TOOL: &str = "plugin_rollback";
 
 pub const DEFAULT_STAGE_TTL_MS: u64 = 15 * 60 * 1000;
 const MAX_PENDING_PER_RUN: usize = 4;
+const STATUS_HISTORY_LIMIT: u64 = 16;
 const MAX_PREVIEW_BYTES: usize = 2048;
 const MAX_SCAN_ENTRIES: usize = 1024;
 const MAX_PACKAGE_FILES: usize = 32;
@@ -46,11 +54,24 @@ pub(crate) struct EvolutionFacts {
 /// the caller owns releasing the staged reference on every exit.
 struct ParsedPluginApproval {
     approval_id: String,
+    /// Approval tool name, equal to the binding `kind` (`plugin_stage`,
+    /// `plugin_disable` or `plugin_rollback`).
+    kind: String,
     graph_id: String,
     artifact_id: String,
     package_id: String,
     version: String,
     tool_name: String,
+    /// Removed extension tool name for a disable binding; empty otherwise.
+    disabled_tool_name: String,
+    /// Target graph the candidate was derived from (current graph for a
+    /// disable, the historical graph itself for a rollback).
+    source_graph_id: String,
+    /// Canonical historical activation id for a rollback binding.
+    rollback_from_activation_id: String,
+    /// Historical generation a rollback binding targets; 0 is the
+    /// built-in baseline. Unused for stage and disable bindings.
+    rollback_from_generation: u64,
     expected_generation: u64,
     binding_expires: u64,
     deployment_space: String,
@@ -299,6 +320,129 @@ fn preview_diff_names(document: &Value, key: &str) -> Option<Vec<String>> {
     items.iter().map(|item| preview_plain(item, 512)).collect()
 }
 
+/// Extensions bound in one lock; non-extension selections have none.
+fn extensions_of(lock: &crate::plugins::GraphLock) -> Vec<crate::plugins::LockedExtension> {
+    match &lock.harness_selection {
+        HarnessSelection::ToolExtensions { extensions, .. } => extensions.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Schema diff between two extension sets, by tool name. `removed` is
+/// sorted and deduplicated; `added` and `changed` follow candidate order.
+fn extension_diff(
+    previous: &[crate::plugins::LockedExtension],
+    candidate: &[crate::plugins::LockedExtension],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut added_tools = Vec::new();
+    let mut changed_tools = Vec::new();
+    for extension in candidate {
+        match previous.iter().find(|item| item.name == extension.name) {
+            None => added_tools.push(extension.name.clone()),
+            Some(item) => {
+                let candidate_parameters =
+                    serde_json::to_string(&extension.parameters.value()).unwrap_or_default();
+                let previous_parameters =
+                    serde_json::to_string(&item.parameters.value()).unwrap_or_default();
+                if item.description != extension.description
+                    || previous_parameters != candidate_parameters
+                {
+                    changed_tools.push(extension.name.clone());
+                }
+            }
+        }
+    }
+    let mut removed_tools: Vec<String> = previous
+        .iter()
+        .map(|item| item.name.clone())
+        .filter(|name| !candidate.iter().any(|item| &item.name == name))
+        .collect();
+    removed_tools.sort();
+    removed_tools.dedup();
+    (added_tools, removed_tools, changed_tools)
+}
+
+fn sorted_refs(
+    refs: &[crate::plugins::PackageArtifactRef],
+) -> Vec<crate::plugins::PackageArtifactRef> {
+    let mut sorted = refs.to_vec();
+    sorted.sort_by(|left, right| {
+        left.package_id
+            .cmp(&right.package_id)
+            .then_with(|| left.version.cmp(&right.version))
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.artifact_id.cmp(&right.artifact_id))
+    });
+    sorted
+}
+
+fn extension_tools_json(lock: &crate::plugins::GraphLock) -> Vec<Value> {
+    extensions_of(lock)
+        .iter()
+        .map(|extension| {
+            let version = lock
+                .packages
+                .iter()
+                .find(|package| package.id == extension.package_id)
+                .map(|package| package.version.clone())
+                .unwrap_or_default();
+            json!({
+                "name": extension.name,
+                "package_id": extension.package_id,
+                "version": version,
+                "artifact_id": extension.artifact_id,
+                "description": extension.description,
+            })
+        })
+        .collect()
+}
+
+fn refs_json(refs: &[crate::plugins::PackageArtifactRef]) -> Vec<Value> {
+    refs.iter()
+        .map(|item| {
+            json!({
+                "package_id": item.package_id,
+                "version": item.version,
+                "kind": item.kind,
+                "artifact_id": item.artifact_id,
+            })
+        })
+        .collect()
+}
+
+/// One exact preview text shared by staging and by rebuilt-preview
+/// reconstruction, so both paths present byte-identical previews.
+#[allow(clippy::too_many_arguments)]
+fn plugin_preview_text(
+    kind: &str,
+    package_id: &str,
+    version: &str,
+    tool_name: &str,
+    artifact_id: &str,
+    graph_id: &str,
+    added_tools: &[String],
+    removed_tools: &[String],
+    changed_tools: &[String],
+    target_generation: u64,
+    expires_at_ms: u64,
+    rollback_from: Option<&str>,
+) -> String {
+    if let Some(rollback_from) = rollback_from {
+        return truncate_preview(format!(
+            "Publish plugin candidate: tool {kind} rollback_from {rollback_from} graph {graph_id} changes added={} removed={} changed={} target generation {target_generation} expires {expires_at_ms}",
+            added_tools.join(","),
+            removed_tools.join(","),
+            changed_tools.join(","),
+        ));
+    }
+    truncate_preview(format!(
+        "Publish plugin candidate: tool {kind} package {package_id} version {version} tool {tool_name} artifact {artifact_id} graph {graph_id} changes added={} removed={} changed={} target generation {target_generation} expires {expires_at_ms}",
+        added_tools.join(","),
+        removed_tools.join(","),
+        changed_tools.join(","),
+    ))
+}
+
 impl AgentService {
     /// Installs the opt-in plugin evolution tools into the service registry.
     /// Only the immutable bundled coding harness receives them, exactly like
@@ -323,6 +467,9 @@ impl AgentService {
             for descriptor in [
                 crate::tool_schema::plugin_stage_descriptor(),
                 crate::tool_schema::plugin_activate_descriptor(),
+                crate::tool_schema::plugin_status_descriptor(),
+                crate::tool_schema::plugin_disable_descriptor(),
+                crate::tool_schema::plugin_rollback_descriptor(),
             ] {
                 if !descriptors
                     .iter()
@@ -375,6 +522,9 @@ impl AgentService {
         for descriptor in [
             crate::tool_schema::plugin_stage_descriptor(),
             crate::tool_schema::plugin_activate_descriptor(),
+            crate::tool_schema::plugin_status_descriptor(),
+            crate::tool_schema::plugin_disable_descriptor(),
+            crate::tool_schema::plugin_rollback_descriptor(),
         ] {
             if registry.descriptor(&descriptor.name) != Some(&descriptor) {
                 return None;
@@ -446,20 +596,34 @@ impl AgentService {
         serde_json::from_str(encoded).ok()
     }
 
-    /// Rebuilds the staged-candidate preview after the in-memory preview was
-    /// lost, revalidating the durable binding at publish strength before
-    /// anything is presentable. Every fact the publish path (`prepare` plus
-    /// `prepare_plugin_publish_after_validation`) checks is required here
-    /// and compared item by item: row and binding identity, deployment
-    /// space, expected and target generations, binding expiry, candidate
-    /// and graph identity, the executable graph lock (revocation, stored
-    /// lock and stored package refs), the bound artifact refs, the exact
-    /// staged retention, the installed artifact, workspace bytes against
-    /// the installed sources, `ensure_current` preparation (trust and
-    /// state), and recomputed schema and permission diffs against the
-    /// current activation. Any missing or mismatched fact returns `None`;
-    /// nothing is inferred, defaulted or fallen back to.
+    /// Stage-only entry point kept for the approval listing and resolution
+    /// call sites; it delegates to the generalized rebuilt-preview
+    /// validation below.
     pub(crate) fn validated_rebuilt_plugin_stage_preview(
+        &self,
+        row: &[Value],
+        now_ms: i64,
+    ) -> Option<String> {
+        self.validated_rebuilt_plugin_preview(row, now_ms)
+    }
+
+    /// Rebuilds a staged-candidate preview after the in-memory preview was
+    /// lost, revalidating the durable binding at publish strength before
+    /// anything is presentable. Every fact the publish path checks is
+    /// required here and compared item by item: row and binding identity,
+    /// deployment space, expected and target generations, binding expiry,
+    /// candidate and graph identity, the executable graph lock
+    /// (revocation, stored lock and stored package refs), the bound
+    /// artifact refs, the exact staged retention, plus the kind-specific
+    /// facts (stage: installed artifact and workspace bytes; disable: the
+    /// source graph still binds the removed extension and the candidate is
+    /// exactly the remaining set; rollback: the committed history row
+    /// still names the target graph and live state stays compatible),
+    /// `ensure_current` production preparation, and recomputed schema and
+    /// permission diffs against the current activation. Any missing or
+    /// mismatched fact returns `None`; nothing is inferred, defaulted or
+    /// fallen back to.
+    pub(crate) fn validated_rebuilt_plugin_preview(
         &self,
         row: &[Value],
         now_ms: i64,
@@ -468,8 +632,11 @@ impl AgentService {
             return None;
         }
         let now = now_ms as u64;
-        if row_text(row, 4) != Some(PLUGIN_STAGE_TOOL)
-            || row_text(row, 6) != Some("execute")
+        let kind = row_text(row, 4)?;
+        if ![PLUGIN_STAGE_TOOL, PLUGIN_DISABLE_TOOL, PLUGIN_ROLLBACK_TOOL].contains(&kind) {
+            return None;
+        }
+        if row_text(row, 6) != Some("execute")
             || row_text(row, 7) != Some("pending")
             || row_int(row, 9) != Some(1)
         {
@@ -498,7 +665,7 @@ impl AgentService {
         let encoded = row_text(row, 5)?;
         let document: Value = serde_json::from_str(encoded).ok()?;
         if document.get("binding_version").and_then(Value::as_u64) != Some(1)
-            || document.get("kind").and_then(Value::as_str) != Some(PLUGIN_STAGE_TOOL)
+            || document.get("kind").and_then(Value::as_str) != Some(kind)
             || document.get("approval_id").and_then(Value::as_str) != Some(approval_id)
             || document.get("run_id").and_then(Value::as_str) != Some(run_id)
             || document.get("session_id").and_then(Value::as_str) != Some(session_id)
@@ -510,13 +677,32 @@ impl AgentService {
         if candidate_id != graph_id {
             return None;
         }
-        let package_id = preview_plain(document.get("package_id")?, 128)?;
-        let version = preview_plain(document.get("version")?, 32)?;
-        if !plain_id(&package_id, 128) || !plain_id(&version, 32) {
+        let plain_or_empty = |value: Option<&Value>, max: usize| -> Option<String> {
+            match value {
+                None => Some(String::new()),
+                Some(item) if item.as_str() == Some("") => Some(String::new()),
+                Some(item) => preview_plain(item, max),
+            }
+        };
+        let (package_id, version, tool_name, artifact_id) = if kind == PLUGIN_ROLLBACK_TOOL {
+            (
+                plain_or_empty(document.get("package_id"), 128)?,
+                plain_or_empty(document.get("version"), 32)?,
+                plain_or_empty(document.get("tool_name"), 128)?,
+                plain_or_empty(document.get("artifact_id"), 512)?,
+            )
+        } else {
+            (
+                preview_plain(document.get("package_id")?, 128)?,
+                preview_plain(document.get("version")?, 32)?,
+                preview_plain(document.get("tool_name")?, 128)?,
+                preview_plain(document.get("artifact_id")?, 512)?,
+            )
+        };
+        if kind != PLUGIN_ROLLBACK_TOOL && (!plain_id(&package_id, 128) || !plain_id(&version, 32))
+        {
             return None;
         }
-        let tool_name = preview_plain(document.get("tool_name")?, 128)?;
-        let artifact_id = preview_plain(document.get("artifact_id")?, 512)?;
         let binding = self.host_binding().ok()?;
         let deployment_space = preview_plain(document.get("deployment_space")?, 128)?;
         if deployment_space != binding.deployment_space() {
@@ -529,22 +715,6 @@ impl AgentService {
         }
         let binding_expires = document.get("expires_at_ms")?.as_u64()?;
         if binding_expires != expires_at_ms || binding_expires <= now {
-            return None;
-        }
-        let workspace_root = document.get("workspace_root")?.as_str()?;
-        if workspace_root.is_empty()
-            || workspace_root.chars().any(|ch| ch.is_control())
-            || !Path::new(workspace_root).is_absolute()
-        {
-            return None;
-        }
-        let package_dir_rel = document.get("package_dir_rel")?.as_str()?;
-        let rel_path = Path::new(package_dir_rel);
-        if !rel_path.is_relative()
-            || rel_path
-                .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
-        {
             return None;
         }
         let bound_refs = document
@@ -571,28 +741,15 @@ impl AgentService {
         let control = PluginControlStore::new(persistence);
         self.sync_published_package_policy();
         let current = control.activation().ok()?;
+        if !current.graph_id.is_empty() && current.deployment_space != deployment_space {
+            return None;
+        }
         if current.generation != expected_generation {
             return None;
         }
         let lock = self.executable_lock(&graph_id).ok()?;
         let refs = super::plugin_admin::artifact_refs(&lock);
-        if bound_refs != refs
-            || !refs.iter().any(|item| {
-                item.package_id == package_id
-                    && item.version == version
-                    && item.artifact_id == artifact_id
-            })
-        {
-            return None;
-        }
-        let extension = match &lock.harness_selection {
-            HarnessSelection::ToolExtensions { extensions, .. } => extensions
-                .iter()
-                .find(|item| item.package_id == package_id)?
-                .clone(),
-            _ => return None,
-        };
-        if extension.name != tool_name || extension.artifact_id != artifact_id {
+        if bound_refs != refs {
             return None;
         }
         let retention = GraphRetention {
@@ -604,70 +761,172 @@ impl AgentService {
         if !control.retained(&graph_id).ok()?.contains(&retention) {
             return None;
         }
-        let store = self.tool_store()?;
-        let installed = store.read_installed(&artifact_id).ok()?;
-        if installed.manifest.id != package_id || installed.manifest.version != version {
-            return None;
-        }
-        let package_dir = Path::new(workspace_root).join(package_dir_rel);
-        let mut current_files = read_package_dir(&package_dir).ok()?;
-        let manifest_bytes = current_files.remove("manifest.yaml")?;
-        current_files.remove("signature.ed25519");
-        let manifest_text = String::from_utf8(manifest_bytes).ok()?;
-        if current_files != installed.sources
-            || manifest_field(&manifest_text, "id").as_deref()
-                != Some(installed.manifest.id.as_str())
-            || manifest_field(&manifest_text, "version").as_deref()
-                != Some(installed.manifest.version.as_str())
-            || manifest_field(&manifest_text, "path").as_deref()
-                != Some(installed.manifest.entry.path.as_str())
-        {
-            return None;
-        }
-        self.ensure_current(&lock).ok()?;
-        let (added_tools, removed_tools, changed_tools) = if current.graph_id.is_empty() {
-            (vec![extension.name.clone()], Vec::new(), Vec::new())
-        } else {
-            let previous = control.load_lock(&current.graph_id).ok()?;
-            let previous_extensions: Vec<(String, String, String)> =
-                match &previous.lock.harness_selection {
-                    HarnessSelection::ToolExtensions { extensions, .. } => extensions
-                        .iter()
-                        .map(|item| {
-                            (
-                                item.name.clone(),
-                                item.description.clone(),
-                                serde_json::to_string(&item.parameters.value()).unwrap_or_default(),
-                            )
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-            let candidate_parameters =
-                serde_json::to_string(&extension.parameters.value()).unwrap_or_default();
-            let mut removed_tools: Vec<String> = previous_extensions
-                .iter()
-                .map(|(name, _, _)| name.clone())
-                .filter(|name| name != &extension.name)
-                .collect();
-            removed_tools.sort();
-            removed_tools.dedup();
-            let mut added_tools = Vec::new();
-            let mut changed_tools = Vec::new();
-            match previous_extensions
-                .iter()
-                .find(|(name, _, _)| name == &extension.name)
+        let embedding_id = crate::runtime::native_tools::EMBEDDING_PACKAGE_ID;
+        let rollback_from = if kind == PLUGIN_ROLLBACK_TOOL {
+            let generation = document.get("rollback_from_generation")?.as_u64()?;
+            let activation_id = format!("{deployment_space}.{generation}");
+            if document
+                .get("rollback_from_activation_id")
+                .and_then(Value::as_str)
+                != Some(activation_id.as_str())
+                || document.get("source_graph_id").and_then(Value::as_str)
+                    != Some(graph_id.as_str())
             {
-                None => added_tools.push(extension.name.clone()),
-                Some((_, description, parameters)) => {
-                    if *description != extension.description || *parameters != candidate_parameters
-                    {
-                        changed_tools.push(extension.name.clone());
+                return None;
+            }
+            if generation == 0 {
+                match &lock.harness_selection {
+                    HarnessSelection::ToolOnly { tool_package } if tool_package == embedding_id => {
                     }
+                    _ => return None,
+                }
+                if refs.len() != 1 || refs[0].package_id != embedding_id {
+                    return None;
+                }
+            } else {
+                let entry = control
+                    .activation_history_entry_for_space(generation, &deployment_space)
+                    .ok()??;
+                if entry.graph_id != graph_id {
+                    return None;
                 }
             }
-            (added_tools, removed_tools, changed_tools)
+            if self
+                .require_rollback_state_compatible(&lock, persistence)
+                .is_err()
+            {
+                return None;
+            }
+            self.ensure_current(&lock).ok()?;
+            Some(activation_id)
+        } else if kind == PLUGIN_DISABLE_TOOL {
+            let source_graph_id = preview_plain(document.get("source_graph_id")?, 512)?;
+            let disabled_tool_name = preview_plain(document.get("disabled_tool_name")?, 128)?;
+            if current.graph_id != source_graph_id || disabled_tool_name != tool_name {
+                return None;
+            }
+            let current_lock = control.load_lock(&source_graph_id).ok()?.lock;
+            if current_lock.graph_id != source_graph_id {
+                return None;
+            }
+            let current_extensions = extensions_of(&current_lock);
+            let target = current_extensions
+                .iter()
+                .find(|item| item.name == disabled_tool_name)?;
+            if target.package_id != package_id || target.artifact_id != artifact_id {
+                return None;
+            }
+            let target_package = current_lock
+                .packages
+                .iter()
+                .find(|package| package.id == target.package_id)?;
+            if target_package.version != version {
+                return None;
+            }
+            let ref_of =
+                |package: &crate::plugins::LockedPackage| crate::plugins::PackageArtifactRef {
+                    package_id: package.id.clone(),
+                    version: package.version.clone(),
+                    kind: package.kind.clone(),
+                    artifact_id: package.artifact_id.clone(),
+                };
+            let mut expected_refs = Vec::new();
+            let embedding_package = current_lock
+                .packages
+                .iter()
+                .find(|package| package.id == embedding_id)?;
+            expected_refs.push(ref_of(embedding_package));
+            for extension in current_extensions
+                .iter()
+                .filter(|item| item.name != disabled_tool_name)
+            {
+                let package = current_lock
+                    .packages
+                    .iter()
+                    .find(|package| package.id == extension.package_id)?;
+                expected_refs.push(ref_of(package));
+            }
+            if sorted_refs(&expected_refs) != sorted_refs(&refs) {
+                return None;
+            }
+            let remaining_names: Vec<String> = current_extensions
+                .iter()
+                .filter(|item| item.name != disabled_tool_name)
+                .map(|item| item.name.clone())
+                .collect();
+            let candidate_names: Vec<String> = extensions_of(&lock)
+                .iter()
+                .map(|item| item.name.clone())
+                .collect();
+            if candidate_names != remaining_names {
+                return None;
+            }
+            self.ensure_current(&lock).ok()?;
+            None
+        } else {
+            let workspace_root = document.get("workspace_root")?.as_str()?;
+            if workspace_root.is_empty()
+                || workspace_root.chars().any(|ch| ch.is_control())
+                || !Path::new(workspace_root).is_absolute()
+            {
+                return None;
+            }
+            let package_dir_rel = document.get("package_dir_rel")?.as_str()?;
+            let rel_path = Path::new(package_dir_rel);
+            if !rel_path.is_relative()
+                || rel_path
+                    .components()
+                    .any(|component| !matches!(component, Component::Normal(_)))
+            {
+                return None;
+            }
+            if !refs.iter().any(|item| {
+                item.package_id == package_id
+                    && item.version == version
+                    && item.artifact_id == artifact_id
+            }) {
+                return None;
+            }
+            let extension = match &lock.harness_selection {
+                HarnessSelection::ToolExtensions { extensions, .. } => extensions
+                    .iter()
+                    .find(|item| item.package_id == package_id)?
+                    .clone(),
+                _ => return None,
+            };
+            if extension.name != tool_name || extension.artifact_id != artifact_id {
+                return None;
+            }
+            let store = self.tool_store()?;
+            let installed = store.read_installed(&artifact_id).ok()?;
+            if installed.manifest.id != package_id || installed.manifest.version != version {
+                return None;
+            }
+            let package_dir = Path::new(workspace_root).join(package_dir_rel);
+            let mut current_files = read_package_dir(&package_dir).ok()?;
+            let manifest_bytes = current_files.remove("manifest.yaml")?;
+            current_files.remove("signature.ed25519");
+            let manifest_text = String::from_utf8(manifest_bytes).ok()?;
+            if current_files != installed.sources
+                || manifest_field(&manifest_text, "id").as_deref()
+                    != Some(installed.manifest.id.as_str())
+                || manifest_field(&manifest_text, "version").as_deref()
+                    != Some(installed.manifest.version.as_str())
+                || manifest_field(&manifest_text, "path").as_deref()
+                    != Some(installed.manifest.entry.path.as_str())
+            {
+                return None;
+            }
+            self.ensure_current(&lock).ok()?;
+            None
         };
+        let previous_extensions = if current.graph_id.is_empty() {
+            Vec::new()
+        } else {
+            extensions_of(&control.load_lock(&current.graph_id).ok()?.lock)
+        };
+        let (added_tools, removed_tools, changed_tools) =
+            extension_diff(&previous_extensions, &extensions_of(&lock));
         if added_tools != doc_added_tools
             || removed_tools != doc_removed_tools
             || changed_tools != doc_changed_tools
@@ -696,13 +955,20 @@ impl AgentService {
                 return None;
             }
         }
-        let text = truncate_preview(format!(
-            "Publish plugin candidate: tool {} package {package_id} version {version} tool {tool_name} artifact {artifact_id} graph {graph_id} changes added={} removed={} changed={} target generation {target_generation} expires {expires_at_ms}",
-            PLUGIN_STAGE_TOOL,
-            added_tools.join(","),
-            removed_tools.join(","),
-            changed_tools.join(","),
-        ));
+        let text = plugin_preview_text(
+            kind,
+            &package_id,
+            &version,
+            &tool_name,
+            &artifact_id,
+            &graph_id,
+            &added_tools,
+            &removed_tools,
+            &changed_tools,
+            target_generation,
+            expires_at_ms,
+            rollback_from.as_deref(),
+        );
         if text.trim().is_empty() || text.len() > super::MAX_APPROVAL_PREVIEW_BYTES {
             return None;
         }
@@ -719,8 +985,32 @@ impl AgentService {
         if tool_name == PLUGIN_ACTIVATE_TOOL {
             return self.invoke_plugin_activate(facts, call_id, arguments);
         }
+        if tool_name == PLUGIN_DISABLE_TOOL || tool_name == PLUGIN_ROLLBACK_TOOL {
+            let staged = if tool_name == PLUGIN_DISABLE_TOOL {
+                self.stage_plugin_disable_candidate(facts, call_id, arguments)
+            } else {
+                self.stage_plugin_rollback_candidate(facts, call_id, arguments)
+            };
+            return match staged {
+                Ok(data) => {
+                    let approval_id = data["approval_id"].as_str().unwrap_or_default();
+                    let result_tool = if tool_name == PLUGIN_DISABLE_TOOL {
+                        PLUGIN_DISABLE_TOOL
+                    } else {
+                        PLUGIN_ROLLBACK_TOOL
+                    };
+                    let publish_arguments = json!({"approval_id": approval_id});
+                    self.invoke_plugin_publish(facts, result_tool, call_id, &publish_arguments)
+                }
+                Err(code) => {
+                    self.finish_plugin_evolution_tool(facts, tool_name, call_id, Err(code))
+                }
+            };
+        }
         let outcome = if tool_name == PLUGIN_STAGE_TOOL {
             self.stage_plugin_candidate(facts, call_id, arguments)
+        } else if tool_name == PLUGIN_STATUS_TOOL {
+            self.plugin_status(facts, arguments)
         } else {
             Err("plugin_evolution_unavailable")
         };
@@ -795,24 +1085,24 @@ impl AgentService {
         call_id: &str,
         arguments: &Value,
     ) -> Value {
+        self.invoke_plugin_publish(facts, PLUGIN_ACTIVATE_TOOL, call_id, arguments)
+    }
+
+    fn invoke_plugin_publish(
+        &self,
+        facts: &EvolutionFacts,
+        result_tool: &'static str,
+        call_id: &str,
+        arguments: &Value,
+    ) -> Value {
         let preparation = self.prepare_plugin_publish(facts, arguments);
         let prepared = match preparation {
             Ok(PluginPublishPreparation::Receipt(data)) => {
-                return self.finish_plugin_evolution_tool(
-                    facts,
-                    PLUGIN_ACTIVATE_TOOL,
-                    call_id,
-                    Ok(data),
-                );
+                return self.finish_plugin_evolution_tool(facts, result_tool, call_id, Ok(data));
             }
             Ok(PluginPublishPreparation::Prepared(prepared)) => prepared,
             Err(code) => {
-                return self.finish_plugin_evolution_tool(
-                    facts,
-                    PLUGIN_ACTIVATE_TOOL,
-                    call_id,
-                    Err(code),
-                );
+                return self.finish_plugin_evolution_tool(facts, result_tool, call_id, Err(code));
             }
         };
         #[cfg(any(test, feature = "workspace-io-fault"))]
@@ -823,7 +1113,7 @@ impl AgentService {
             self.release_staged_ref(&prepared.graph_id, &prepared.approval_id);
             return self.finish_plugin_evolution_tool(
                 facts,
-                PLUGIN_ACTIVATE_TOOL,
+                result_tool,
                 call_id,
                 Err("cancelled"),
             );
@@ -832,11 +1122,11 @@ impl AgentService {
         match activated {
             Ok(data) => {
                 self.release_staged_ref(&prepared.graph_id, &prepared.approval_id);
-                let result = ToolResult::success(PLUGIN_ACTIVATE_TOOL, data);
+                let result = ToolResult::success(result_tool, data);
                 let canonical = serde_json::to_string(&result).unwrap_or_default();
                 let public = json!({
                     "tool_call_id": call_id,
-                    "name": PLUGIN_ACTIVATE_TOOL,
+                    "name": result_tool,
                     "ok": true,
                     "truncated": false,
                 });
@@ -861,12 +1151,12 @@ impl AgentService {
                     );
                 }
                 drop(gate);
-                pinned_outcome(true, PLUGIN_ACTIVATE_TOOL, "", "", "", &canonical)
+                pinned_outcome(true, result_tool, "", "", "", &canonical)
             }
             Err(code) => {
                 drop(gate);
                 self.release_staged_ref(&prepared.graph_id, &prepared.approval_id);
-                self.finish_plugin_evolution_tool(facts, PLUGIN_ACTIVATE_TOOL, call_id, Err(code))
+                self.finish_plugin_evolution_tool(facts, result_tool, call_id, Err(code))
             }
         }
     }
@@ -886,7 +1176,16 @@ impl AgentService {
             .ok_or("plugin_control_unconfigured")?;
         let control = PluginControlStore::new(persistence);
         let generation = prepared.expected_generation + 1;
-        match control.activate_with_receipt(
+        let receipt_space = prepared
+            .receipt
+            .get("deployment_space")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if receipt_space.is_empty() {
+            return Err("plugin_deployment_space_mismatch");
+        }
+        let activation = control.activate_with_receipt_for_space(
             &prepared.graph_id,
             prepared.expected_generation,
             &prepared.refs,
@@ -894,7 +1193,9 @@ impl AgentService {
             &prepared.fingerprint,
             &prepared.approval_id,
             &prepared.receipt,
-        ) {
+            &receipt_space,
+        );
+        match activation {
             Ok(pointer) => {
                 if pointer.graph_id != prepared.graph_id || pointer.generation != generation {
                     return Err("plugin_control_unavailable");
@@ -930,6 +1231,206 @@ impl AgentService {
         }
     }
 
+    /// Reviewer topology gate shared by every staging kind. A topology
+    /// with no manual approval path (Guardian-only, or no sealed reviewer)
+    /// refuses before any capture, retention or approval row exists;
+    /// staging first would strand the candidate in a wait nobody can
+    /// resolve.
+    fn plugin_reviewer_scope(&self, facts: &EvolutionFacts) -> Result<&'static str, &'static str> {
+        match self.sealed_reviewer(&facts.run_id).as_deref() {
+            Some("user") => Ok("single_call"),
+            Some("auto") => Ok("human_pending"),
+            _ => Err("plugin_human_review_required"),
+        }
+    }
+
+    fn plugin_candidate_expiry(&self, facts: &EvolutionFacts) -> Result<u64, &'static str> {
+        let now = now_ms();
+        let mut expires_at_ms = now.saturating_add(*lock_ref(&self.inner.plugin_stage_ttl_ms));
+        if facts.deadline_ms > now && facts.deadline_ms < expires_at_ms {
+            expires_at_ms = facts.deadline_ms;
+        }
+        if expires_at_ms <= now {
+            return Err("cancelled");
+        }
+        Ok(expires_at_ms)
+    }
+
+    fn plugin_approval_id_for(
+        &self,
+        facts: &EvolutionFacts,
+        call_id: &str,
+    ) -> Result<String, &'static str> {
+        if !plain_id(call_id, 256) || !plain_id(&facts.run_id, 128) {
+            return Err("plugin_stage_arguments_invalid");
+        }
+        let approval_id = format!("plugin-approval:{}:{}", facts.run_id, call_id);
+        if approval_id.len() > 512 {
+            return Err("plugin_stage_arguments_invalid");
+        }
+        Ok(approval_id)
+    }
+
+    /// The preview layer admits one pending preview per run, so a second
+    /// staged candidate of any kind in this run is a preview conflict.
+    /// Checked (with the in-memory preview slot) before any capture or
+    /// retention write so the refusal leaves zero staged state behind.
+    fn ensure_no_pending_plugin_approval(
+        &self,
+        facts: &EvolutionFacts,
+        persistence: &crate::GatewayPersistence,
+    ) -> Result<(), &'static str> {
+        let pending = persistence
+            .approval_list(&facts.run_id, &facts.session_id)
+            .map_err(|_| "plugin_control_unavailable")?;
+        let pending_rows = pending
+            .get("rows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let pending_count = pending_rows
+            .iter()
+            .filter_map(Value::as_array)
+            .filter(|row| {
+                matches!(
+                    row_text(row, 4),
+                    Some(PLUGIN_STAGE_TOOL)
+                        | Some(PLUGIN_DISABLE_TOOL)
+                        | Some(PLUGIN_ROLLBACK_TOOL)
+                ) && row_text(row, 7) == Some("pending")
+            })
+            .count();
+        if pending_count >= 1 || self.has_pending_approval_preview_for_run(&facts.run_id) {
+            return Err("approval_preview_conflict");
+        }
+        if pending_count >= MAX_PENDING_PER_RUN {
+            return Err("plugin_stage_capacity_exceeded");
+        }
+        Ok(())
+    }
+
+    /// Persists one staged candidate: retention reference, durable
+    /// approval row (with human handoff for the `auto` reviewer topology),
+    /// exact row readback, and the in-memory approval preview. Every
+    /// failure after retention releases the staged reference here; the
+    /// publish path owns the single later release point.
+    #[allow(clippy::too_many_arguments)]
+    fn create_plugin_approval(
+        &self,
+        facts: &EvolutionFacts,
+        call_id: &str,
+        tool_name: &'static str,
+        reviewer_scope: &str,
+        binding_document: &Value,
+        preview: &str,
+        retention: &GraphRetention,
+    ) -> Result<String, &'static str> {
+        let persistence = self
+            .inner
+            .persistence
+            .as_ref()
+            .ok_or("plugin_control_unconfigured")?;
+        let control = PluginControlStore::new(persistence);
+        let approval_id = binding_document["approval_id"]
+            .as_str()
+            .ok_or("plugin_stage_arguments_invalid")?
+            .to_string();
+        let binding_json = serde_json::to_string(binding_document)
+            .map_err(|_| "plugin_stage_arguments_invalid")?;
+        let expires_at_ms = binding_document["expires_at_ms"]
+            .as_u64()
+            .ok_or("plugin_stage_arguments_invalid")?;
+        let now = now_ms();
+        control
+            .retain(retention)
+            .map_err(super::plugin_admin::map_control)?;
+        let request_scope = if reviewer_scope == "human_pending" {
+            "guardian_pending"
+        } else {
+            reviewer_scope
+        };
+        let payload = json!({
+            "id": approval_id,
+            "run_id": facts.run_id,
+            "session_id": facts.session_id,
+            "tool_call_id": call_id,
+            "tool_name": tool_name,
+            "arguments_json": binding_json,
+            "risk_class": "execute",
+            "decision_scope": request_scope,
+            "one_time": 1,
+            "requested_at_ms": now,
+            "expires_at_ms": expires_at_ms,
+        });
+        if persistence.approval_request(&payload).is_err() {
+            let _ = control.release(retention);
+            return Err("plugin_control_unavailable");
+        }
+        if reviewer_scope == "human_pending" {
+            let handed = persistence
+                .approval_handoff(&json!({
+                    "id": approval_id,
+                    "run_id": facts.run_id,
+                    "session_id": facts.session_id,
+                    "tool_call_id": call_id,
+                    "tool_name": tool_name,
+                    "now_ms": now_ms(),
+                }))
+                .map_err(|_| "plugin_control_unavailable")?;
+            if handed.get("rows_affected").and_then(Value::as_i64) != Some(1) {
+                let _ = control.release(retention);
+                return Err("plugin_approval_unavailable");
+            }
+        }
+        let current_row = persistence
+            .approval_get(&approval_id)
+            .map_err(|_| "plugin_control_unavailable")?;
+        let rows = current_row
+            .get("rows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let row = approval_row(&rows).ok_or("plugin_approval_unavailable")?;
+        if row_text(row, 0) != Some(approval_id.as_str())
+            || row_text(row, 1) != Some(facts.run_id.as_str())
+            || row_text(row, 2) != Some(facts.session_id.as_str())
+            || row_text(row, 3) != Some(call_id)
+            || row_text(row, 4) != Some(tool_name)
+            || row_text(row, 5) != Some(binding_json.as_str())
+            || row_text(row, 6) != Some("execute")
+            || row_text(row, 7) != Some("pending")
+            || row_text(row, 8) != Some(reviewer_scope)
+            || row_int(row, 9) != Some(1)
+            || row_int(row, 11) != Some(i64::try_from(expires_at_ms).unwrap_or(i64::MAX))
+        {
+            let _ = control.release(retention);
+            return Err("plugin_approval_unavailable");
+        }
+        let preview_binding = super::PendingApprovalPreviewBinding::new(
+            &facts.session_id,
+            &approval_id,
+            call_id,
+            tool_name,
+            "execute",
+            i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
+        );
+        if let Err(code) =
+            self.store_pending_approval_preview(&facts.run_id, &preview_binding, preview, None)
+        {
+            let _ = persistence.approval_resolve(&json!({
+                "id": approval_id,
+                "run_id": facts.run_id,
+                "state": "denied",
+                "resolver": "guardian",
+                "decision_reason": "plugin_stage_preview_failed",
+                "resolved_at_ms": now_ms(),
+            }));
+            let _ = control.release(retention);
+            return Err(code);
+        }
+        Ok(approval_id)
+    }
+
     fn stage_plugin_candidate(
         &self,
         facts: &EvolutionFacts,
@@ -954,15 +1455,8 @@ impl AgentService {
         if self.inner.config.managed_workspace.is_some() {
             return Err("managed_tool_extensions_unsupported");
         }
-        // A reviewer topology with no manual approval path for this tool
-        // (Guardian-only, or no sealed reviewer) must refuse before any
-        // capture, retention or approval row exists; staging first would
-        // strand the candidate in a wait nobody can resolve.
-        let reviewer_scope = match self.sealed_reviewer(&facts.run_id).as_deref() {
-            Some("user") => "single_call",
-            Some("auto") => "human_pending",
-            _ => return Err("plugin_human_review_required"),
-        };
+        self.require_durable_deployment_space(&binding)?;
+        let reviewer_scope = self.plugin_reviewer_scope(facts)?;
         let persistence = self
             .inner
             .persistence
@@ -975,31 +1469,7 @@ impl AgentService {
         // The expected generation is computed server-side from the live
         // activation pointer; the model never supplies it (or the space).
         let expected_generation = current.generation;
-        let pending = persistence
-            .approval_list(&facts.run_id, &facts.session_id)
-            .map_err(|_| "plugin_control_unavailable")?;
-        let pending_rows = pending
-            .get("rows")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let pending_stage_count = pending_rows
-            .iter()
-            .filter_map(Value::as_array)
-            .filter(|row| {
-                row_text(row, 4) == Some(PLUGIN_STAGE_TOOL) && row_text(row, 7) == Some("pending")
-            })
-            .count();
-        // The preview layer admits one pending preview per run, so a second
-        // stage in this run is a preview conflict. Check it (and the
-        // in-memory preview slot) before any capture or retention write so
-        // the refusal leaves zero staged state behind.
-        if pending_stage_count >= 1 || self.has_pending_approval_preview_for_run(&facts.run_id) {
-            return Err("approval_preview_conflict");
-        }
-        if pending_stage_count >= MAX_PENDING_PER_RUN {
-            return Err("plugin_stage_capacity_exceeded");
-        }
+        self.ensure_no_pending_plugin_approval(facts, persistence)?;
         let (package_dir, package_dir_rel) =
             find_workspace_package(&facts.workspace_root, &package_id, &version)?;
         let store = self.tool_store().ok_or("plugin_artifact_unavailable")?;
@@ -1111,32 +1581,9 @@ impl AgentService {
             "removed_tools": removed_tools,
             "changed_tools": changed_tools,
         });
-        let now = now_ms();
-        let mut expires_at_ms = now.saturating_add(*lock_ref(&self.inner.plugin_stage_ttl_ms));
-        if facts.deadline_ms > now && facts.deadline_ms < expires_at_ms {
-            expires_at_ms = facts.deadline_ms;
-        }
-        if expires_at_ms <= now {
-            return Err("cancelled");
-        }
-        if !plain_id(call_id, 256) || !plain_id(&facts.run_id, 128) {
-            return Err("plugin_stage_arguments_invalid");
-        }
-        let approval_id = format!("plugin-approval:{}:{}", facts.run_id, call_id);
-        if approval_id.len() > 512 {
-            return Err("plugin_stage_arguments_invalid");
-        }
-        let refs = super::plugin_admin::artifact_refs(&loaded.lock)
-            .iter()
-            .map(|item| {
-                json!({
-                    "package_id": item.package_id,
-                    "version": item.version,
-                    "kind": item.kind,
-                    "artifact_id": item.artifact_id,
-                })
-            })
-            .collect::<Vec<_>>();
+        let expires_at_ms = self.plugin_candidate_expiry(facts)?;
+        let approval_id = self.plugin_approval_id_for(facts, call_id)?;
+        let refs = refs_json(&super::plugin_admin::artifact_refs(&loaded.lock));
         let binding_document = json!({
             "binding_version": 1,
             "kind": PLUGIN_STAGE_TOOL,
@@ -1159,114 +1606,35 @@ impl AgentService {
             "schema_diff": schema_diff,
             "permission_diff": permission_diff,
         });
-        let binding_json = serde_json::to_string(&binding_document)
-            .map_err(|_| "plugin_stage_arguments_invalid")?;
         let retention = GraphRetention {
             graph_id: loaded.lock.graph_id.clone(),
             owner_kind: "run".to_string(),
             owner_id: approval_id.clone(),
             ref_id: approval_id.clone(),
         };
-        control
-            .retain(&retention)
-            .map_err(super::plugin_admin::map_control)?;
-        let request_scope = if reviewer_scope == "human_pending" {
-            "guardian_pending"
-        } else {
-            reviewer_scope
-        };
-        let payload = json!({
-            "id": approval_id,
-            "run_id": facts.run_id,
-            "session_id": facts.session_id,
-            "tool_call_id": call_id,
-            "tool_name": PLUGIN_STAGE_TOOL,
-            "arguments_json": binding_json,
-            "risk_class": "execute",
-            "decision_scope": request_scope,
-            "one_time": 1,
-            "requested_at_ms": now,
-            "expires_at_ms": expires_at_ms,
-        });
-        if let Err(error) = persistence.approval_request(&payload) {
-            let _ = control.release(&retention);
-            let _ = error;
-            return Err("plugin_control_unavailable");
-        }
-        if reviewer_scope == "human_pending" {
-            let handed = persistence
-                .approval_handoff(&json!({
-                    "id": approval_id,
-                    "run_id": facts.run_id,
-                    "session_id": facts.session_id,
-                    "tool_call_id": call_id,
-                    "tool_name": PLUGIN_STAGE_TOOL,
-                    "now_ms": now_ms(),
-                }))
-                .map_err(|_| "plugin_control_unavailable")?;
-            if handed.get("rows_affected").and_then(Value::as_i64) != Some(1) {
-                let _ = control.release(&retention);
-                return Err("plugin_approval_unavailable");
-            }
-        }
-        let current_row = persistence
-            .approval_get(&approval_id)
-            .map_err(|_| "plugin_control_unavailable")?;
-        let rows = current_row
-            .get("rows")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let row = approval_row(&rows).ok_or("plugin_approval_unavailable")?;
-        if row_text(row, 0) != Some(approval_id.as_str())
-            || row_text(row, 1) != Some(facts.run_id.as_str())
-            || row_text(row, 2) != Some(facts.session_id.as_str())
-            || row_text(row, 3) != Some(call_id)
-            || row_text(row, 4) != Some(PLUGIN_STAGE_TOOL)
-            || row_text(row, 5) != Some(binding_json.as_str())
-            || row_text(row, 6) != Some("execute")
-            || row_text(row, 7) != Some("pending")
-            || row_text(row, 8) != Some(reviewer_scope)
-            || row_int(row, 9) != Some(1)
-            || row_int(row, 11) != Some(i64::try_from(expires_at_ms).unwrap_or(i64::MAX))
-        {
-            let _ = control.release(&retention);
-            return Err("plugin_approval_unavailable");
-        }
-        let preview = truncate_preview(format!(
-            "Publish plugin candidate: tool {PLUGIN_STAGE_TOOL} package {} version {} tool {} artifact {} graph {} changes added={} removed={} changed={} target generation {} expires {expires_at_ms}",
-            package_id,
-            version,
-            extension.name,
-            artifact_id,
-            loaded.lock.graph_id,
-            added_tools.join(","),
-            removed_tools.join(","),
-            changed_tools.join(","),
+        let preview = plugin_preview_text(
+            PLUGIN_STAGE_TOOL,
+            &package_id,
+            &version,
+            &extension.name,
+            &artifact_id,
+            &loaded.lock.graph_id,
+            &added_tools,
+            &removed_tools,
+            &changed_tools,
             expected_generation + 1,
-        ));
-        let preview_binding = super::PendingApprovalPreviewBinding::new(
-            &facts.session_id,
-            &approval_id,
+            expires_at_ms,
+            None,
+        );
+        self.create_plugin_approval(
+            facts,
             call_id,
             PLUGIN_STAGE_TOOL,
-            "execute",
-            i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
-        );
-        if let Err(code) =
-            self.store_pending_approval_preview(&facts.run_id, &preview_binding, &preview, None)
-        {
-            let _ = persistence.approval_resolve(&json!({
-                "id": approval_id,
-                "run_id": facts.run_id,
-                "state": "denied",
-                "resolver": "guardian",
-                "decision_reason": "plugin_stage_preview_failed",
-                "resolved_at_ms": now_ms(),
-            }));
-            let _ = control.release(&retention);
-            return Err(code);
-        }
+            reviewer_scope,
+            &binding_document,
+            &preview,
+            &retention,
+        )?;
         Ok(json!({
             "approval_id": approval_id,
             "candidate_id": loaded.lock.graph_id,
@@ -1279,6 +1647,484 @@ impl AgentService {
             "target_generation": expected_generation + 1,
             "deployment_space": binding.deployment_space(),
             "expires_at_ms": expires_at_ms,
+        }))
+    }
+
+    /// Stages a disablement: resolves the graph that keeps every current
+    /// extension except the named one (or the builtin-only graph when none
+    /// remain), verifies the resolved package refs are exactly the current
+    /// refs minus the removed extension, and creates the pending approval.
+    /// Publication then goes through the shared publish path.
+    fn stage_plugin_disable_candidate(
+        &self,
+        facts: &EvolutionFacts,
+        call_id: &str,
+        arguments: &Value,
+    ) -> Result<Value, &'static str> {
+        if !exact_keys(arguments, &["tool_name"]) {
+            return Err("plugin_disable_arguments_invalid");
+        }
+        let tool_name =
+            bounded_text(&arguments["tool_name"], 128).ok_or("plugin_disable_arguments_invalid")?;
+        facts.cancellation.ensure_open().map_err(|_| "cancelled")?;
+        let binding = self.host_binding()?;
+        if self.inner.config.managed_workspace.is_some() {
+            return Err("managed_tool_extensions_unsupported");
+        }
+        self.require_durable_deployment_space(&binding)?;
+        if crate::plugins::extension::name_is_reserved(&tool_name) {
+            return Err("plugin_tool_builtin");
+        }
+        let reviewer_scope = self.plugin_reviewer_scope(facts)?;
+        let persistence = self
+            .inner
+            .persistence
+            .as_ref()
+            .ok_or("plugin_control_unconfigured")?;
+        let control = PluginControlStore::new(persistence);
+        let current = control
+            .activation()
+            .map_err(|_| "plugin_control_unavailable")?;
+        if current.graph_id.is_empty() {
+            return Err("plugin_tool_not_found");
+        }
+        let current_lock = control
+            .load_lock(&current.graph_id)
+            .map_err(super::plugin_admin::map_control)?
+            .lock;
+        if current_lock.graph_id != current.graph_id {
+            return Err("plugin_graph_missing");
+        }
+        let current_extensions = extensions_of(&current_lock);
+        let target = current_extensions
+            .iter()
+            .find(|extension| extension.name == tool_name)
+            .cloned()
+            .ok_or("plugin_tool_not_found")?;
+        let target_package = current_lock
+            .packages
+            .iter()
+            .find(|package| package.id == target.package_id)
+            .cloned()
+            .ok_or("plugin_artifact_unavailable")?;
+        let remaining: Vec<crate::plugins::LockedExtension> = current_extensions
+            .iter()
+            .filter(|extension| extension.name != tool_name)
+            .cloned()
+            .collect();
+        self.ensure_no_pending_plugin_approval(facts, persistence)?;
+        let embedding_id = crate::runtime::native_tools::EMBEDDING_PACKAGE_ID;
+        let store = self.tool_store().ok_or("plugin_artifact_unavailable")?;
+        store
+            .install_embedding_owned()
+            .map_err(super::plugin_admin::map_plugin)?;
+        let resolved = if remaining.is_empty() {
+            store
+                .resolve(&ResolveRequest {
+                    roots: vec![PackageRequirement {
+                        id: embedding_id.into(),
+                        version: "1.0.0".into(),
+                    }],
+                    host_runtime: crate::plugins::HOST_RUNTIME.into(),
+                    harness_selection: HarnessSelectionRequest::ToolOnly {
+                        tool_package: embedding_id.into(),
+                    },
+                })
+                .map_err(super::plugin_admin::map_plugin)?
+        } else {
+            let mut roots = vec![PackageRequirement {
+                id: embedding_id.into(),
+                version: "1.0.0".into(),
+            }];
+            for extension in &remaining {
+                let package = current_lock
+                    .packages
+                    .iter()
+                    .find(|package| package.id == extension.package_id)
+                    .ok_or("plugin_artifact_unavailable")?;
+                roots.push(PackageRequirement {
+                    id: extension.package_id.clone(),
+                    version: package.version.clone(),
+                });
+            }
+            store
+                .resolve(&ResolveRequest {
+                    roots,
+                    host_runtime: crate::plugins::HOST_RUNTIME.into(),
+                    harness_selection: HarnessSelectionRequest::ToolExtensions {
+                        tool_package: embedding_id.into(),
+                        extensions: remaining
+                            .iter()
+                            .map(|extension| extension.package_id.clone())
+                            .collect(),
+                    },
+                })
+                .map_err(super::plugin_admin::map_plugin)?
+        };
+        let ref_of = |package: &crate::plugins::LockedPackage| crate::plugins::PackageArtifactRef {
+            package_id: package.id.clone(),
+            version: package.version.clone(),
+            kind: package.kind.clone(),
+            artifact_id: package.artifact_id.clone(),
+        };
+        let mut expected_refs = Vec::new();
+        let embedding_package = current_lock
+            .packages
+            .iter()
+            .find(|package| package.id == embedding_id)
+            .ok_or("plugin_artifact_unavailable")?;
+        expected_refs.push(ref_of(embedding_package));
+        for extension in &remaining {
+            let package = current_lock
+                .packages
+                .iter()
+                .find(|package| package.id == extension.package_id)
+                .ok_or("plugin_artifact_unavailable")?;
+            expected_refs.push(ref_of(package));
+        }
+        if sorted_refs(&expected_refs)
+            != sorted_refs(&super::plugin_admin::artifact_refs(&resolved))
+        {
+            return Err("plugin_artifact_unavailable");
+        }
+        control
+            .store_lock(&resolved)
+            .map_err(super::plugin_admin::map_control)?;
+        let loaded = control
+            .load_lock(&resolved.graph_id)
+            .map_err(super::plugin_admin::map_control)?;
+        if loaded.lock.graph_id != resolved.graph_id {
+            return Err("plugin_graph_missing");
+        }
+        self.ensure_current(&loaded.lock)?;
+        let candidate_extensions = extensions_of(&loaded.lock);
+        let remaining_names: Vec<String> = remaining
+            .iter()
+            .map(|extension| extension.name.clone())
+            .collect();
+        let candidate_names: Vec<String> = candidate_extensions
+            .iter()
+            .map(|extension| extension.name.clone())
+            .collect();
+        if candidate_names != remaining_names {
+            return Err("plugin_prepare_failed");
+        }
+        let (added_tools, removed_tools, changed_tools) =
+            extension_diff(&current_extensions, &candidate_extensions);
+        let permission_diff =
+            match control.permission_diff(&current.graph_id, &loaded.lock.graph_id) {
+                Ok(diff) => json!({
+                    "requires_reapproval": diff.requires_reapproval,
+                    "change_count": diff.changes.len(),
+                    "edges_changed": diff.metadata.edges_changed,
+                    "entries_changed": diff.metadata.entries_changed,
+                    "host_contract_changed": diff.metadata.host_contract_changed,
+                }),
+                Err(_) => return Err("plugin_control_unavailable"),
+            };
+        let expires_at_ms = self.plugin_candidate_expiry(facts)?;
+        let approval_id = self.plugin_approval_id_for(facts, call_id)?;
+        let refs = super::plugin_admin::artifact_refs(&loaded.lock);
+        let binding_document = json!({
+            "binding_version": 1,
+            "kind": PLUGIN_DISABLE_TOOL,
+            "approval_id": approval_id,
+            "candidate_id": loaded.lock.graph_id,
+            "package_id": target.package_id,
+            "version": target_package.version,
+            "artifact_id": target.artifact_id,
+            "tool_name": target.name,
+            "disabled_tool_name": target.name,
+            "source_graph_id": current.graph_id,
+            "graph_id": loaded.lock.graph_id,
+            "deployment_space": binding.deployment_space(),
+            "expected_generation": current.generation,
+            "target_generation": current.generation + 1,
+            "expires_at_ms": expires_at_ms,
+            "session_id": facts.session_id,
+            "run_id": facts.run_id,
+            "packages": refs_json(&refs),
+            "schema_diff": json!({
+                "added_tools": added_tools,
+                "removed_tools": removed_tools,
+                "changed_tools": changed_tools,
+            }),
+            "permission_diff": permission_diff,
+        });
+        let retention = GraphRetention {
+            graph_id: loaded.lock.graph_id.clone(),
+            owner_kind: "run".to_string(),
+            owner_id: approval_id.clone(),
+            ref_id: approval_id.clone(),
+        };
+        let preview = plugin_preview_text(
+            PLUGIN_DISABLE_TOOL,
+            &target.package_id,
+            &target_package.version,
+            &target.name,
+            &target.artifact_id,
+            &loaded.lock.graph_id,
+            &added_tools,
+            &removed_tools,
+            &changed_tools,
+            current.generation + 1,
+            expires_at_ms,
+            None,
+        );
+        self.create_plugin_approval(
+            facts,
+            call_id,
+            PLUGIN_DISABLE_TOOL,
+            reviewer_scope,
+            &binding_document,
+            &preview,
+            &retention,
+        )?;
+        Ok(json!({
+            "approval_id": approval_id,
+            "candidate_id": loaded.lock.graph_id,
+            "graph_id": loaded.lock.graph_id,
+            "tool_name": target.name,
+            "disabled_tool_name": target.name,
+            "expected_generation": current.generation,
+            "target_generation": current.generation + 1,
+            "deployment_space": binding.deployment_space(),
+            "expires_at_ms": expires_at_ms,
+        }))
+    }
+
+    /// Stages a rollback: verifies the named committed activation in this
+    /// deployment space, re-reads its graph through the executable lock
+    /// path, re-prepares it through production prepare, checks live state
+    /// compatibility, and creates the pending approval for the historical
+    /// graph itself as the candidate. Publication moves a new generation
+    /// onto that graph; no history row, run pin or output is rewritten.
+    fn stage_plugin_rollback_candidate(
+        &self,
+        facts: &EvolutionFacts,
+        call_id: &str,
+        arguments: &Value,
+    ) -> Result<Value, &'static str> {
+        if !exact_keys(arguments, &["activation_id"]) {
+            return Err("plugin_rollback_arguments_invalid");
+        }
+        let activation_id = bounded_text(&arguments["activation_id"], 128)
+            .ok_or("plugin_rollback_arguments_invalid")?;
+        facts.cancellation.ensure_open().map_err(|_| "cancelled")?;
+        let binding = self.host_binding()?;
+        if self.inner.config.managed_workspace.is_some() {
+            return Err("managed_tool_extensions_unsupported");
+        }
+        let reviewer_scope = self.plugin_reviewer_scope(facts)?;
+        let generation =
+            super::plugin_admin::parse_activation_id(binding.deployment_space(), &activation_id)?;
+        let persistence = self
+            .inner
+            .persistence
+            .as_ref()
+            .ok_or("plugin_control_unconfigured")?;
+        let control = PluginControlStore::new(persistence);
+        self.ensure_no_pending_plugin_approval(facts, persistence)?;
+        let lock = self.rollback_target_lock(generation)?;
+        let current = control
+            .activation()
+            .map_err(super::plugin_admin::map_control)?;
+        let previous_extensions = if current.graph_id.is_empty() {
+            Vec::new()
+        } else {
+            extensions_of(
+                &control
+                    .load_lock(&current.graph_id)
+                    .map_err(super::plugin_admin::map_control)?
+                    .lock,
+            )
+        };
+        let candidate_extensions = extensions_of(&lock);
+        let (added_tools, removed_tools, changed_tools) =
+            extension_diff(&previous_extensions, &candidate_extensions);
+        let permission_diff = if current.graph_id.is_empty() {
+            json!(null)
+        } else {
+            match control.permission_diff(&current.graph_id, &lock.graph_id) {
+                Ok(diff) => json!({
+                    "requires_reapproval": diff.requires_reapproval,
+                    "change_count": diff.changes.len(),
+                    "edges_changed": diff.metadata.edges_changed,
+                    "entries_changed": diff.metadata.entries_changed,
+                    "host_contract_changed": diff.metadata.host_contract_changed,
+                }),
+                Err(_) => return Err("plugin_control_unavailable"),
+            }
+        };
+        let (package_id, version, tool_name, artifact_id) = match candidate_extensions.first() {
+            Some(first) => {
+                let package = lock
+                    .packages
+                    .iter()
+                    .find(|package| package.id == first.package_id)
+                    .ok_or("plugin_artifact_unavailable")?;
+                (
+                    first.package_id.clone(),
+                    package.version.clone(),
+                    first.name.clone(),
+                    first.artifact_id.clone(),
+                )
+            }
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
+        let expires_at_ms = self.plugin_candidate_expiry(facts)?;
+        let approval_id = self.plugin_approval_id_for(facts, call_id)?;
+        let canonical_activation_id = format!("{}.{}", binding.deployment_space(), generation);
+        let refs = super::plugin_admin::artifact_refs(&lock);
+        let binding_document = json!({
+            "binding_version": 1,
+            "kind": PLUGIN_ROLLBACK_TOOL,
+            "approval_id": approval_id,
+            "candidate_id": lock.graph_id,
+            "package_id": package_id,
+            "version": version,
+            "artifact_id": artifact_id,
+            "tool_name": tool_name,
+            "rollback_from_activation_id": canonical_activation_id,
+            "rollback_from_generation": generation,
+            "source_graph_id": lock.graph_id,
+            "graph_id": lock.graph_id,
+            "deployment_space": binding.deployment_space(),
+            "expected_generation": current.generation,
+            "target_generation": current.generation + 1,
+            "expires_at_ms": expires_at_ms,
+            "session_id": facts.session_id,
+            "run_id": facts.run_id,
+            "packages": refs_json(&refs),
+            "schema_diff": json!({
+                "added_tools": added_tools,
+                "removed_tools": removed_tools,
+                "changed_tools": changed_tools,
+            }),
+            "permission_diff": permission_diff,
+        });
+        let retention = GraphRetention {
+            graph_id: lock.graph_id.clone(),
+            owner_kind: "run".to_string(),
+            owner_id: approval_id.clone(),
+            ref_id: approval_id.clone(),
+        };
+        let preview = plugin_preview_text(
+            PLUGIN_ROLLBACK_TOOL,
+            &package_id,
+            &version,
+            &tool_name,
+            &artifact_id,
+            &lock.graph_id,
+            &added_tools,
+            &removed_tools,
+            &changed_tools,
+            current.generation + 1,
+            expires_at_ms,
+            Some(&canonical_activation_id),
+        );
+        self.create_plugin_approval(
+            facts,
+            call_id,
+            PLUGIN_ROLLBACK_TOOL,
+            reviewer_scope,
+            &binding_document,
+            &preview,
+            &retention,
+        )?;
+        Ok(json!({
+            "approval_id": approval_id,
+            "candidate_id": lock.graph_id,
+            "graph_id": lock.graph_id,
+            "rollback_from_activation_id": canonical_activation_id,
+            "rollback_from_generation": generation,
+            "expected_generation": current.generation,
+            "target_generation": current.generation + 1,
+            "deployment_space": binding.deployment_space(),
+            "expires_at_ms": expires_at_ms,
+        }))
+    }
+
+    /// Read-only deployment status: live generation and tools plus a
+    /// bounded newest-first history window. Each history entry re-checks
+    /// its lock, revocation, artifacts and live state compatibility, so a
+    /// target reclaimed by retention or otherwise unusable reports
+    /// `rollbackable: false` with the typed reason instead of being
+    /// silently skipped to another generation. Production prepare remains
+    /// the final gate at rollback time.
+    fn plugin_status(
+        &self,
+        facts: &EvolutionFacts,
+        arguments: &Value,
+    ) -> Result<Value, &'static str> {
+        if !exact_keys(arguments, &[]) {
+            return Err("plugin_status_arguments_invalid");
+        }
+        facts.cancellation.ensure_open().map_err(|_| "cancelled")?;
+        let binding = self.host_binding()?;
+        self.require_durable_deployment_space(&binding)?;
+        let persistence = self
+            .inner
+            .persistence
+            .as_ref()
+            .ok_or("plugin_control_unconfigured")?;
+        let control = PluginControlStore::new(persistence);
+        self.sync_published_package_policy();
+        let current = control
+            .activation()
+            .map_err(super::plugin_admin::map_control)?;
+        let space = binding.deployment_space().to_string();
+        let tools = if current.graph_id.is_empty() {
+            Vec::new()
+        } else {
+            let lock = control
+                .load_lock(&current.graph_id)
+                .map_err(super::plugin_admin::map_control)?
+                .lock;
+            extension_tools_json(&lock)
+        };
+        let recent = control
+            .activation_history_recent_for_space(STATUS_HISTORY_LIMIT, &space)
+            .map_err(super::plugin_admin::map_control)?;
+        let mut history = Vec::new();
+        for entry in &recent {
+            let (rollbackable, reason, entry_tools) = match self.executable_lock(&entry.graph_id) {
+                Ok(lock) => {
+                    let entry_tools = extension_tools_json(&lock);
+                    match self.require_rollback_state_compatible(&lock, persistence) {
+                        Ok(()) => (true, None, entry_tools),
+                        Err(code) => (false, Some(code), entry_tools),
+                    }
+                }
+                Err(code) => (false, Some(code), Vec::new()),
+            };
+            history.push(json!({
+                "activation_id": format!("{space}.{}", entry.generation),
+                "generation": entry.generation,
+                "graph_id": entry.graph_id,
+                "tools": entry_tools,
+                "rollbackable": rollbackable,
+                "reason": reason,
+            }));
+        }
+        if current.generation > 0 {
+            history.push(json!({
+                "activation_id": format!("{space}.0"),
+                "generation": 0,
+                "graph_id": "",
+                "tools": [],
+                "rollbackable": true,
+                "reason": null,
+                "baseline": true,
+            }));
+        }
+        Ok(json!({
+            "deployment_space": space,
+            "generation": current.generation,
+            "activation_id": format!("{space}.{}", current.generation),
+            "graph_id": current.graph_id,
+            "tools": tools,
+            "history": history,
         }))
     }
 
@@ -1307,14 +2153,18 @@ impl AgentService {
             .ok_or("plugin_activate_arguments_invalid")?;
         facts.cancellation.ensure_open().map_err(|_| "cancelled")?;
         let binding = self.host_binding()?;
+        self.require_durable_deployment_space(&binding)?;
         let persistence = self
             .inner
             .persistence
             .as_ref()
             .ok_or("plugin_control_unconfigured")?;
         let row = plugin_approval_row(persistence, &approval_id)?;
-        if row_text(&row, 4) != Some(PLUGIN_STAGE_TOOL)
-            || row_text(&row, 2) != Some(facts.session_id.as_str())
+        let row_tool = row_text(&row, 4).unwrap_or_default().to_string();
+        if !matches!(
+            row_tool.as_str(),
+            PLUGIN_STAGE_TOOL | PLUGIN_DISABLE_TOOL | PLUGIN_ROLLBACK_TOOL
+        ) || row_text(&row, 2) != Some(facts.session_id.as_str())
         {
             return Err("plugin_approval_owner_mismatch");
         }
@@ -1332,7 +2182,7 @@ impl AgentService {
         if document.get("run_id").and_then(Value::as_str) != Some(facts.run_id.as_str()) {
             return Err("plugin_approval_run_mismatch");
         }
-        if document.get("kind").and_then(Value::as_str) != Some(PLUGIN_STAGE_TOOL)
+        if document.get("kind").and_then(Value::as_str) != Some(row_tool.as_str())
             || document.get("approval_id").and_then(Value::as_str) != Some(approval_id.as_str())
             || document.get("session_id").and_then(Value::as_str) != Some(facts.session_id.as_str())
             || document.get("deployment_space").and_then(Value::as_str)
@@ -1365,6 +2215,25 @@ impl AgentService {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let disabled_tool_name = document
+            .get("disabled_tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let source_graph_id = document
+            .get("source_graph_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let rollback_from_activation_id = document
+            .get("rollback_from_activation_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let rollback_from_generation = document
+            .get("rollback_from_generation")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let expected_generation = document
             .get("expected_generation")
             .and_then(Value::as_u64)
@@ -1374,23 +2243,56 @@ impl AgentService {
             .and_then(Value::as_u64)
             .ok_or("plugin_approval_invalid")?;
         let receipt_key = format!("plugin-publish:{approval_id}");
-        let fingerprint = format!(
-            "{{\"approval_id\":{},\"artifact_id\":{},\"deployment_space\":{},\"expected_generation\":{},\"graph_id\":{},\"package_id\":{},\"version\":{}}}",
-            json_escape(&approval_id),
-            json_escape(&artifact_id),
-            json_escape(binding.deployment_space()),
-            expected_generation,
-            json_escape(&graph_id),
-            json_escape(&package_id),
-            json_escape(&version),
-        );
+        let fingerprint = if row_tool == PLUGIN_DISABLE_TOOL {
+            format!(
+                "{{\"approval_id\":{},\"artifact_id\":{},\"deployment_space\":{},\"disabled_tool_name\":{},\"expected_generation\":{},\"graph_id\":{},\"kind\":{},\"package_id\":{},\"source_graph_id\":{},\"version\":{}}}",
+                json_escape(&approval_id),
+                json_escape(&artifact_id),
+                json_escape(binding.deployment_space()),
+                json_escape(&disabled_tool_name),
+                expected_generation,
+                json_escape(&graph_id),
+                json_escape(&row_tool),
+                json_escape(&package_id),
+                json_escape(&source_graph_id),
+                json_escape(&version),
+            )
+        } else if row_tool == PLUGIN_ROLLBACK_TOOL {
+            format!(
+                "{{\"approval_id\":{},\"deployment_space\":{},\"expected_generation\":{},\"graph_id\":{},\"kind\":{},\"rollback_from_activation_id\":{},\"rollback_from_generation\":{},\"source_graph_id\":{}}}",
+                json_escape(&approval_id),
+                json_escape(binding.deployment_space()),
+                expected_generation,
+                json_escape(&graph_id),
+                json_escape(&row_tool),
+                json_escape(&rollback_from_activation_id),
+                rollback_from_generation,
+                json_escape(&source_graph_id),
+            )
+        } else {
+            format!(
+                "{{\"approval_id\":{},\"artifact_id\":{},\"deployment_space\":{},\"expected_generation\":{},\"graph_id\":{},\"package_id\":{},\"version\":{}}}",
+                json_escape(&approval_id),
+                json_escape(&artifact_id),
+                json_escape(binding.deployment_space()),
+                expected_generation,
+                json_escape(&graph_id),
+                json_escape(&package_id),
+                json_escape(&version),
+            )
+        };
         let parsed = ParsedPluginApproval {
             approval_id,
+            kind: row_tool,
             graph_id,
             artifact_id,
             package_id,
             version,
             tool_name,
+            disabled_tool_name,
+            source_graph_id,
+            rollback_from_activation_id,
+            rollback_from_generation,
             expected_generation,
             binding_expires,
             deployment_space: binding.deployment_space().to_string(),
@@ -1426,11 +2328,16 @@ impl AgentService {
     ) -> Result<PluginPublishPreparation, &'static str> {
         let ParsedPluginApproval {
             approval_id,
+            kind,
             graph_id,
             artifact_id,
             package_id,
             version,
             tool_name,
+            disabled_tool_name,
+            source_graph_id,
+            rollback_from_activation_id,
+            rollback_from_generation,
             expected_generation,
             binding_expires,
             deployment_space,
@@ -1499,7 +2406,7 @@ impl AgentService {
             || resolver
                 .strip_prefix("telegram:")
                 .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()));
-        if !manual || !self.manual_approval_eligible(&facts.run_id, PLUGIN_STAGE_TOOL, &row_scope) {
+        if !manual || !self.manual_approval_eligible(&facts.run_id, &kind, &row_scope) {
             return Err("plugin_approval_not_user");
         }
         if row_int(&row, 11).is_some_and(|expiry| {
@@ -1512,6 +2419,9 @@ impl AgentService {
         let current = control
             .activation()
             .map_err(super::plugin_admin::map_control)?;
+        if !current.graph_id.is_empty() && current.deployment_space != deployment_space {
+            return Err("plugin_deployment_space_mismatch");
+        }
         if current.generation != expected_generation {
             return Err("plugin_activation_conflict");
         }
@@ -1553,41 +2463,145 @@ impl AgentService {
         {
             return Err("plugin_approval_invalid");
         }
-        let store = self.tool_store().ok_or("plugin_artifact_unavailable")?;
-        let installed = store
-            .read_installed(&artifact_id)
-            .map_err(|_| "plugin_artifact_unavailable")?;
-        let workspace_root = document
-            .get("workspace_root")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let package_dir_rel = document
-            .get("package_dir_rel")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let package_dir = Path::new(&workspace_root).join(&package_dir_rel);
-        let mut current_files = read_package_dir(&package_dir)?;
-        let manifest_bytes = current_files
-            .remove("manifest.yaml")
-            .ok_or("plugin_candidate_tampered")?;
-        current_files.remove("signature.ed25519");
-        let manifest_text =
-            String::from_utf8(manifest_bytes).map_err(|_| "plugin_candidate_tampered")?;
-        if current_files != installed.sources
-            || manifest_field(&manifest_text, "id").as_deref()
-                != Some(installed.manifest.id.as_str())
-            || manifest_field(&manifest_text, "version").as_deref()
-                != Some(installed.manifest.version.as_str())
-            || manifest_field(&manifest_text, "path").as_deref()
-                != Some(installed.manifest.entry.path.as_str())
-        {
-            return Err("plugin_candidate_tampered");
+        if kind == PLUGIN_DISABLE_TOOL {
+            if crate::plugins::extension::name_is_reserved(&disabled_tool_name) {
+                return Err("plugin_tool_builtin");
+            }
+            if current.graph_id != source_graph_id {
+                return Err("plugin_approval_invalid");
+            }
+            let current_lock = control
+                .load_lock(&source_graph_id)
+                .map_err(super::plugin_admin::map_control)?
+                .lock;
+            if current_lock.graph_id != source_graph_id {
+                return Err("plugin_graph_missing");
+            }
+            let current_extensions = extensions_of(&current_lock);
+            let target = current_extensions
+                .iter()
+                .find(|extension| extension.name == disabled_tool_name)
+                .ok_or("plugin_tool_not_found")?;
+            let target_package = current_lock
+                .packages
+                .iter()
+                .find(|package| package.id == target.package_id)
+                .ok_or("plugin_artifact_unavailable")?;
+            if target.package_id != package_id
+                || target.artifact_id != artifact_id
+                || target.name != tool_name
+                || target_package.version != version
+            {
+                return Err("plugin_approval_invalid");
+            }
+            let embedding_id = crate::runtime::native_tools::EMBEDDING_PACKAGE_ID;
+            let ref_of =
+                |package: &crate::plugins::LockedPackage| crate::plugins::PackageArtifactRef {
+                    package_id: package.id.clone(),
+                    version: package.version.clone(),
+                    kind: package.kind.clone(),
+                    artifact_id: package.artifact_id.clone(),
+                };
+            let mut expected_refs = Vec::new();
+            let embedding_package = current_lock
+                .packages
+                .iter()
+                .find(|package| package.id == embedding_id)
+                .ok_or("plugin_artifact_unavailable")?;
+            expected_refs.push(ref_of(embedding_package));
+            for extension in current_extensions
+                .iter()
+                .filter(|extension| extension.name != disabled_tool_name)
+            {
+                let package = current_lock
+                    .packages
+                    .iter()
+                    .find(|package| package.id == extension.package_id)
+                    .ok_or("plugin_artifact_unavailable")?;
+                expected_refs.push(ref_of(package));
+            }
+            if sorted_refs(&expected_refs) != sorted_refs(&refs) {
+                return Err("plugin_approval_invalid");
+            }
+            let remaining_names: Vec<String> = current_extensions
+                .iter()
+                .filter(|extension| extension.name != disabled_tool_name)
+                .map(|extension| extension.name.clone())
+                .collect();
+            let candidate_names: Vec<String> = extensions_of(&lock)
+                .iter()
+                .map(|extension| extension.name.clone())
+                .collect();
+            if candidate_names != remaining_names {
+                return Err("plugin_approval_invalid");
+            }
+            self.ensure_current(&lock)?;
+        } else if kind == PLUGIN_ROLLBACK_TOOL {
+            let canonical_activation_id = format!("{deployment_space}.{rollback_from_generation}");
+            if rollback_from_activation_id != canonical_activation_id || source_graph_id != graph_id
+            {
+                return Err("plugin_approval_invalid");
+            }
+            if rollback_from_generation == 0 {
+                let embedding_id = crate::runtime::native_tools::EMBEDDING_PACKAGE_ID;
+                match &lock.harness_selection {
+                    HarnessSelection::ToolOnly { tool_package } if tool_package == embedding_id => {
+                    }
+                    _ => return Err("plugin_approval_invalid"),
+                }
+                if refs.len() != 1 || refs[0].package_id != embedding_id {
+                    return Err("plugin_approval_invalid");
+                }
+            } else {
+                let entry = control
+                    .activation_history_entry_for_space(rollback_from_generation, &deployment_space)
+                    .map_err(super::plugin_admin::map_control)?
+                    .ok_or("plugin_activation_missing")?;
+                if entry.graph_id != graph_id {
+                    return Err("plugin_approval_invalid");
+                }
+            }
+            self.require_rollback_state_compatible(&lock, persistence)?;
+            self.ensure_current(&lock)?;
+        } else if kind == PLUGIN_STAGE_TOOL {
+            let store = self.tool_store().ok_or("plugin_artifact_unavailable")?;
+            let installed = store
+                .read_installed(&artifact_id)
+                .map_err(|_| "plugin_artifact_unavailable")?;
+            let workspace_root = document
+                .get("workspace_root")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let package_dir_rel = document
+                .get("package_dir_rel")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let package_dir = Path::new(&workspace_root).join(&package_dir_rel);
+            let mut current_files = read_package_dir(&package_dir)?;
+            let manifest_bytes = current_files
+                .remove("manifest.yaml")
+                .ok_or("plugin_candidate_tampered")?;
+            current_files.remove("signature.ed25519");
+            let manifest_text =
+                String::from_utf8(manifest_bytes).map_err(|_| "plugin_candidate_tampered")?;
+            if current_files != installed.sources
+                || manifest_field(&manifest_text, "id").as_deref()
+                    != Some(installed.manifest.id.as_str())
+                || manifest_field(&manifest_text, "version").as_deref()
+                    != Some(installed.manifest.version.as_str())
+                || manifest_field(&manifest_text, "path").as_deref()
+                    != Some(installed.manifest.entry.path.as_str())
+            {
+                return Err("plugin_candidate_tampered");
+            }
+            self.ensure_current(&lock)?;
+        } else {
+            return Err("plugin_approval_invalid");
         }
-        self.ensure_current(&lock)?;
         let generation = expected_generation + 1;
-        let receipt = json!({
+        let mut receipt = json!({
             "receipt_version": 1,
             "deployment_space": deployment_space,
             "graph_id": graph_id,
@@ -1603,6 +2617,24 @@ impl AgentService {
             "request_fingerprint": fingerprint,
             "published_at_ms": now_ms(),
         });
+        if let Some(object) = receipt.as_object_mut() {
+            object.insert("kind".to_string(), json!(kind));
+            if kind == PLUGIN_DISABLE_TOOL {
+                object.insert("disabled_tool_name".to_string(), json!(disabled_tool_name));
+                object.insert("source_graph_id".to_string(), json!(source_graph_id));
+            }
+            if kind == PLUGIN_ROLLBACK_TOOL {
+                object.insert(
+                    "rollback_from_activation_id".to_string(),
+                    json!(rollback_from_activation_id),
+                );
+                object.insert(
+                    "rollback_from_generation".to_string(),
+                    json!(rollback_from_generation),
+                );
+                object.insert("source_graph_id".to_string(), json!(source_graph_id));
+            }
+        }
         Ok(PluginPublishPreparation::Prepared(Box::new(
             PreparedPluginPublish {
                 graph_id,

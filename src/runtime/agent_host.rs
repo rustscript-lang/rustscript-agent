@@ -3095,6 +3095,9 @@ impl AgentHostState {
         }
         if tool_name == crate::service::plugin_evolution::PLUGIN_STAGE_TOOL
             || tool_name == crate::service::plugin_evolution::PLUGIN_ACTIVATE_TOOL
+            || tool_name == crate::service::plugin_evolution::PLUGIN_STATUS_TOOL
+            || tool_name == crate::service::plugin_evolution::PLUGIN_DISABLE_TOOL
+            || tool_name == crate::service::plugin_evolution::PLUGIN_ROLLBACK_TOOL
         {
             // Host-provided control tools use their own durable settlement,
             // like ACP delegation, and require a durable provider parent.

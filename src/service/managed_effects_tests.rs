@@ -6290,7 +6290,7 @@ pub fn run(context: map) -> map {
             })
             .collect();
         let active = control
-            .activate(&chain.graph_a, chain.generation_a, &refs)
+            .activate_for_space(&chain.graph_a, chain.generation_a, &refs, "owner-space")
             .unwrap();
         assert_eq!(active.generation, chain.generation_a + 1);
         assert_ne!(
@@ -6496,7 +6496,7 @@ pub fn run(context: map) -> map {
             })
             .collect();
         let active = control
-            .activate(&chain.graph_a, chain.generation_a, &refs)
+            .activate_for_space(&chain.graph_a, chain.generation_a, &refs, "owner-space")
             .unwrap();
         assert_eq!(active.generation, chain.generation_a + 1);
         assert_ne!(

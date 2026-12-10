@@ -146,7 +146,7 @@ pub fn storage_approval_expire(db_id: resource<sqlite.connection>, payload_json:
     let has_run: bool = input.run_id.copy().length > 0;
     let mut statements: array<SqliteStatement> = [];
     statements[statements.length] = {
-        sql: "DELETE FROM plugin_graph_refs WHERE owner_kind = 'run' AND owner_id IN (SELECT id FROM approvals WHERE tool_name = 'plugin_stage' AND state = 'pending' AND expires_at_ms > 0 AND expires_at_ms <= ?)",
+        sql: "DELETE FROM plugin_graph_refs WHERE owner_kind = 'run' AND owner_id IN (SELECT id FROM approvals WHERE tool_name IN ('plugin_stage', 'plugin_disable', 'plugin_rollback') AND state = 'pending' AND expires_at_ms > 0 AND expires_at_ms <= ?)",
         params: Some([sql_int(input.now_ms.copy())]),
         query: Some(false),
         limits: Some(sql_limits(128, 1048576)),
@@ -159,7 +159,7 @@ pub fn storage_approval_expire(db_id: resource<sqlite.connection>, payload_json:
     };
     if has_run {
         statements[statements.length] = {
-            sql: "DELETE FROM plugin_graph_refs WHERE owner_kind = 'run' AND owner_id IN (SELECT id FROM approvals WHERE tool_name = 'plugin_stage' AND state = 'pending' AND run_id = ? AND (? = 1 OR (expires_at_ms > 0 AND expires_at_ms <= ?)))",
+            sql: "DELETE FROM plugin_graph_refs WHERE owner_kind = 'run' AND owner_id IN (SELECT id FROM approvals WHERE tool_name IN ('plugin_stage', 'plugin_disable', 'plugin_rollback') AND state = 'pending' AND run_id = ? AND (? = 1 OR (expires_at_ms > 0 AND expires_at_ms <= ?)))",
             params: Some([sql_text(input.run_id.copy()), sql_int(input.force.copy()), sql_int(input.now_ms.copy())]),
             query: Some(false),
             limits: Some(sql_limits(128, 1048576)),

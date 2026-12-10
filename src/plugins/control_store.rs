@@ -82,6 +82,13 @@ impl PluginControlError {
     fn invalid_ref() -> Self {
         Self::new("plugin_ref_invalid", "plugin graph reference is invalid")
     }
+
+    fn deployment_space_mismatch() -> Self {
+        Self::new(
+            "plugin_deployment_space_mismatch",
+            "plugin deployment space does not match the stored deployment space",
+        )
+    }
 }
 
 impl std::fmt::Display for PluginControlError {
@@ -123,6 +130,7 @@ pub struct ActivationPointer {
     pub graph_id: String,
     pub generation: u64,
     pub updated_at_ms: u64,
+    pub deployment_space: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +139,7 @@ pub struct ActivationHistoryEntry {
     pub generation: u64,
     pub previous_graph_id: String,
     pub activated_at_ms: u64,
+    pub deployment_space: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,21 +332,57 @@ impl<'a> PluginControlStore<'a> {
             .collect()
     }
 
-    pub fn activate(
+    /// Crate-private legacy activation for a deployment with no
+    /// deployment space configured anywhere: no in-memory plugin-control
+    /// binding and no durable binding row. This is not a public entry
+    /// point. The storage transaction still refuses the write whenever
+    /// a binding row exists or the pointer carries a non-empty space at
+    /// transaction time, so a first bind committed in the window before
+    /// the transaction executes cannot be bypassed. Production callers
+    /// that have a configured or durable space must use
+    /// `activate_for_space` instead.
+    pub(crate) fn activate_unconfigured(
         &self,
         graph_id: &str,
         expected_generation: u64,
         refs: &[PackageArtifactRef],
     ) -> Result<ActivationPointer, PluginControlError> {
-        self.activate_inner(graph_id, expected_generation, refs, None)
+        self.activate_inner(graph_id, expected_generation, refs, None, None)
     }
 
-    /// Activation in the same `plugin.activate` transaction as the durable
-    /// publication receipt. The receipt row is written only when the history
-    /// and pointer writes succeed, keyed by the canonical request key, so a
-    /// lost acknowledgement is resolved by reading that row by key only.
+    /// Activation bound to one durable deployment space: the storage
+    /// transaction refuses to write history or the pointer when the stored
+    /// binding (or a space-carrying pointer) names another space. An empty
+    /// space is never a valid bound activation and is refused here before
+    /// any storage command is issued.
+    pub fn activate_for_space(
+        &self,
+        graph_id: &str,
+        expected_generation: u64,
+        refs: &[PackageArtifactRef],
+        deployment_space: &str,
+    ) -> Result<ActivationPointer, PluginControlError> {
+        if deployment_space.is_empty() {
+            self.persistence.abort_plugin_control_precommit_gate();
+            return Err(PluginControlError::deployment_space_mismatch());
+        }
+        self.activate_inner(
+            graph_id,
+            expected_generation,
+            refs,
+            None,
+            Some(deployment_space.to_string()),
+        )
+    }
+
+    /// Receipt activation bound to one durable deployment space. The
+    /// receipt row is written in the same `plugin.activate` transaction
+    /// only when the history and pointer writes succeed, keyed by the
+    /// canonical request key, so a lost acknowledgement is resolved by
+    /// reading that row by key only. There is no unspaced receipt
+    /// activation entry point.
     #[allow(clippy::too_many_arguments)]
-    pub fn activate_with_receipt(
+    pub fn activate_with_receipt_for_space(
         &self,
         graph_id: &str,
         expected_generation: u64,
@@ -346,7 +391,12 @@ impl<'a> PluginControlStore<'a> {
         receipt_fingerprint: &str,
         receipt_approval_id: &str,
         receipt: &Value,
+        deployment_space: &str,
     ) -> Result<ActivationPointer, PluginControlError> {
+        if deployment_space.is_empty() {
+            self.persistence.abort_plugin_control_precommit_gate();
+            return Err(PluginControlError::deployment_space_mismatch());
+        }
         self.activate_inner(
             graph_id,
             expected_generation,
@@ -357,6 +407,7 @@ impl<'a> PluginControlStore<'a> {
                 receipt_approval_id.to_string(),
                 receipt.clone(),
             )),
+            Some(deployment_space.to_string()),
         )
     }
 
@@ -397,6 +448,7 @@ impl<'a> PluginControlStore<'a> {
         expected_generation: u64,
         refs: &[PackageArtifactRef],
         receipt: Option<(String, String, String, Value)>,
+        deployment_space: Option<String>,
     ) -> Result<ActivationPointer, PluginControlError> {
         let attempt = self.persistence.begin_plugin_activate_receipt_attempt();
         let loaded = match self.load_lock(graph_id) {
@@ -444,6 +496,7 @@ impl<'a> PluginControlStore<'a> {
                 "package_count": refs.len(),
                 "now_ms": now,
                 "failpoint": self.failpoint(),
+                "deployment_space": deployment_space,
                 "receipt_key": receipt_key,
                 "receipt_fingerprint": receipt_fingerprint,
                 "receipt_approval_id": receipt_approval_id,
@@ -469,17 +522,69 @@ impl<'a> PluginControlStore<'a> {
                 graph_id: String::new(),
                 generation: 0,
                 updated_at_ms: 0,
+                deployment_space: String::new(),
             });
         };
         Ok(ActivationPointer {
             graph_id: text_at(row, 0)?,
             generation: int_at(row, 1)?,
             updated_at_ms: int_at(row, 2)?,
+            deployment_space: text_at(row, 3).unwrap_or_default(),
         })
     }
 
-    pub fn activation_history(&self) -> Result<Vec<ActivationHistoryEntry>, PluginControlError> {
-        let data = self.command("plugin.activation_history", &json!({}))?;
+    /// The durable singleton deployment-space binding, if one was ever
+    /// bound. `Ok(None)` means no binding row exists yet (a legacy store
+    /// before its first bind).
+    pub fn deployment_space(&self) -> Result<Option<String>, PluginControlError> {
+        let data = self.command("plugin.deployment_space_get", &json!({}))?;
+        let rows = storage_rows(&data)?;
+        rows.first()
+            .map(|row| text_at(row, 0))
+            .transpose()
+            .map(|space| space.filter(|space| !space.is_empty()))
+    }
+
+    /// Binds the singleton deployment space durably, backfilling legacy
+    /// empty-space pointer/history rows on the first successful bind.
+    /// Returns the space actually stored. When the store is already bound
+    /// to another space, or an unbound store's pointer/history already
+    /// carries another non-empty space, the storage transaction writes
+    /// nothing (no binding row is inserted) and this returns
+    /// `plugin_deployment_space_mismatch`.
+    pub fn bind_deployment_space(&self, space: &str) -> Result<String, PluginControlError> {
+        if space.is_empty() || space.len() > 128 {
+            return Err(PluginControlError::invalid());
+        }
+        let data = self.command(
+            "plugin.deployment_space_bind",
+            &json!({ "deployment_space": space, "now_ms": now_ms() }),
+        )?;
+        data.get("deployment_space")
+            .and_then(Value::as_str)
+            .filter(|stored| !stored.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(PluginControlError::unavailable)
+    }
+
+    pub fn activation_history_for_space(
+        &self,
+        deployment_space: &str,
+    ) -> Result<Vec<ActivationHistoryEntry>, PluginControlError> {
+        if deployment_space.is_empty() {
+            return Err(PluginControlError::deployment_space_mismatch());
+        }
+        self.activation_history_query(deployment_space)
+    }
+
+    fn activation_history_query(
+        &self,
+        deployment_space: &str,
+    ) -> Result<Vec<ActivationHistoryEntry>, PluginControlError> {
+        let data = self.command(
+            "plugin.activation_history",
+            &json!({ "deployment_space": deployment_space }),
+        )?;
         storage_rows(&data)?
             .iter()
             .map(|row| {
@@ -488,6 +593,82 @@ impl<'a> PluginControlStore<'a> {
                     generation: int_at(row, 1)?,
                     previous_graph_id: text_at(row, 2)?,
                     activated_at_ms: int_at(row, 3)?,
+                    deployment_space: text_at(row, 4).unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    /// Exact committed history row for one generation. Rollback target
+    /// verification uses this point query so a recent generation cannot be
+    /// missed by the capped ascending full-history window.
+    pub fn activation_history_entry_for_space(
+        &self,
+        generation: u64,
+        deployment_space: &str,
+    ) -> Result<Option<ActivationHistoryEntry>, PluginControlError> {
+        if deployment_space.is_empty() {
+            return Err(PluginControlError::deployment_space_mismatch());
+        }
+        self.activation_history_entry_query(generation, deployment_space)
+    }
+
+    fn activation_history_entry_query(
+        &self,
+        generation: u64,
+        deployment_space: &str,
+    ) -> Result<Option<ActivationHistoryEntry>, PluginControlError> {
+        let generation = i64::try_from(generation).map_err(|_| PluginControlError::invalid())?;
+        let data = self.command(
+            "plugin.activation_history_entry",
+            &json!({ "generation": generation, "deployment_space": deployment_space }),
+        )?;
+        let rows = storage_rows(&data)?;
+        rows.first()
+            .map(|row| {
+                Ok(ActivationHistoryEntry {
+                    graph_id: text_at(row, 0)?,
+                    generation: int_at(row, 1)?,
+                    previous_graph_id: text_at(row, 2)?,
+                    activated_at_ms: int_at(row, 3)?,
+                    deployment_space: text_at(row, 4).unwrap_or_default(),
+                })
+            })
+            .transpose()
+    }
+
+    /// Bounded newest-first history window for status reporting. The
+    /// storage side clamps the limit to its shared row cap.
+    pub fn activation_history_recent_for_space(
+        &self,
+        limit: u64,
+        deployment_space: &str,
+    ) -> Result<Vec<ActivationHistoryEntry>, PluginControlError> {
+        if deployment_space.is_empty() {
+            return Err(PluginControlError::deployment_space_mismatch());
+        }
+        self.activation_history_recent_query(limit, deployment_space)
+    }
+
+    fn activation_history_recent_query(
+        &self,
+        limit: u64,
+        deployment_space: &str,
+    ) -> Result<Vec<ActivationHistoryEntry>, PluginControlError> {
+        let limit = i64::try_from(limit.min(512)).map_err(|_| PluginControlError::invalid())?;
+        let data = self.command(
+            "plugin.activation_history_recent",
+            &json!({ "limit": limit, "deployment_space": deployment_space }),
+        )?;
+        storage_rows(&data)?
+            .iter()
+            .map(|row| {
+                Ok(ActivationHistoryEntry {
+                    graph_id: text_at(row, 0)?,
+                    generation: int_at(row, 1)?,
+                    previous_graph_id: text_at(row, 2)?,
+                    activated_at_ms: int_at(row, 3)?,
+                    deployment_space: text_at(row, 4).unwrap_or_default(),
                 })
             })
             .collect()
@@ -531,9 +712,15 @@ impl<'a> PluginControlStore<'a> {
     /// path; every verified narrow topology that `SupportedManagedTopology`
     /// accepts for activation and execution also revokes here: the phase-A
     /// tool plus pure-leaf star, the S1/S2 delegation link, and the solo
-    /// signed stateless tool. Revocation tombstones the graph id only and
-    /// never grants execution: the manifest and sources are re-verified at
-    /// prepare time before anything runs.
+    /// signed stateless tool. A `ToolExtensions` graph (embedding tool plus
+    /// pure leaf extensions, the shape `plugin_evolution` publishes) revokes
+    /// through its own independent validation below, which re-checks lock
+    /// integrity, every verified package capture, graph/package identity,
+    /// empty edges and every locked extension descriptor against its
+    /// artifact. Revocation tombstones the graph id only and never grants
+    /// execution: the manifest and sources are re-verified at prepare time
+    /// before anything runs, and `SupportedManagedTopology` still refuses
+    /// `ToolExtensions` for execution.
     pub fn revoke_graph(
         &self,
         packages: &super::PackageStore,
@@ -556,7 +743,8 @@ impl<'a> PluginControlStore<'a> {
             .read_installed(&package.artifact_id)
             .map_err(|_| PluginControlError::invalid())?;
         // Verified capture of every locked package for the shared supported-
-        // topology predicate (leaf star, S1/S2 delegation, solo signed tool).
+        // topology predicate (leaf star, S1/S2 delegation, solo signed tool)
+        // and for the ToolExtensions revocation predicate below.
         let installed_selected: Vec<super::store::InstalledPackage> = loaded
             .lock
             .packages
@@ -566,10 +754,12 @@ impl<'a> PluginControlStore<'a> {
             .map_err(|_| PluginControlError::invalid())?;
         let selected_refs: Vec<&super::store::InstalledPackage> =
             installed_selected.iter().collect();
-        if installed.manifest.id != package.id
-            || super::SupportedManagedTopology::validate(&loaded.lock, &installed, &selected_refs)
-                .is_none()
-        {
+        let supported_topology = installed.manifest.id == package.id
+            && super::SupportedManagedTopology::validate(&loaded.lock, &installed, &selected_refs)
+                .is_some();
+        let tool_extensions_topology = installed.manifest.id == package.id
+            && validate_tool_extensions_for_revocation(&loaded.lock, &installed, &selected_refs);
+        if !supported_topology && !tool_extensions_topology {
             return Err(PluginControlError::invalid());
         }
         if installed.trust == super::PackageTrust::EmbeddingOwnedBuiltin {
@@ -780,6 +970,125 @@ impl<'a> PluginControlStore<'a> {
     }
 }
 
+/// Independent revocation predicate for a `ToolExtensions` graph. This does
+/// not widen execution: `SupportedManagedTopology::validate` still refuses
+/// this selection, and prepare re-verifies every package before anything
+/// runs. Revocation itself only tombstones the graph id, so the predicate
+/// mirrors the resolution-time shape exactly: the embedding-owned tool plus
+/// one to `MAX_EXTENSIONS` pure leaf extensions, no edges, no dependencies,
+/// every locked package row identical to its verified capture, and every
+/// locked extension descriptor identical to the descriptor its artifact
+/// captures. Anything else refuses revocation through this path.
+fn validate_tool_extensions_for_revocation(
+    lock: &GraphLock,
+    tool: &super::store::InstalledPackage,
+    selected: &[&super::store::InstalledPackage],
+) -> bool {
+    use std::collections::BTreeSet;
+    let super::resolve::HarnessSelection::ToolExtensions {
+        tool_package,
+        extensions,
+    } = &lock.harness_selection
+    else {
+        return false;
+    };
+    if tool_package != crate::runtime::native_tools::EMBEDDING_PACKAGE_ID
+        || tool.manifest.id != *tool_package
+        || tool.trust != super::PackageTrust::EmbeddingOwnedBuiltin
+        || extensions.is_empty()
+        || extensions.len() > super::extension::MAX_EXTENSIONS
+        || !lock.edges.is_empty()
+        || lock.packages.len() != extensions.len() + 1
+        || lock
+            .packages
+            .iter()
+            .filter(|package| package.id == *tool_package)
+            .count()
+            != 1
+    {
+        return false;
+    }
+    // Every locked package row must be the verified capture selected for
+    // this graph, with no dependencies that would imply an unsupported edge.
+    for locked in &lock.packages {
+        let Some(installed) = selected
+            .iter()
+            .copied()
+            .find(|package| package.manifest.id == locked.id)
+        else {
+            return false;
+        };
+        if installed.artifact_id != locked.artifact_id
+            || installed.manifest.version != locked.version
+            || installed.manifest.kind != locked.kind
+            || !installed.manifest.dependencies.is_empty()
+        {
+            return false;
+        }
+    }
+    let mut seen_names = BTreeSet::new();
+    let mut seen_packages = BTreeSet::new();
+    for extension in extensions {
+        if extension.package_id == *tool_package
+            || !seen_names.insert(extension.name.clone())
+            || !seen_packages.insert(extension.package_id.clone())
+        {
+            return false;
+        }
+        let Some(package) = selected
+            .iter()
+            .copied()
+            .find(|package| package.manifest.id == extension.package_id)
+        else {
+            return false;
+        };
+        let Some(locked) = lock
+            .packages
+            .iter()
+            .find(|package| package.id == extension.package_id)
+        else {
+            return false;
+        };
+        if extension.artifact_id != locked.artifact_id
+            || extension.artifact_id != package.artifact_id
+            || package.trust == super::PackageTrust::EmbeddingOwnedBuiltin
+        {
+            return false;
+        }
+        let Ok((name, description, parameters)) =
+            super::extension::validate_pure_extension(package)
+        else {
+            return false;
+        };
+        if extension.name != name
+            || extension.description != description
+            || extension.parameters != parameters
+            || extension.entry != package.manifest.entry.path
+            || extension.export != package.manifest.entry.export
+        {
+            return false;
+        }
+        // The locked closure must carry the extension entry with no effects,
+        // exactly as the pure-extension manifest declares.
+        if !lock
+            .closure
+            .iter()
+            .any(|item| item.package == extension.package_id && item.entry == extension.export)
+        {
+            return false;
+        }
+        if lock
+            .closure
+            .iter()
+            .filter(|item| item.package == extension.package_id)
+            .any(|item| !item.effects.is_empty())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn activation_receipt(data: &Value) -> Result<ActivationPointer, PluginControlError> {
     Ok(ActivationPointer {
         graph_id: data
@@ -789,6 +1098,11 @@ fn activation_receipt(data: &Value) -> Result<ActivationPointer, PluginControlEr
             .ok_or_else(PluginControlError::unavailable)?,
         generation: json_u64(data.get("generation"))?,
         updated_at_ms: json_u64(data.get("updated_at_ms"))?,
+        deployment_space: data
+            .get("deployment_space")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -911,6 +1225,7 @@ fn map_storage(err: crate::gateway::store::StorageError) -> PluginControlError {
             PluginControlError::new("plugin_graph_pin_required", "tool graph pin is required")
         }
         "plugin_ref_invalid" => PluginControlError::invalid_ref(),
+        "plugin_deployment_space_mismatch" => PluginControlError::deployment_space_mismatch(),
         crate::gateway::store::PLUGIN_CONTROL_FIXTURE_ABORTED => {
             PluginControlError::fixture_aborted()
         }

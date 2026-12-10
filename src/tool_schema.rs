@@ -57,7 +57,7 @@ pub(crate) fn acp_delegation_descriptor() -> ToolDescriptor {
     )
 }
 
-/// Host-provided plugin evolution control tools. Off by default: neither
+/// Host-provided plugin evolution control tools. Off by default: no
 /// descriptor is registered until the trusted host installs the capability,
 /// so a disabled deployment neither advertises nor resolves them.
 pub(crate) fn plugin_stage_descriptor() -> ToolDescriptor {
@@ -90,6 +90,62 @@ pub(crate) fn plugin_activate_descriptor() -> ToolDescriptor {
             "required": ["approval_id"],
             "properties": {
                 "approval_id": { "type": "string", "minLength": 1, "maxLength": 512 }
+            }
+        }),
+    )
+}
+
+/// Read-only status of the bound deployment space: current generation and
+/// tools, plus a bounded history window whose entries say whether each
+/// historical activation can still be rolled back to and why not.
+pub(crate) fn plugin_status_descriptor() -> ToolDescriptor {
+    ToolDescriptor::new(
+        crate::service::plugin_evolution::PLUGIN_STATUS_TOOL,
+        "Report the current plugin generation, its extension tools, and bounded rollback history with per-target rollbackable reasons. Read-only; publishes nothing.",
+        Toolset::PLUGIN_EVOLUTION,
+        "execute",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [],
+            "properties": {}
+        }),
+    )
+}
+
+/// Human-approved disablement of one extension tool, published as a new
+/// generation that keeps every other extension and the builtin dispatcher.
+pub(crate) fn plugin_disable_descriptor() -> ToolDescriptor {
+    ToolDescriptor::new(
+        crate::service::plugin_evolution::PLUGIN_DISABLE_TOOL,
+        "Disable one plugin extension tool by name after exact human approval. Publishes a new generation without that tool; other extensions and builtin tools remain.",
+        Toolset::PLUGIN_EVOLUTION,
+        "execute",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["tool_name"],
+            "properties": {
+                "tool_name": { "type": "string", "minLength": 1, "maxLength": 128 }
+            }
+        }),
+    )
+}
+
+/// Human-approved rollback to one committed historical activation,
+/// published as a new generation matching that activation's graph.
+pub(crate) fn plugin_rollback_descriptor() -> ToolDescriptor {
+    ToolDescriptor::new(
+        crate::service::plugin_evolution::PLUGIN_ROLLBACK_TOOL,
+        "Roll back to a committed historical plugin activation by its activation id after exact human approval. Publishes a new generation matching that activation; existing runs keep their pins.",
+        Toolset::PLUGIN_EVOLUTION,
+        "execute",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["activation_id"],
+            "properties": {
+                "activation_id": { "type": "string", "minLength": 1, "maxLength": 128 }
             }
         }),
     )

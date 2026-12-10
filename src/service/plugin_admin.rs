@@ -328,6 +328,15 @@ impl AgentService {
         if self.inner.persistence.is_none() {
             return Err("plugin control requires the native package store".into());
         }
+        // Durable space gate at open: the store's singleton binding must be
+        // this space (first bind creates it and backfills legacy rows). A
+        // mismatch refuses before any in-process binding is published and
+        // writes nothing.
+        {
+            let persistence = self.inner.persistence.as_ref().expect("checked above");
+            ensure_durable_deployment_space(persistence, &deployment_space)
+                .map_err(|code| code.to_string())?;
+        }
         let mut slot = lock_mut(&self.inner.plugin_control);
         *slot = Some(PluginControlBinding {
             authorization: authorization.clone(),
@@ -372,10 +381,41 @@ impl AgentService {
         lock_ref(&self.inner.plugin_control).is_some()
     }
 
+    /// Fails closed unless the durable store binding equals the configured
+    /// deployment space. The bind operation is idempotent for the matching
+    /// space (and backfills legacy empty-space rows on first bind), and
+    /// writes nothing on mismatch.
+    pub(crate) fn require_durable_deployment_space(
+        &self,
+        binding: &PluginControlBinding,
+    ) -> Result<(), &'static str> {
+        let persistence = self
+            .inner
+            .persistence
+            .as_ref()
+            .ok_or("plugin_control_unconfigured")?;
+        ensure_durable_deployment_space(persistence, binding.deployment_space())
+    }
+
+    /// The configured plugin-control deployment space from the published
+    /// in-memory binding, if any. Publishing a binding re-verifies the
+    /// durable singleton binding first (`bind_plugin_control`), and the
+    /// durable binding is immutable afterwards, so this cheap read is
+    /// sufficient on hot paths such as admission; plugin-control routes
+    /// still re-verify durably per operation. `None` means no plugin
+    /// control is configured on this service; callers must not invent a
+    /// space in that case.
+    pub(crate) fn configured_deployment_space(&self) -> Option<String> {
+        lock_ref(&self.inner.plugin_control)
+            .as_ref()
+            .map(|binding| binding.deployment_space().to_string())
+    }
+
     pub(crate) fn install_controlled_plugin(&self, body: &Value) -> Result<Value, &'static str> {
         let binding = self.host_binding()?;
         let request: InstallBody = parse_body(body)?;
         self.require_space(&binding, &request.deployment_space)?;
+        self.require_durable_deployment_space(&binding)?;
         let package = controlled_package(&binding.source_root, &request.package)?;
         let store = self.tool_store().ok_or("plugin_artifact_unavailable")?;
         let revision = store
@@ -396,6 +436,7 @@ impl AgentService {
         let binding = self.host_binding()?;
         let request: ResolveBody = parse_body(body)?;
         self.require_space(&binding, &request.deployment_space)?;
+        self.require_durable_deployment_space(&binding)?;
         if request.roots.is_empty() || request.tool_package.is_empty() {
             return Err("plugin_id_invalid");
         }
@@ -482,7 +523,9 @@ impl AgentService {
             code,
             compile: None,
         };
-        let _binding = self.host_binding().map_err(fail)?;
+        let binding = self.host_binding().map_err(fail)?;
+        self.require_durable_deployment_space(&binding)
+            .map_err(fail)?;
         let lock = self.executable_lock(graph_id).map_err(fail)?;
         let store = self
             .tool_store()
@@ -505,7 +548,8 @@ impl AgentService {
     }
 
     pub(crate) fn plugin_graph_view(&self, graph_id: &str) -> Result<Value, &'static str> {
-        let _binding = self.host_binding()?;
+        let binding = self.host_binding()?;
+        self.require_durable_deployment_space(&binding)?;
         validate_public_id(graph_id)?;
         let persistence = self
             .inner
@@ -525,6 +569,7 @@ impl AgentService {
         let binding = self.host_binding()?;
         let request: ActivateBody = parse_body(body)?;
         self.require_space(&binding, &request.deployment_space)?;
+        self.require_durable_deployment_space(&binding)?;
         validate_public_id(&request.graph_id)?;
         let lock = self.prepared_lock(&request.graph_id)?;
         if self.inner.config.managed_workspace.is_some()
@@ -543,10 +588,11 @@ impl AgentService {
             .ok_or("plugin_control_unconfigured")?;
         let control = PluginControlStore::new(persistence);
         let receipt = control
-            .activate(
+            .activate_for_space(
                 &lock.graph_id,
                 request.expected_generation,
                 &artifact_refs(&lock),
+                binding.deployment_space(),
             )
             .map_err(map_control)?;
         let body = activation_body(&binding.deployment_space, &receipt);
@@ -563,18 +609,8 @@ impl AgentService {
             return Err("plugin_id_invalid");
         }
         let generation = parse_activation_id(&binding.deployment_space, activation_id)?;
-        let persistence = self
-            .inner
-            .persistence
-            .as_ref()
-            .ok_or("plugin_control_unconfigured")?;
-        let control = PluginControlStore::new(persistence);
-        let history = control.activation_history().map_err(map_control)?;
-        let entry = history
-            .iter()
-            .find(|entry| entry.generation == generation)
-            .ok_or("plugin_activation_missing")?;
-        let lock = self.prepared_lock(&entry.graph_id)?;
+        self.require_durable_deployment_space(&binding)?;
+        let lock = self.rollback_target_lock(generation)?;
         if self.inner.config.managed_workspace.is_some()
             && matches!(
                 lock.harness_selection,
@@ -583,16 +619,87 @@ impl AgentService {
         {
             return Err("managed_tool_extensions_unsupported");
         }
-        self.ensure_current(&lock)?;
-        self.require_rollback_state_compatible(&lock, persistence)?;
+        let persistence = self
+            .inner
+            .persistence
+            .as_ref()
+            .ok_or("plugin_control_unconfigured")?;
+        let control = PluginControlStore::new(persistence);
+        // One CAS read: the activation transaction itself re-checks the
+        // expected generation, so a concurrent publication loses here
+        // instead of being chased onto the newer generation.
         let current = control.activation().map_err(map_control)?;
         let receipt = control
-            .activate(&lock.graph_id, current.generation, &artifact_refs(&lock))
+            .activate_for_space(
+                &lock.graph_id,
+                current.generation,
+                &artifact_refs(&lock),
+                binding.deployment_space(),
+            )
             .map_err(map_control)?;
         if receipt.generation <= current.generation {
             return Err("plugin_activation_conflict");
         }
         Ok(activation_body(&binding.deployment_space, &receipt))
+    }
+
+    /// Verifies one rollback target at production strength and returns its
+    /// lock. Generation 0 is the built-in baseline: the embedding-owned
+    /// dispatcher-only graph, resolved and stored idempotently. Any other
+    /// generation must name a committed history row in this deployment
+    /// space (exact-generation point query); its graph is then re-read
+    /// through the executable lock path (revocation, stored lock and refs,
+    /// artifacts, state declarations), re-prepared through production
+    /// prepare, and checked against live session state compatibility.
+    /// No in-memory prepared graph is required, so a restart can roll back
+    /// from history alone. Unknown, revoked, missing-artifact and
+    /// state-incompatible targets refuse without moving the pointer.
+    pub(crate) fn rollback_target_lock(
+        &self,
+        generation: u64,
+    ) -> Result<crate::plugins::GraphLock, &'static str> {
+        let binding = self.host_binding()?;
+        self.require_durable_deployment_space(&binding)?;
+        let persistence = self
+            .inner
+            .persistence
+            .as_ref()
+            .ok_or("plugin_control_unconfigured")?;
+        let control = PluginControlStore::new(persistence);
+        let lock = if generation == 0 {
+            let store = self.tool_store().ok_or("plugin_artifact_unavailable")?;
+            store.install_embedding_owned().map_err(map_plugin)?;
+            let resolved = store
+                .resolve(&ResolveRequest {
+                    roots: vec![PackageRequirement {
+                        id: crate::runtime::native_tools::EMBEDDING_PACKAGE_ID.into(),
+                        version: "1.0.0".into(),
+                    }],
+                    host_runtime: HOST_RUNTIME.into(),
+                    harness_selection: HarnessSelectionRequest::ToolOnly {
+                        tool_package: crate::runtime::native_tools::EMBEDDING_PACKAGE_ID.into(),
+                    },
+                })
+                .map_err(map_plugin)?;
+            control.store_lock(&resolved).map_err(map_control)?;
+            control
+                .load_lock(&resolved.graph_id)
+                .map_err(map_control)?
+                .lock
+        } else {
+            let entry = control
+                .activation_history_entry_for_space(generation, binding.deployment_space())
+                .map_err(map_control)?
+                .ok_or("plugin_activation_missing")?;
+            let lock = self.executable_lock(&entry.graph_id)?;
+            if lock.graph_id != entry.graph_id {
+                return Err("plugin_graph_missing");
+            }
+            lock
+        };
+        self.ensure_current(&lock)?;
+        self.require_rollback_state_compatible(&lock, persistence)?;
+        Ok(lock)
     }
 
     pub(crate) fn captured_run_projection(&self, run_id: &str) -> Value {
@@ -993,7 +1100,7 @@ impl AgentService {
         ))))
     }
 
-    fn require_rollback_state_compatible(
+    pub(crate) fn require_rollback_state_compatible(
         &self,
         lock: &crate::plugins::GraphLock,
         _persistence: &GatewayPersistence,
@@ -1214,8 +1321,48 @@ pub(crate) fn map_control(error: crate::plugins::PluginControlError) -> &'static
         "plugin_activation_conflict" => "plugin_activation_conflict",
         "plugin_graph_missing" => "plugin_graph_missing",
         "plugin_graph_revoked" => "plugin_graph_revoked",
+        "plugin_deployment_space_mismatch" => "plugin_deployment_space_mismatch",
         _ => "plugin_artifact_unavailable",
     }
+}
+
+/// Durable deployment-space gate shared by open, publish, rollback and
+/// status reads: the singleton binding must equal the configured space.
+/// The storage bind runs in one transaction: it is idempotent for the
+/// matching space, backfills legacy empty-space rows on first bind, and
+/// writes nothing (no binding row inserted) when an existing pointer or
+/// history row already carries another space; the binding transaction
+/// itself reports `plugin_deployment_space_mismatch` in every refusal.
+/// After a successful bind, an existing pointer row must carry the
+/// configured space (an empty pointer space is also a mismatch) and the
+/// newest history row for the pointer generation must be in the
+/// configured space; a store with no pointer row yet is a fresh store.
+pub(crate) fn ensure_durable_deployment_space(
+    persistence: &crate::GatewayPersistence,
+    space: &str,
+) -> Result<(), &'static str> {
+    if space.is_empty() {
+        return Err("plugin_deployment_space_mismatch");
+    }
+    let control = crate::plugins::PluginControlStore::new(persistence);
+    let stored = control.bind_deployment_space(space).map_err(map_control)?;
+    if stored != space {
+        return Err("plugin_deployment_space_mismatch");
+    }
+    let pointer = control.activation().map_err(map_control)?;
+    if !pointer.graph_id.is_empty() {
+        if pointer.deployment_space != space {
+            return Err("plugin_deployment_space_mismatch");
+        }
+        let recent = control
+            .activation_history_recent_for_space(1, space)
+            .map_err(map_control)?;
+        match recent.first() {
+            Some(row) if row.generation == pointer.generation && row.deployment_space == space => {}
+            _ => return Err("plugin_deployment_space_mismatch"),
+        }
+    }
+    Ok(())
 }
 
 fn trust_label(trust: PackageTrust) -> &'static str {
@@ -1244,7 +1391,7 @@ fn validate_public_id(id: &str) -> Result<(), &'static str> {
     }
 }
 
-fn parse_activation_id(space: &str, label: &str) -> Result<u64, &'static str> {
+pub(crate) fn parse_activation_id(space: &str, label: &str) -> Result<u64, &'static str> {
     let Some(rest) = label.strip_prefix(space) else {
         return Err("plugin_activation_missing");
     };

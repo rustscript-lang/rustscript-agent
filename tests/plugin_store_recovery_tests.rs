@@ -263,11 +263,16 @@ fn activation_cas_history_and_concurrent_single_winner() {
     store.store_lock(&first).expect("store a");
     store.store_lock(&second).expect("store b");
     let stale = store
-        .activate("graph-a", 7, &refs_of(&first))
+        .activate_for_space("graph-a", 7, &refs_of(&first), "test-space")
         .expect_err("stale generation");
     assert_eq!(code(&stale), "plugin_activation_conflict");
     assert_eq!(store.activation().expect("still empty").generation, 0);
-    assert!(store.activation_history().expect("no history").is_empty());
+    assert!(
+        store
+            .activation_history_for_space("test-space")
+            .expect("no history")
+            .is_empty()
+    );
 
     let barrier = Arc::new(Barrier::new(2));
     let left = thread::spawn({
@@ -276,7 +281,12 @@ fn activation_cas_history_and_concurrent_single_winner() {
         let refs = refs_of(&first);
         move || {
             barrier.wait();
-            PluginControlStore::new(&persistence).activate("graph-a", 0, &refs)
+            PluginControlStore::new(&persistence).activate_for_space(
+                "graph-a",
+                0,
+                &refs,
+                "test-space",
+            )
         }
     });
     let right = thread::spawn({
@@ -285,7 +295,12 @@ fn activation_cas_history_and_concurrent_single_winner() {
         let refs = refs_of(&second);
         move || {
             barrier.wait();
-            PluginControlStore::new(&persistence).activate("graph-b", 0, &refs)
+            PluginControlStore::new(&persistence).activate_for_space(
+                "graph-b",
+                0,
+                &refs,
+                "test-space",
+            )
         }
     });
     let left = left.join().expect("left thread");
@@ -305,7 +320,9 @@ fn activation_cas_history_and_concurrent_single_winner() {
     let active = store.activation().expect("winner");
     assert_eq!(active.generation, 1);
     assert!(active.graph_id == "graph-a" || active.graph_id == "graph-b");
-    let history = store.activation_history().expect("history");
+    let history = store
+        .activation_history_for_space("test-space")
+        .expect("history");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].generation, 1);
     assert_eq!(history[0].graph_id, active.graph_id);
@@ -317,7 +334,7 @@ fn activation_cas_history_and_concurrent_single_winner() {
         "graph-a"
     };
     let switched = store
-        .activate(
+        .activate_for_space(
             loser,
             1,
             &refs_of(&sample_lock(
@@ -328,14 +345,17 @@ fn activation_cas_history_and_concurrent_single_winner() {
                     "artifact-b"
                 },
             )),
+            "test-space",
         )
         .expect("second generation");
     assert_eq!(switched.generation, 2);
     let conflict = store
-        .activate("graph-a", 1, &refs_of(&first))
+        .activate_for_space("graph-a", 1, &refs_of(&first), "test-space")
         .expect_err("stale after switch");
     assert_eq!(code(&conflict), "plugin_activation_conflict");
-    let history = store.activation_history().expect("history after conflict");
+    let history = store
+        .activation_history_for_space("test-space")
+        .expect("history after conflict");
     assert_eq!(history.len(), 2);
     assert_eq!(history[1].generation, 2);
     assert_eq!(history[1].previous_graph_id, active.graph_id);
@@ -359,22 +379,22 @@ fn missing_refs_do_not_activate() {
     let lock = sample_lock("graph-refs", "artifact-a");
     store.store_lock(&lock).expect("store");
     let missing_graph = store
-        .activate("graph-absent", 0, &[])
+        .activate_for_space("graph-absent", 0, &[], "test-space")
         .expect_err("unknown graph");
     assert_eq!(code(&missing_graph), "plugin_graph_missing");
     let missing_refs = store
-        .activate("graph-refs", 0, &[])
+        .activate_for_space("graph-refs", 0, &[], "test-space")
         .expect_err("empty refs");
     assert_eq!(code(&missing_refs), "plugin_package_ref_missing");
     let mut wrong = refs_of(&lock);
     wrong[0].artifact_id = "artifact-other".into();
     let mismatch = store
-        .activate("graph-refs", 0, &wrong)
+        .activate_for_space("graph-refs", 0, &wrong, "test-space")
         .expect_err("artifact mismatch");
     assert_eq!(code(&mismatch), "plugin_package_ref_missing");
     assert_eq!(store.activation().expect("unchanged").generation, 0);
     let activated = store
-        .activate("graph-refs", 0, &refs_of(&lock))
+        .activate_for_space("graph-refs", 0, &refs_of(&lock), "test-space")
         .expect("exact refs");
     assert_eq!(
         activated,
@@ -382,6 +402,7 @@ fn missing_refs_do_not_activate() {
             graph_id: "graph-refs".into(),
             generation: 1,
             updated_at_ms: activated.updated_at_ms,
+            deployment_space: "test-space".into(),
         }
     );
     persistence.shutdown();
@@ -396,7 +417,7 @@ fn partial_commit_rolls_back_and_preserves_existing_rows() {
     let kept = sample_lock("graph-kept", "artifact-kept");
     store.store_lock(&kept).expect("store kept");
     store
-        .activate("graph-kept", 0, &refs_of(&kept))
+        .activate_for_space("graph-kept", 0, &refs_of(&kept), "test-space")
         .expect("activate kept");
     persistence.inject_fail_plugin_control_partial();
     let failed = store
@@ -414,7 +435,13 @@ fn partial_commit_rolls_back_and_preserves_existing_rows() {
         "artifact-kept"
     );
     assert_eq!(store.activation().expect("pointer").graph_id, "graph-kept");
-    assert_eq!(store.activation_history().expect("history").len(), 1);
+    assert_eq!(
+        store
+            .activation_history_for_space("test-space")
+            .expect("history")
+            .len(),
+        1
+    );
     assert_session_kept(&persistence);
     persistence.shutdown();
     drop(persistence);
@@ -428,14 +455,20 @@ fn partial_commit_rolls_back_and_preserves_existing_rows() {
     store.store_lock(&pending).expect("store pending");
     reopened.inject_fail_plugin_control_partial();
     let rolled = store
-        .activate("graph-pending", 1, &refs_of(&pending))
+        .activate_for_space("graph-pending", 1, &refs_of(&pending), "test-space")
         .expect_err("partial activation rolls back");
     assert_eq!(code(&rolled), "plugin_control_unavailable");
     assert_eq!(
         store.activation().expect("still kept").graph_id,
         "graph-kept"
     );
-    assert_eq!(store.activation_history().expect("history intact").len(), 1);
+    assert_eq!(
+        store
+            .activation_history_for_space("test-space")
+            .expect("history intact")
+            .len(),
+        1
+    );
     reopened.shutdown();
 }
 
@@ -451,7 +484,7 @@ fn retention_survives_restart_and_gc_keeps_referenced_graphs() {
     store.store_lock(&held).expect("store held");
     store.store_lock(&loose).expect("store loose");
     store
-        .activate("graph-active", 0, &refs_of(&active))
+        .activate_for_space("graph-active", 0, &refs_of(&active), "test-space")
         .expect("activate");
     let retention = GraphRetention {
         graph_id: "graph-held".into(),
@@ -570,7 +603,12 @@ fn loaded_metadata_does_not_grant_execution_authority() {
             .generation,
         0
     );
-    assert!(store.activation_history().expect("no history").is_empty());
+    assert!(
+        store
+            .activation_history_for_space("test-space")
+            .expect("no history")
+            .is_empty()
+    );
     persistence.shutdown();
 }
 
@@ -743,7 +781,14 @@ fn same_graph_same_generation_activate_has_one_winner() {
     let spawn = || {
         let persistence = Arc::clone(&persistence);
         let refs = refs.clone();
-        thread::spawn(move || PluginControlStore::new(&persistence).activate("graph-cas", 0, &refs))
+        thread::spawn(move || {
+            PluginControlStore::new(&persistence).activate_for_space(
+                "graph-cas",
+                0,
+                &refs,
+                "test-space",
+            )
+        })
     };
     let left = spawn();
     let right = spawn();
@@ -765,13 +810,129 @@ fn same_graph_same_generation_activate_has_one_winner() {
     let active = store.activation().expect("winner");
     assert_eq!(active.graph_id, "graph-cas");
     assert_eq!(active.generation, 1);
-    let history = store.activation_history().expect("history");
+    let history = store
+        .activation_history_for_space("test-space")
+        .expect("history");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].generation, 1);
     assert_eq!(history[0].graph_id, "graph-cas");
     let winner = outcomes.into_iter().find_map(Result::ok).expect("winner");
     assert_eq!(winner.generation, 1);
     assert_eq!(winner.graph_id, "graph-cas");
+    persistence.shutdown();
+}
+
+/// B1 interleaving, deterministic form: the default-graph initialization
+/// activation is prepared with no space, then a first deployment-space
+/// bind commits, then the activation transaction executes. The
+/// transaction re-reads the binding inside itself, so the empty-space
+/// activation must fail closed with `plugin_deployment_space_mismatch`
+/// and zero writes instead of writing an empty-space pointer/history
+/// row decided from a pre-transaction snapshot. The same transaction
+/// also refuses a different non-empty space, and the bound space still
+/// activates afterwards. The empty-space call below is refused by the
+/// Rust layer of `activate_for_space` before any storage command is
+/// issued; the storage transaction's own missing/empty-space refusal
+/// is covered directly in `storage_tests`
+/// (`plugin_activate_with_missing_or_empty_space_is_refused_by_storage_transaction`).
+#[test]
+fn empty_space_activation_after_first_bind_is_refused_inside_transaction() {
+    let path = db_path("space-interleave");
+    let persistence = Arc::new(open(&path));
+    let store = PluginControlStore::new(&persistence);
+    let lock = sample_lock("graph-interleave", "artifact-interleave");
+    store.store_lock(&lock).expect("store");
+    let refs = refs_of(&lock);
+
+    // The first bind commits before the activation transaction runs.
+    assert_eq!(
+        store
+            .bind_deployment_space("owner-space")
+            .expect("first bind"),
+        "owner-space"
+    );
+
+    let empty = store
+        .activate_for_space("graph-interleave", 0, &refs, "")
+        .expect_err("empty-space activation after first bind must refuse");
+    assert_eq!(code(&empty), "plugin_deployment_space_mismatch");
+    let pointer = store.activation().expect("pointer after refusal");
+    assert_eq!(pointer.graph_id, "", "refused activation writes no pointer");
+    assert_eq!(pointer.generation, 0);
+    assert!(
+        store
+            .activation_history_for_space("owner-space")
+            .expect("history after refusal")
+            .is_empty(),
+        "refused activation writes no history row"
+    );
+
+    let other = store
+        .activate_for_space("graph-interleave", 0, &refs, "other-space")
+        .expect_err("foreign-space activation must refuse inside the transaction");
+    assert_eq!(code(&other), "plugin_deployment_space_mismatch");
+    assert_eq!(
+        store.activation().expect("pointer unchanged").generation,
+        0,
+        "foreign-space refusal writes nothing"
+    );
+
+    let activated = store
+        .activate_for_space("graph-interleave", 0, &refs, "owner-space")
+        .expect("bound space activates");
+    assert_eq!(activated.generation, 1);
+    assert_eq!(activated.deployment_space, "owner-space");
+    persistence.shutdown();
+}
+
+/// B2: an unbound store whose pointer already carries another space.
+/// The first bind must be refused inside its own transaction with zero
+/// writes: in particular the binding row must not be inserted before
+/// the pointer check runs.
+#[test]
+fn first_bind_refuses_foreign_pointer_space_without_inserting_binding() {
+    let path = db_path("space-first-bind-mismatch");
+    let persistence = Arc::new(open(&path));
+    let store = PluginControlStore::new(&persistence);
+    let lock = sample_lock("graph-foreign", "artifact-foreign");
+    store.store_lock(&lock).expect("store");
+    let refs = refs_of(&lock);
+    let activated = store
+        .activate_for_space("graph-foreign", 0, &refs, "other-space")
+        .expect("unbound activation names its space");
+    assert_eq!(activated.deployment_space, "other-space");
+    assert_eq!(
+        store.deployment_space().expect("no binding yet"),
+        None,
+        "activation alone creates no binding row"
+    );
+
+    let refused = store
+        .bind_deployment_space("owner-space")
+        .expect_err("first bind against a foreign pointer space must refuse");
+    assert_eq!(code(&refused), "plugin_deployment_space_mismatch");
+    assert_eq!(
+        store.deployment_space().expect("binding read"),
+        None,
+        "refused first bind must not insert the binding row"
+    );
+    let pointer = store.activation().expect("pointer unchanged");
+    assert_eq!(pointer.graph_id, "graph-foreign");
+    assert_eq!(pointer.generation, 1);
+    assert_eq!(pointer.deployment_space, "other-space");
+    let history = store
+        .activation_history_for_space("other-space")
+        .expect("history unchanged");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].deployment_space, "other-space");
+
+    // The original pointer space can still bind, in place, afterwards.
+    assert_eq!(
+        store
+            .bind_deployment_space("other-space")
+            .expect("matching bind"),
+        "other-space"
+    );
     persistence.shutdown();
 }
 
@@ -787,11 +948,11 @@ fn activate_receipt_survives_later_legitimate_activation() {
     let hook_refs = refs.clone();
     persistence.arm_plugin_activate_receipt_hook(move || {
         PluginControlStore::new(&hook_persistence)
-            .activate("graph-receipt", 1, &hook_refs)
+            .activate_for_space("graph-receipt", 1, &hook_refs, "test-space")
             .expect("later legitimate activation");
     });
     let first = store
-        .activate("graph-receipt", 0, &refs)
+        .activate_for_space("graph-receipt", 0, &refs, "test-space")
         .expect("this invocation returns its own receipt");
     assert_eq!(first.graph_id, "graph-receipt");
     assert_eq!(first.generation, 1);
@@ -799,7 +960,9 @@ fn activate_receipt_survives_later_legitimate_activation() {
     assert_eq!(latest.generation, 2);
     assert_eq!(latest.graph_id, "graph-receipt");
     assert_ne!(first.generation, latest.generation);
-    let history = store.activation_history().expect("both commits");
+    let history = store
+        .activation_history_for_space("test-space")
+        .expect("both commits");
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].generation, 1);
     assert_eq!(first.updated_at_ms, history[0].activated_at_ms);
@@ -884,7 +1047,7 @@ pub fn run(context: map) -> map {
     let locks_before = store.list_locks().expect("Native admission locks");
     let active_before = store.activation().expect("Native admission activation");
     let history_before = store
-        .activation_history()
+        .activation_history_for_space("test-space")
         .expect("Native admission history");
     assert_eq!(
         locks_before.len(),
@@ -902,7 +1065,12 @@ pub fn run(context: map) -> map {
     );
     assert_eq!(store.list_locks().expect("locks"), locks_before);
     assert_eq!(store.activation().expect("activation"), active_before);
-    assert_eq!(store.activation_history().expect("history"), history_before);
+    assert_eq!(
+        store
+            .activation_history_for_space("test-space")
+            .expect("history"),
+        history_before
+    );
     assert!(store.retained("graph-guest").expect("refs").is_empty());
     let messages = persistence
         .message_list(&admitted.session_id, 0)
@@ -1364,7 +1532,7 @@ fn seam_activate_precheck_failure_drops_unconsumed_hook() {
     });
     let store = PluginControlStore::new(&persistence);
     let failed = store
-        .activate("graph-hook-missing", 0, &[])
+        .activate_for_space("graph-hook-missing", 0, &[], "test-space")
         .expect_err("precheck fails before the hook");
     assert_eq!(code(&failed), "plugin_graph_missing");
     assert_eq!(
@@ -1388,7 +1556,7 @@ fn seam_activate_command_failure_drops_unconsumed_hook() {
     });
     persistence.inject_fail_plugin_control_partial();
     let failed = store
-        .activate("graph-hook-cmd", 0, &refs_of(&lock))
+        .activate_for_space("graph-hook-cmd", 0, &refs_of(&lock), "test-space")
         .expect_err("command fails before the hook is consumed");
     assert_eq!(code(&failed), "plugin_control_unavailable");
     assert_eq!(store.activation().expect("no pointer").generation, 0);
@@ -1439,7 +1607,9 @@ fn required_graph_identity_survives_replacement_collection_terminal_and_session_
         let b = graph_required_lock("graph-other");
         control.store_lock(&a).unwrap();
         control.store_lock(&b).unwrap();
-        control.activate(&a.graph_id, 0, &refs_of(&a)).unwrap();
+        control
+            .activate_for_space(&a.graph_id, 0, &refs_of(&a), "test-space")
+            .unwrap();
         p.admission_create(&graph_required_admission(key)).unwrap();
         let requirement = control
             .pin_requirement_for_run("required-run")
@@ -1477,7 +1647,9 @@ fn required_graph_identity_survives_replacement_collection_terminal_and_session_
             p.event_append_pair(&graph_pair()).unwrap_err().code,
             "plugin_graph_pin_required"
         );
-        control.activate(&b.graph_id, 1, &refs_of(&b)).unwrap();
+        control
+            .activate_for_space(&b.graph_id, 1, &refs_of(&b), "test-space")
+            .unwrap();
         // Graph A is now the previous graph of the generation-2 history row.
         // Collection must keep every graph the publication history names, so
         // the historical target stays loadable for rollback.
@@ -1572,7 +1744,9 @@ fn required_graph_release_rejects_new_pair_without_cropping_or_retry_repair() {
         let store = PluginControlStore::new(&persistence);
         let lock = graph_required_lock("graph-required");
         store.store_lock(&lock).unwrap();
-        store.activate(&lock.graph_id, 0, &refs_of(&lock)).unwrap();
+        store
+            .activate_for_space(&lock.graph_id, 0, &refs_of(&lock), "test-space")
+            .unwrap();
         let admission = graph_required_admission(key);
         persistence.admission_create(&admission).unwrap();
         let before = persistence.event_replay(&json!({"run_id":"required-run", "after_seq":0, "max_events":128, "max_bytes":65536})).unwrap();

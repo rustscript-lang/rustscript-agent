@@ -492,10 +492,10 @@ fn graph_fixed_statement_arrays_and_guard_bindings_match_complete_post_edit_cens
 }
 
 #[test]
-fn plugin_control_current_owner_count_is_eight_without_new_version_or_hidden_ddl() {
+fn plugin_control_current_owner_count_is_eight_without_hidden_ddl() {
     let schema = include_str!("../../rss/storage/schema.rss");
     assert!(schema.contains("if migration_index == 4 => { 8 }"));
-    assert!(schema.contains("pub fn schema_current_version() -> int {\n    6\n}"));
+    assert!(schema.contains("pub fn schema_current_version() -> int {\n    7\n}"));
     assert!(schema.contains("rss-storage-v5-plugin-control"));
     assert!(schema.contains("statement_index == 6"));
     assert!(schema.contains("statement_index == 7"));
@@ -593,7 +593,9 @@ fn required_pin_lifetime_is_independent_of_completed_receipt_expiry() {
             artifact_id: package.artifact_id.clone(),
         })
         .collect();
-    control.activate(&graph.graph_id, 0, &refs).unwrap();
+    control
+        .activate_for_space(&graph.graph_id, 0, &refs, "test-space")
+        .unwrap();
     p.admission_create(&json!({
         "session_id":"expiry-session","session_new":1,"profile":"gateway","platform":"api_server","account_id":"expiry-session",
         "model":"m","provider":"p","system_prompt":"","session_metadata_json":"{}","run_id":"expiry-run","parent_run_id":"",
