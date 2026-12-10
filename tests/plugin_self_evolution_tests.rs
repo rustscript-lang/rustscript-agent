@@ -16,7 +16,7 @@ use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[path = "support/owned_async_child.rs"]
 mod owned_async_child;
@@ -440,6 +440,306 @@ struct ProviderProgress {
     returned: usize,
 }
 
+#[derive(Debug, PartialEq)]
+enum ObservedRunTerminal {
+    Completed,
+    Failed(Value),
+    Cancelled(Value),
+}
+
+// The real integration fixture took 73.58s in its focused run; keep over 2x
+// headroom while bounding a run that never publishes a terminal event.
+const RUN_OBSERVER_TEST_WATCHDOG: Duration = Duration::from_secs(180);
+
+/// Observation window for the run terminal event.
+///
+/// The window closes no later than the advertised admission deadline: a
+/// `run.completed` that only arrives after admission has expired must never be
+/// accepted as a success. A deadline that has already passed when observation
+/// starts yields a deadline of "now", so the observer fails immediately as an
+/// observation timeout instead of granting extra time. The test watchdog stays
+/// a separate upper bound so a run that never publishes a terminal event cannot
+/// hang the suite.
+fn run_observer_watchdog_deadline(
+    deadline_at_ms: u64,
+    observed_wall_time: SystemTime,
+    observed_monotonic_time: tokio::time::Instant,
+) -> tokio::time::Instant {
+    let wall_deadline = UNIX_EPOCH
+        .checked_add(Duration::from_millis(deadline_at_ms))
+        .expect("admitted run deadline must fit system time");
+    let remaining = wall_deadline
+        .duration_since(observed_wall_time)
+        .unwrap_or_default();
+    let admitted_deadline = observed_monotonic_time + remaining;
+    std::cmp::min(
+        admitted_deadline,
+        observed_monotonic_time + RUN_OBSERVER_TEST_WATCHDOG,
+    )
+}
+
+/// The terminal event currently stored for the run, if any.
+fn stored_terminal_event(events: &[Value]) -> Option<&Value> {
+    events.iter().find(|event| {
+        matches!(
+            event["event"].as_str(),
+            Some("run.completed" | "run.failed" | "run.cancelled")
+        )
+    })
+}
+
+fn observe_run_terminal(
+    events: &[Value],
+    progress: ProviderProgress,
+) -> Option<ObservedRunTerminal> {
+    let terminal = stored_terminal_event(events)?;
+    match terminal["event"].as_str()? {
+        "run.failed" => Some(ObservedRunTerminal::Failed(terminal["data"].clone())),
+        "run.cancelled" => Some(ObservedRunTerminal::Cancelled(terminal["data"].clone())),
+        "run.completed" => {
+            let final_model_committed = events
+                .iter()
+                .any(|event| event["event"] == "model.completed" && event["data"]["turn"] == 4);
+            if progress.returned == 4 && final_model_committed {
+                Some(ObservedRunTerminal::Completed)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// One observation tick bounded by the admitted deadline.
+///
+/// Ordering is the point: the admission deadline is checked *before* the
+/// terminal predicate, so a tick at or past `deadline` is an observation
+/// timeout even when the store already holds a qualifying `run.completed`.
+/// Only a tick strictly inside the window may read and accept a terminal, and
+/// the loop checks the deadline before reading events at all.
+///
+/// Stored terminals also carry `timestamp`, the epoch-millisecond commit
+/// instant produced by `domain::timestamp()` (the same clock and unit as the
+/// admitted `deadline_at_ms`, see `GatewayEvent::timestamp` in
+/// `src/gateway/store.rs`), so a terminal committed after admission is rejected
+/// even if the loop happened to read it before its next deadline check. A
+/// fixture that omits the stored commit time cannot prove admissibility and is
+/// rejected rather than assumed timely.
+fn observe_terminal_within_deadline(
+    events: &[Value],
+    progress: ProviderProgress,
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    deadline_at_ms: u64,
+) -> Option<ObservedRunTerminal> {
+    if now >= deadline {
+        return None;
+    }
+    let terminal = observe_run_terminal(events, progress)?;
+    let committed_at_ms = stored_terminal_event(events)?["timestamp"].as_u64()?;
+    if committed_at_ms > deadline_at_ms {
+        return None;
+    }
+    Some(terminal)
+}
+
+#[test]
+fn run_observer_deadline_never_exceeds_the_admitted_boundary() {
+    let wall_now = UNIX_EPOCH + Duration::from_secs(5_000);
+    let monotonic_now = tokio::time::Instant::now();
+    let now_ms = 5_000_000;
+
+    let boundary_watchdog = run_observer_watchdog_deadline(now_ms, wall_now, monotonic_now);
+    assert_eq!(
+        boundary_watchdog, monotonic_now,
+        "the observer must stop accepting terminals at the admitted deadline itself, not two seconds later"
+    );
+
+    let expired_watchdog = run_observer_watchdog_deadline(now_ms - 5_000, wall_now, monotonic_now);
+    assert_eq!(
+        expired_watchdog, monotonic_now,
+        "an already expired admission deadline must fail as an observation timeout without waiting"
+    );
+
+    let future_watchdog = run_observer_watchdog_deadline(now_ms + 1_000, wall_now, monotonic_now);
+    assert_eq!(
+        future_watchdog,
+        monotonic_now + Duration::from_secs(1),
+        "the observation window must end at the admitted deadline and never extend past it"
+    );
+    assert!(
+        future_watchdog <= monotonic_now + Duration::from_secs(1),
+        "the observer must never accept run.completed after the admitted deadline"
+    );
+
+    let long_watchdog = run_observer_watchdog_deadline(now_ms + 300_000, wall_now, monotonic_now);
+    assert_eq!(
+        long_watchdog,
+        monotonic_now + RUN_OBSERVER_TEST_WATCHDOG,
+        "the test watchdog must bound waits independently of the configured run lifetime"
+    );
+    assert!(
+        long_watchdog < monotonic_now + Duration::from_secs(300),
+        "the watchdog cap must shorten the window, not replace the admitted deadline"
+    );
+}
+
+#[test]
+fn run_observer_reports_failure_or_cancellation_before_fourth_response() {
+    let progress = ProviderProgress {
+        entered: 1,
+        returned: 1,
+    };
+    let failed = json!({"error_code": "controlled_failure", "message": "before turn four"});
+    let cancelled = json!({"status": "cancelled", "reason": "controlled_cancel"});
+    let observed = [
+        ("run.failed", failed.clone()),
+        ("run.cancelled", cancelled.clone()),
+    ]
+    .map(|(event, data)| observe_run_terminal(&[json!({"event": event, "data": data})], progress));
+
+    assert_eq!(
+        observed,
+        [
+            Some(ObservedRunTerminal::Failed(failed)),
+            Some(ObservedRunTerminal::Cancelled(cancelled)),
+        ],
+        "terminal failure/cancellation must be reported without waiting for the success-only fourth-turn predicates"
+    );
+}
+
+#[test]
+fn run_observer_requires_fourth_response_and_commit_for_success() {
+    let progress = ProviderProgress {
+        entered: 4,
+        returned: 3,
+    };
+    let mut events = vec![
+        json!({"event": "run.completed", "data": {"status": "completed"}}),
+        json!({"event": "model.completed", "data": {"turn": 3}}),
+    ];
+    assert_eq!(observe_run_terminal(&events, progress), None);
+
+    events.push(json!({"event": "model.completed", "data": {"turn": 4}}));
+    assert_eq!(observe_run_terminal(&events, progress), None);
+
+    assert_eq!(
+        observe_run_terminal(
+            &events,
+            ProviderProgress {
+                entered: 4,
+                returned: 4,
+            }
+        ),
+        Some(ObservedRunTerminal::Completed)
+    );
+}
+
+/// Stored events for a completed run whose terminal committed at
+/// `committed_at_ms` (epoch milliseconds, the same clock as `deadline_at_ms`).
+fn completed_run_events(committed_at_ms: u64) -> Vec<Value> {
+    vec![
+        json!({
+            "event": "model.completed",
+            "timestamp": committed_at_ms.saturating_sub(1),
+            "data": {"turn": 4}
+        }),
+        json!({
+            "event": "run.completed",
+            "timestamp": committed_at_ms,
+            "data": {"status": "completed"}
+        }),
+    ]
+}
+
+#[test]
+fn run_observer_rejects_stored_completion_once_admission_deadline_passed() {
+    let progress = ProviderProgress {
+        entered: 4,
+        returned: 4,
+    };
+    let deadline_at_ms = 5_000_000;
+    // The terminal is already durable and was committed inside admission, so
+    // only the deadline check running before the terminal predicate can reject
+    // it. This is the exact shape the old loop accepted as success.
+    let events = completed_run_events(deadline_at_ms - 1);
+    let deadline = tokio::time::Instant::now();
+    assert_eq!(
+        observe_terminal_within_deadline(&events, progress, deadline, deadline, deadline_at_ms),
+        None,
+        "a window whose remaining time is now must fail as an observation timeout even when a qualifying run.completed is already stored"
+    );
+    assert_eq!(
+        observe_terminal_within_deadline(
+            &events,
+            progress,
+            deadline + Duration::from_secs(5),
+            deadline,
+            deadline_at_ms
+        ),
+        None,
+        "an already expired admission deadline must never accept a stored run.completed"
+    );
+}
+
+#[test]
+fn run_observer_rejects_stored_terminal_committed_after_admission() {
+    let progress = ProviderProgress {
+        entered: 4,
+        returned: 4,
+    };
+    let deadline_at_ms = 5_000_000;
+    let now = tokio::time::Instant::now();
+    let deadline = now + Duration::from_secs(10);
+    let late = completed_run_events(deadline_at_ms + 1);
+    assert_eq!(
+        observe_terminal_within_deadline(&late, progress, now, deadline, deadline_at_ms),
+        None,
+        "a run.completed committed after the admitted deadline is not an admissible success"
+    );
+    let on_boundary = completed_run_events(deadline_at_ms);
+    assert_eq!(
+        observe_terminal_within_deadline(&on_boundary, progress, now, deadline, deadline_at_ms),
+        Some(ObservedRunTerminal::Completed),
+        "a terminal committed exactly at the deadline still satisfies timestamp <= deadline_at_ms"
+    );
+    let mut unstamped = completed_run_events(deadline_at_ms - 1);
+    for event in &mut unstamped {
+        event.as_object_mut().unwrap().remove("timestamp");
+    }
+    assert_eq!(
+        observe_terminal_within_deadline(&unstamped, progress, now, deadline, deadline_at_ms),
+        None,
+        "without a stored commit instant the observer cannot prove admissibility"
+    );
+}
+
+#[test]
+fn run_observer_accepts_completion_before_admission_deadline() {
+    let progress = ProviderProgress {
+        entered: 4,
+        returned: 4,
+    };
+    let deadline_at_ms = 5_000_000;
+    let now = tokio::time::Instant::now();
+    let deadline = now + Duration::from_secs(10);
+    let events = completed_run_events(deadline_at_ms - 60_000);
+    assert_eq!(
+        observe_terminal_within_deadline(&events, progress, now, deadline, deadline_at_ms),
+        Some(ObservedRunTerminal::Completed),
+        "a terminal committed before the deadline inside the observation window must still be accepted"
+    );
+    let insufficient = ProviderProgress {
+        entered: 4,
+        returned: 3,
+    };
+    assert_eq!(
+        observe_terminal_within_deadline(&events, insufficient, now, deadline, deadline_at_ms),
+        None,
+        "the deadline bound must not relax the fourth-response success predicate"
+    );
+}
+
 #[derive(Clone)]
 struct ProgressObservedProvider {
     inner: ScriptedProvider,
@@ -536,7 +836,6 @@ async fn active_graph_pins_registry_and_callable_together() {
         "[]",
     );
     let (config, home, source, auth) = host_config(&root);
-    let run_timeout = config.run_timeout;
     let db = root.join("gateway.sqlite");
     let state = AgentGatewayState::with_sqlite_path(config, &db)
         .unwrap()
@@ -562,9 +861,6 @@ async fn active_graph_pins_registry_and_callable_together() {
         json!({"path": "note.txt", "content": "builtin-observed"}),
     ));
     provider.push_ok(stop_turn());
-    // Start this bound before submission, so observation cannot outlive the
-    // configured run deadline and provider progress cannot reset the clock.
-    let observation_deadline = tokio::time::Instant::now() + run_timeout;
     let (status, run, raw) = http
         .request(
             "POST",
@@ -578,19 +874,35 @@ async fn active_graph_pins_registry_and_callable_together() {
         .await;
     assert_eq!(status, 202, "{raw}");
     let run_id = run["run_id"].as_str().unwrap().to_string();
+    let admitted_context = service
+        .run_context(&run_id)
+        .expect("admitted run context must retain its deadline");
+    let deadline_at_ms = admitted_context.metadata["deadline_at_ms"]
+        .as_u64()
+        .expect("admitted run context must expose its deadline_at_ms");
+    let observed_monotonic_time = tokio::time::Instant::now();
+    let observed_wall_time = SystemTime::now();
+    let observation_deadline =
+        run_observer_watchdog_deadline(deadline_at_ms, observed_wall_time, observed_monotonic_time);
+    let mut observed_terminal = None;
     loop {
-        let events = service.run_events(&run_id);
-        let progress = *provider_progress.borrow_and_update();
-        let final_model_committed = events
-            .iter()
-            .any(|event| event["event"] == "model.completed" && event["data"]["turn"] == 4);
-        let terminal = events
-            .iter()
-            .any(|event| event["event"] == "run.completed" || event["event"] == "run.failed");
-        if terminal && progress.returned == 4 && final_model_committed {
+        // Deadline first, then the terminal: once the observation window is
+        // over, this tick fails as a timeout without reading (let alone
+        // accepting) a `run.completed` that admission did not admit.
+        let now = tokio::time::Instant::now();
+        if now >= observation_deadline {
             break;
         }
-        if tokio::time::Instant::now() >= observation_deadline {
+        let events = service.run_events(&run_id);
+        let progress = *provider_progress.borrow_and_update();
+        if let Some(terminal) = observe_terminal_within_deadline(
+            &events,
+            progress,
+            now,
+            observation_deadline,
+            deadline_at_ms,
+        ) {
+            observed_terminal = Some(terminal);
             break;
         }
         tokio::select! {
@@ -605,6 +917,11 @@ async fn active_graph_pins_registry_and_callable_together() {
     }
     let events = service.run_events(&run_id);
     let provider_progress = *provider_progress.borrow_and_update();
+    assert_eq!(
+        observed_terminal,
+        Some(ObservedRunTerminal::Completed),
+        "run did not reach the expected completed terminal after admission deadline {deadline_at_ms}: {events:?}"
+    );
     assert_eq!(
         provider_progress.entered, 4,
         "expected all four provider calls to enter: {events:?}"
