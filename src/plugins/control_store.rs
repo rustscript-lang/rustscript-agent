@@ -453,6 +453,7 @@ impl<'a> PluginControlStore<'a> {
         let loaded = self.load_lock(graph_id)?;
         let tool_id = match &loaded.lock.harness_selection {
             super::HarnessSelection::ToolOnly { tool_package }
+            | super::HarnessSelection::ToolExtensions { tool_package, .. }
             | super::HarnessSelection::ContextPrompt { tool_package, .. } => tool_package,
             super::HarnessSelection::Unselected => return Err(PluginControlError::invalid()),
         };

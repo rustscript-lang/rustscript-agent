@@ -7,6 +7,9 @@ fn referenced_document(uri: &str) -> Value {
         "plugin-graph-lock.schema.yaml" => {
             include_str!("../../schemas/plugin-graph-lock.schema.yaml")
         }
+        "plugin-extension-tool.schema.yaml" => {
+            include_str!("../../schemas/plugin-extension-tool.schema.yaml")
+        }
         "managed-checkpoint.schema.yaml" => {
             include_str!("../../schemas/managed-checkpoint.schema.yaml")
         }

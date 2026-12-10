@@ -802,6 +802,33 @@ fn execute_pinned_dispatch(context: map, dispatch_input: map, facts: map) -> map
     result
 }
 
+fn builtin_tool_route(name: string) -> bool {
+    name == "read_file" || name == "search_files" || name == "write_file" || name == "patch" || name == "terminal" || name == "process" || name == "delegate_acp"
+}
+
+fn admitted_extension_call(context: map, call: map) -> bool {
+    let name: string = ctx_string(call, "name", "");
+    let mut admitted: bool = name != "" && builtin_tool_route(name) == false;
+    if admitted {
+        let tools: array = native_tools_from_context(context);
+        let mut matches: int = 0;
+        let mut index: int = 0;
+        while index < tools.length && index < 64 {
+            if tools.has(index) {
+                if type(tools[index].copy()) == "map" {
+                    let descriptor: map = tools[index].copy();
+                    if ctx_string(descriptor, "name", "") == name {
+                        matches = matches + 1;
+                    }
+                }
+            }
+            index = index + 1;
+        }
+        admitted = tools.length <= 64 && matches == 1;
+    }
+    admitted
+}
+
 fn dispatch_reviewed(context: map, call: map) -> map {
     let metadata: map = ctx_map(context, "metadata");
     let identity: string = ctx_string(metadata, "registry_identity", "");
@@ -823,6 +850,8 @@ fn dispatch_reviewed(context: map, call: map) -> map {
             call, call_arguments_json(call), ctx_string(call, "id", ""),
             ctx_string(context, "run_id", ""), identity
         );
+    } else if admitted_extension_call(context, call) {
+        result = execute_pinned_dispatch(context, dispatch_input, facts);
     } else if ctx_bool(facts, "ok", false) == false {
         result = tools::dispatch(dispatch_input);
     } else {

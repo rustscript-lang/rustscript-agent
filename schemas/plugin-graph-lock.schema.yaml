@@ -42,6 +42,31 @@ properties:
               prompt_export: {type: string, minLength: 1, maxLength: 128}
               context_export: {type: string, minLength: 1, maxLength: 128}
               guardian_export: {type: string, minLength: 1, maxLength: 128}
+      - type: object
+        additionalProperties: false
+        required: [mode, tool_package, extensions]
+        properties:
+          mode: {const: tool_extensions}
+          tool_package: {type: string, minLength: 1, maxLength: 128}
+          extensions:
+            type: array
+            minItems: 1
+            maxItems: 8
+            items:
+              type: object
+              additionalProperties: false
+              required: [name, description, parameters, package_id, artifact_id, entry, export]
+              properties:
+                name:
+                  $ref: https://schemas.rustscript.org/v1/plugin-extension-tool.schema.yaml#/$defs/name
+                description:
+                  $ref: https://schemas.rustscript.org/v1/plugin-extension-tool.schema.yaml#/$defs/description
+                parameters:
+                  $ref: https://schemas.rustscript.org/v1/plugin-extension-tool.schema.yaml#/$defs/parameters
+                package_id: {type: string, minLength: 1, maxLength: 128}
+                artifact_id: {type: string, minLength: 1, maxLength: 128}
+                entry: {type: string, minLength: 1, maxLength: 256}
+                export: {const: run}
   closure:
     type: array
     items:

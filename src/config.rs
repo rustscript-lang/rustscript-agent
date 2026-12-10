@@ -566,9 +566,36 @@ pub const MAX_MODEL_NAME_BYTES: usize = 1024;
 /// name plus every raw cell (Null=1, Int/Float=8, Bool=1, text=len) and
 /// omits the row when the next row would exceed this cap.
 pub const ADMISSION_QUERY_RESULT_LIMIT_BYTES: usize = 64 * 1024;
-/// RSS `sqlite::query` result budget used by both the pre-commit idempotency
-/// lookup SELECT and the post-commit idempotency SELECT.
+/// RSS `sqlite::query` result budget used by the pre-commit idempotency
+/// lookup SELECT. Selection-bearing post-commit reads use
+/// [`EXTENSION_SELECTION_READ_LIMIT_BYTES`] instead of widening this budget.
 pub const ADMISSION_IDEMPOTENCY_QUERY_LIMIT_BYTES: usize = 8 * 1024;
+/// Post-commit reads that carry a captured tool selection. This is not the
+/// 8192-byte pre-commit idempotency lookup. A legal eight-extension selection,
+/// including JSON escapes and the duplicated provider descriptors, exceeds
+/// that lookup budget. Measured on the wide legal fixture (8 tools, 512-byte
+/// descriptions, 16 properties with 64-byte names): selection 25881, provider
+/// `tool_schemas` 27002, coding prompt 15075, full run envelope 70342. Name
+/// slack and full quote-escaping of those descriptions stay inside this
+/// ceiling. Session, message, and the pre-commit lookup do not use it.
+pub const EXTENSION_SELECTION_READ_LIMIT_BYTES: usize = 131_072;
+/// Post-commit run SELECT that returns `input_json` plus the other admission
+/// columns. The selection snapshot itself stays within
+/// [`EXTENSION_SELECTION_READ_LIMIT_BYTES`]; the extra 16 KiB covers that
+/// row's non-selection cells (key, model, provider, hash, ids, column names).
+/// Session, message, and the 8192-byte pre-commit lookup are not this budget.
+pub const EXTENSION_RUN_ROW_READ_LIMIT_BYTES: usize =
+    EXTENSION_SELECTION_READ_LIMIT_BYTES + 16 * 1024;
+/// Aggregate SQLite parameter-byte ceiling for one trusted tool-extension
+/// admission. The general managed metadata ceiling stays 1 MiB. A legal
+/// eight-extension selection fits that ceiling as a wire payload (measured
+/// 76809 bytes) but admission binds `input_json` 7 times, counts it again 4
+/// times, and counts the whole wire payload 5 times. That fixture's multiplied
+/// total was 1169044. Headroom up to the extension run-row read ceiling is
+/// charged at those same weights. Only a caller that already holds a trusted
+/// tool-extension pin may select this ceiling; the request payload cannot.
+pub const EXTENSION_ADMISSION_PARAMETER_BYTES: usize =
+    1_169_044 + (EXTENSION_RUN_ROW_READ_LIMIT_BYTES - 76_809) * (5 + 7 + 4);
 
 /// Production `request_hash` / `idempotency_hash` prefix.
 pub const REQUEST_HASH_PREFIX: &str = "fnv64:";
@@ -769,6 +796,17 @@ pub struct AdmissionSqliteCellLens {
     pub message_id: usize,
     pub request_hash: usize,
     pub has_idempotency: bool,
+    /// Stored user-message body. This is `run_context.input`, not the run
+    /// snapshot: the snapshot can carry a captured selection the message row
+    /// does not.
+    pub message_content_json: usize,
+    /// Captured harness selection embedded in the idempotency `response_json`.
+    /// Zero when the admission has no selection. Every persistent pin provides
+    /// this length. Only a real extension selection pays it as a surcharge.
+    pub selection_json: usize,
+    /// True only for a ToolExtensions selection. The 4096 receipt blanket and
+    /// the variable selection body are that surcharge, not an old-mode charge.
+    pub extension_selection: bool,
 }
 
 impl AdmissionSqliteCellLens {
@@ -789,6 +827,9 @@ impl AdmissionSqliteCellLens {
             message_id: ADMISSION_UUID_BYTES,
             request_hash: 0,
             has_idempotency: false,
+            message_content_json: 0,
+            selection_json: 0,
+            extension_selection: false,
         }
     }
 }
@@ -806,7 +847,29 @@ pub struct AdmissionQueryEstimate {
 impl AdmissionQueryEstimate {
     /// Fail closed when any SELECT would exceed its sqlite::query budget.
     pub fn ensure_fits(self) -> Result<(), AdmissionQueryBudgetError> {
-        ensure_query_budget("run", self.run_bytes, ADMISSION_QUERY_RESULT_LIMIT_BYTES)?;
+        self.ensure_fits_with_run_limit(ADMISSION_QUERY_RESULT_LIMIT_BYTES)
+    }
+
+    /// Same as [`Self::ensure_fits`], except the run row and the post-commit
+    /// idempotency row may carry a captured tool selection. The pre-commit
+    /// lookup stays at 8192 bytes. Session and message stay at 64 KiB.
+    pub fn ensure_fits_for_extension_selection(self) -> Result<(), AdmissionQueryBudgetError> {
+        self.ensure_fits_limited(
+            EXTENSION_RUN_ROW_READ_LIMIT_BYTES,
+            EXTENSION_SELECTION_READ_LIMIT_BYTES,
+        )
+    }
+
+    fn ensure_fits_with_run_limit(self, run_limit: usize) -> Result<(), AdmissionQueryBudgetError> {
+        self.ensure_fits_limited(run_limit, ADMISSION_IDEMPOTENCY_QUERY_LIMIT_BYTES)
+    }
+
+    fn ensure_fits_limited(
+        self,
+        run_limit: usize,
+        idempotency_limit: usize,
+    ) -> Result<(), AdmissionQueryBudgetError> {
+        ensure_query_budget("run", self.run_bytes, run_limit)?;
         ensure_query_budget(
             "session",
             self.session_bytes,
@@ -818,11 +881,7 @@ impl AdmissionQueryEstimate {
             ADMISSION_QUERY_RESULT_LIMIT_BYTES,
         )?;
         if self.idempotency_bytes > 0 {
-            ensure_query_budget(
-                "idempotency",
-                self.idempotency_bytes,
-                ADMISSION_IDEMPOTENCY_QUERY_LIMIT_BYTES,
-            )?;
+            ensure_query_budget("idempotency", self.idempotency_bytes, idempotency_limit)?;
         }
         if self.idempotency_lookup_bytes > 0 {
             ensure_query_budget(
@@ -1034,17 +1093,38 @@ fn message_select_cells(lens: AdmissionSqliteCellLens) -> Vec<usize> {
     cells[admission_query_column_index(names, "role").expect("message role")] =
         ADMISSION_MESSAGE_ROLE.len();
     cells[admission_query_column_index(names, "content_json").expect("message content_json")] =
-        lens.input_json;
+        lens.message_content_json;
     cells[admission_query_column_index(names, "metadata_json").expect("message metadata_json")] =
         ADMISSION_METADATA_JSON.len();
     cells[admission_query_column_index(names, "run_id").expect("message run_id")] = lens.run_id;
     cells
 }
 
+/// Extension receipt blanket. It covers the selection key plus graph, registry,
+/// and workspace fields the prefix/suffix model does not name. It is not a
+/// second copy of the snapshot, and it is not charged to old modes: a legal
+/// 4096-byte idempotency key plus this blanket estimates 8465 against the
+/// unchanged 8192 budget, while the stored ToolOnly row is 4588 text bytes.
+const ADMISSION_SELECTION_RECEIPT_OVERHEAD_BYTES: usize = 4096;
+
+/// Fixed cover for a non-extension pin receipt. Measured on the default
+/// ToolOnly pin with an empty workspace: `response_json` is 414 bytes, 346
+/// beyond the 68-byte prefix/suffix model. 512 covers that gap and a normal
+/// workspace name (`MAX_WORKSPACE_NAME_BYTES` is 64) without raising the
+/// 8192 budget or rejecting the original max key.
+const ADMISSION_OLD_PIN_RECEIPT_OVERHEAD_BYTES: usize = 512;
+
 fn idempotency_response_bytes(lens: AdmissionSqliteCellLens) -> usize {
-    ADMISSION_IDEMPOTENCY_RESPONSE_PREFIX_BYTES
+    let mut total = ADMISSION_IDEMPOTENCY_RESPONSE_PREFIX_BYTES
         + lens.run_id
-        + ADMISSION_IDEMPOTENCY_RESPONSE_SUFFIX_BYTES
+        + ADMISSION_IDEMPOTENCY_RESPONSE_SUFFIX_BYTES;
+    if lens.extension_selection {
+        total = total.saturating_add(ADMISSION_SELECTION_RECEIPT_OVERHEAD_BYTES);
+        total = total.saturating_add(lens.selection_json);
+    } else if lens.selection_json > 0 {
+        total = total.saturating_add(ADMISSION_OLD_PIN_RECEIPT_OVERHEAD_BYTES);
+    }
+    total
 }
 
 fn idempotency_lookup_select_cells(lens: AdmissionSqliteCellLens) -> Vec<usize> {
@@ -2625,20 +2705,104 @@ mod tests {
             );
         }
         let canonical_source = source.replacen(owner_sql, "", 1);
+        let precommit_columns = admission_query_column_names(ADMISSION_IDEMPOTENCY_LOOKUP_COLUMNS)
+            .into_iter()
+            .map(|column| column.to_string())
+            .collect::<Vec<_>>();
+        let postcommit_columns = admission_query_column_names(ADMISSION_IDEMPOTENCY_QUERY_COLUMNS)
+            .into_iter()
+            .map(|column| column.to_string())
+            .collect::<Vec<_>>();
+        let mode_columns = vec![
+            "COALESCE(json_extract(response_json, '$.harness_selection.mode'), '')".to_string(),
+        ];
         let idempotency_queries =
             parse_all_select_columns(&canonical_source, "FROM idempotency_records");
         assert_eq!(
             idempotency_queries.len(),
-            3,
-            "two pre-commit and one post-commit SELECT"
+            5,
+            "two pre-commit, one post-commit, and two saved-mode SELECTs; no extra projection"
         );
-        let precommit_columns = admission_query_column_names(ADMISSION_IDEMPOTENCY_LOOKUP_COLUMNS);
+        assert_eq!(
+            classify_admission_idempotency_projections(
+                &idempotency_queries,
+                &precommit_columns,
+                &postcommit_columns,
+                &mode_columns,
+            )
+            .expect("every idempotency_records SELECT must have a known semantic projection"),
+            vec![
+                AdmissionIdempotencyProjection::PrecommitLookup,
+                AdmissionIdempotencyProjection::SavedMode,
+                AdmissionIdempotencyProjection::PostcommitReceipt,
+                AdmissionIdempotencyProjection::PrecommitLookup,
+                AdmissionIdempotencyProjection::SavedMode,
+            ],
+            "classify both canonical lookups, the receipt read, and both mode lookups in source order"
+        );
+
+        let creation_function = canonical_source
+            .split_once("pub fn storage_admission_create(")
+            .expect("admission create function")
+            .1
+            .split_once("pub fn storage_admission_replay(")
+            .expect("admission replay function")
+            .0;
+        let replay_function = canonical_source
+            .split_once("pub fn storage_admission_replay(")
+            .expect("admission replay function")
+            .1;
+        let creation_queries =
+            parse_all_select_columns(creation_function, "FROM idempotency_records");
+        let replay_queries = parse_all_select_columns(replay_function, "FROM idempotency_records");
+        assert_eq!(
+            classify_admission_idempotency_projections(
+                &creation_queries,
+                &precommit_columns,
+                &postcommit_columns,
+                &mode_columns,
+            )
+            .expect("creation queries must use known projections"),
+            vec![
+                AdmissionIdempotencyProjection::PrecommitLookup,
+                AdmissionIdempotencyProjection::SavedMode,
+                AdmissionIdempotencyProjection::PostcommitReceipt,
+            ],
+            "creation must preserve its pre-commit and post-commit projections around the saved-mode read"
+        );
+        assert_eq!(
+            classify_admission_idempotency_projections(
+                &replay_queries,
+                &precommit_columns,
+                &postcommit_columns,
+                &mode_columns,
+            )
+            .expect("replay queries must use known projections"),
+            vec![
+                AdmissionIdempotencyProjection::PrecommitLookup,
+                AdmissionIdempotencyProjection::SavedMode,
+            ],
+            "replay must retain its pre-commit projection and saved-mode read"
+        );
+
+        assert_admission_mode_lookup_contract(
+            creation_function,
+            "let mode_params: array<SqliteValue> = [sql_text(receipt_scope.copy()), sql_text(receipt_key.copy())];",
+        );
+        assert_admission_mode_lookup_contract(
+            replay_function,
+            "let mode_params: array<SqliteValue> = [sql_text(input.idempotency_scope.copy()), sql_text(input.idempotency_key.copy())];",
+        );
         assert_eq!(
             idempotency_queries[0], precommit_columns,
             "the first admission lookup must match the native pre-commit projection"
         );
         assert_eq!(
-            idempotency_queries[2], precommit_columns,
+            idempotency_queries[2], postcommit_columns,
+            "the post-commit lookup must retain all ten native columns in order"
+        );
+        assert_eq!(
+            idempotency_queries[3], precommit_columns,
             "the replay lookup must match the native pre-commit projection"
         );
         assert_eq!(
@@ -2649,16 +2813,99 @@ mod tests {
                 AdmissionQueryColumn::integer("workspace_identity_match"),
             ]
         );
-        assert_eq!(
-            idempotency_queries[1],
-            admission_query_column_names(ADMISSION_IDEMPOTENCY_QUERY_COLUMNS),
-            "the post-commit lookup must retain all ten native columns"
-        );
         assert!(
             source.contains("sql_limits(1, 8192)"),
             "pre-commit idempotency SELECT must keep the 8192-byte budget"
         );
         assert_eq!(ADMISSION_IDEMPOTENCY_QUERY_LIMIT_BYTES, 8192);
+    }
+
+    #[test]
+    fn admission_idempotency_projection_classification_detects_order_missing_and_extra_queries() {
+        let precommit_columns = vec![
+            "request_hash".to_string(),
+            "resource_id".to_string(),
+            "workspace_identity_match".to_string(),
+        ];
+        let postcommit_columns = vec![
+            "scope".to_string(),
+            "key".to_string(),
+            "request_hash".to_string(),
+            "resource_type".to_string(),
+            "resource_id".to_string(),
+            "state".to_string(),
+            "response_json".to_string(),
+            "created_at_ms".to_string(),
+            "expires_at_ms".to_string(),
+            "completed_at_ms".to_string(),
+        ];
+        let mode_columns = vec![
+            "COALESCE(json_extract(response_json, '$.harness_selection.mode'), '')".to_string(),
+        ];
+        let expected = vec![
+            AdmissionIdempotencyProjection::PrecommitLookup,
+            AdmissionIdempotencyProjection::SavedMode,
+            AdmissionIdempotencyProjection::PostcommitReceipt,
+            AdmissionIdempotencyProjection::PrecommitLookup,
+            AdmissionIdempotencyProjection::SavedMode,
+        ];
+        let projections = vec![
+            precommit_columns.clone(),
+            mode_columns.clone(),
+            postcommit_columns.clone(),
+            precommit_columns.clone(),
+            mode_columns.clone(),
+        ];
+        assert_eq!(
+            classify_admission_idempotency_projections(
+                &projections,
+                &precommit_columns,
+                &postcommit_columns,
+                &mode_columns,
+            )
+            .expect("synthetic valid projections classify"),
+            expected
+        );
+
+        let mut reordered = projections.clone();
+        reordered[0].swap(0, 1);
+        assert!(
+            classify_admission_idempotency_projections(
+                &reordered,
+                &precommit_columns,
+                &postcommit_columns,
+                &mode_columns,
+            )
+            .is_err(),
+            "a reordered pre-commit projection must be rejected"
+        );
+
+        let missing = projections[..4].to_vec();
+        assert_ne!(
+            classify_admission_idempotency_projections(
+                &missing,
+                &precommit_columns,
+                &postcommit_columns,
+                &mode_columns,
+            )
+            .expect("each remaining synthetic projection is recognized"),
+            expected,
+            "a missing mode projection must change the complete classified sequence"
+        );
+
+        let mut extra = projections.clone();
+        extra.push(mode_columns.clone());
+        assert_ne!(
+            classify_admission_idempotency_projections(
+                &extra,
+                &precommit_columns,
+                &postcommit_columns,
+                &mode_columns,
+            )
+            .expect("the extra synthetic projection is recognized by its identity"),
+            expected,
+            "an additional mode SELECT must change the complete classified sequence"
+        );
     }
 
     #[test]
@@ -2745,6 +2992,71 @@ mod tests {
                 std::path::Path::new("/")
             );
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AdmissionIdempotencyProjection {
+        PrecommitLookup,
+        PostcommitReceipt,
+        SavedMode,
+    }
+
+    fn classify_admission_idempotency_projections(
+        queries: &[Vec<String>],
+        precommit_columns: &[String],
+        postcommit_columns: &[String],
+        mode_columns: &[String],
+    ) -> Result<Vec<AdmissionIdempotencyProjection>, usize> {
+        let mut projections = Vec::with_capacity(queries.len());
+        for (index, columns) in queries.iter().enumerate() {
+            let projection = if columns.as_slice() == precommit_columns {
+                AdmissionIdempotencyProjection::PrecommitLookup
+            } else if columns.as_slice() == postcommit_columns {
+                AdmissionIdempotencyProjection::PostcommitReceipt
+            } else if columns.as_slice() == mode_columns {
+                AdmissionIdempotencyProjection::SavedMode
+            } else {
+                return Err(index);
+            };
+            projections.push(projection);
+        }
+        Ok(projections)
+    }
+
+    fn assert_admission_mode_lookup_contract(function_source: &str, expected_binding: &str) {
+        let mode_query = "SELECT COALESCE(json_extract(response_json, '$.harness_selection.mode'), '') FROM idempotency_records WHERE scope = ? AND key = ? LIMIT 1";
+        let mode_quote = '"';
+        let mode_call = format!(
+            "let mode_queried: SqliteQueryResult = sqlite::query(&db_id, {mode_quote}{mode_query}{mode_quote}, mode_params, sql_limits(1, 8192));"
+        );
+        assert_eq!(
+            function_source.matches(mode_query).count(),
+            1,
+            "each admission path must read one saved mode by its durable scope and key"
+        );
+        assert!(
+            function_source.contains(expected_binding),
+            "mode query scope/key binding"
+        );
+        assert!(
+            function_source.contains(&mode_call),
+            "exact mode projection and bounded query"
+        );
+        assert_eq!(
+            function_source
+                .matches("let saved_mode: string = admission_selection_mode(mode_queried);")
+                .count(),
+            1,
+            "the fetched mode cell must be consumed exactly once"
+        );
+        assert!(
+            function_source.contains("admission_run_read_limits(saved_mode.copy())"),
+            "the durable mode must select the run-read budget"
+        );
+        assert!(
+            function_source.contains("admission_pin_read_limits(saved_mode.copy())"),
+            "the durable mode must select the idempotency and pin-read budgets"
+        );
     }
 
     fn parse_select_columns(source: &str, from_clause: &str) -> Vec<String> {

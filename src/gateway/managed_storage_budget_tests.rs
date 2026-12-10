@@ -533,7 +533,7 @@ fn graph_parameter_real_boundary_controls_and_integer_zero_accounting() {
         };
         let n = (cap - overhead) / weight;
         let payload = json!({field:"x".repeat(n)});
-        assert!(validate_graph_parameter_budget(op, &payload).is_ok());
+        assert!(validate_graph_parameter_budget(op, &payload, None).is_ok());
         let before = p.executed_storage_commands();
         assert!(p.command_data(op, &payload).is_err());
         assert_eq!(
@@ -544,7 +544,7 @@ fn graph_parameter_real_boundary_controls_and_integer_zero_accounting() {
         let payload = json!({field:"x".repeat(n+1)});
         let before = p.executed_storage_commands();
         assert_eq!(
-            validate_graph_parameter_budget(op, &payload),
+            validate_graph_parameter_budget(op, &payload, None),
             Err("managed_metadata_budget_exceeded".into())
         );
         assert!(p.command_data(op, &payload).is_err());
@@ -555,7 +555,7 @@ fn graph_parameter_real_boundary_controls_and_integer_zero_accounting() {
         0
     );
     let unpinned = json!({"run_id":"r".repeat(70000),"tool_graph_id":""});
-    assert!(validate_graph_parameter_budget("admission.create", &unpinned).is_ok());
+    assert!(validate_graph_parameter_budget("admission.create", &unpinned, None).is_ok());
     p.shutdown();
 }
 

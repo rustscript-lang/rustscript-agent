@@ -269,6 +269,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let startup_telegram_handle = Arc::clone(&telegram_handle);
     let startup_stopping = Arc::clone(&stopping);
     let startup = move || async move {
+        startup_state
+            .service()
+            .refuse_managed_tool_extensions()
+            .map_err(std::io::Error::other)?;
         let listener = tokio::net::TcpListener::bind(address).await?;
         eprintln!(
             "rustscript-agent-gateway listening on http://{}",

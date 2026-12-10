@@ -4,7 +4,7 @@ These sorted inventories are the reviewed allowlist for the Linux x86_64 GNU arc
 
 - `rss-production.txt`: production `rss/**/*.rss`; each source keeps its path below `share/rustscript-agent/rss/`.
 - `rss-support.txt`: RSS fixtures and harness entry points excluded from the release.
-- `schema-production.txt`: `source<TAB>archive destination` for the 10 production YAML schemas.
+- `schema-production.txt`: `source<TAB>archive destination` for the 11 production YAML schemas.
 - `schema-support.txt`: canonical JSON and schema-maintenance documentation excluded from the release.
 - `example-production.txt`: `source<TAB>archive destination` for the approved configuration/auth examples and `http_get.rss`.
 - `example-support.txt`: example-maintenance source excluded from the release.

@@ -519,7 +519,19 @@ pub fn storage_run_terminal_published(db_id: resource<sqlite.connection>, payloa
         let last: SqliteTransactionResult = results[results.length - 1].copy();
         let query: SqliteQueryResult = match last.query { Some(value) => value, None => {columns: [], rows: [], truncated: false, next_cursor: no_int()}, };
     }
-    let run_result: SqliteQueryResult = sqlite::query(&db_id, "SELECT id, session_id, parent_run_id, status, input_json, provider, model, script_hash, idempotency_scope, idempotency_key, turn_count, input_tokens, output_tokens, error_code, error_message, recovery_reason, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms FROM runs WHERE id = ? LIMIT 1", params, sql_limits(1, 65536));
+    let mode_params: array<SqliteValue> = [sql_text(input.run_id.copy())];
+    let mode_queried: SqliteQueryResult = sqlite::query(&db_id, "SELECT COALESCE(json_extract(response_json, '$.harness_selection.mode'), '') FROM idempotency_records WHERE resource_type = 'run' AND resource_id = ? LIMIT 1", mode_params, sql_limits(1, 8192));
+    let mode_view: SqliteQueryResult = mode_queried.copy();
+    let mode_rows = mode_view.rows.copy();
+    let mut extension: bool = false;
+    if mode_view.truncated == false && mode_rows.length > 0 {
+        let mode_row: SqliteRow = mode_rows[0].copy();
+        let mode_cells: array<SqliteValue> = mode_row.cells.copy();
+        let mode_text: string = mode_cells.copy()[0].text_value.unwrap_or("");
+        extension = mode_text == "tool_extensions";
+    }
+    let read_limits: SqliteLimits = if extension == true => { sql_limits(1, 147456) } else => { sql_limits(1, 65536) };
+    let run_result: SqliteQueryResult = sqlite::query(&db_id, "SELECT id, session_id, parent_run_id, status, input_json, provider, model, script_hash, idempotency_scope, idempotency_key, turn_count, input_tokens, output_tokens, error_code, error_message, recovery_reason, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms FROM runs WHERE id = ? LIMIT 1", params, read_limits);
     let params: array<SqliteValue> = [sql_text(input.publication_json.copy()), sql_text(input.publication_json.copy()), sql_text(input.publication_json.copy()), sql_text(input.publication_json.copy()), sql_text(input.publication_json.copy())];
     let receipt_result: SqliteQueryResult = sqlite::query(&db_id, "SELECT json_object('receipt',json(receipt_json),'publication',(SELECT json(record_json) FROM managed_workspace_publications WHERE workspace_id=json_extract(?,'$.workspace_id') AND request_id=json_extract(?,'$.request_id'))) AS record_json FROM managed_publish_receipts WHERE workspace_id=json_extract(?,'$.workspace_id') AND request_id=json_extract(?,'$.request_id') AND original_request_proof=json_extract(?,'$.proof') LIMIT 1", params, sql_limits(1, 65536));
     let params: array<SqliteValue> = [sql_text(input.run_id.copy()), sql_int(512)];
@@ -598,11 +610,46 @@ pub fn storage_run_terminal(db_id: resource<sqlite.connection>, payload_json: st
                         };
     sqlite::transaction(&db_id, statements);
     let params: array<SqliteValue> = [sql_text(input.run_id.copy())];
-    let run_result = sqlite::query(&db_id, "SELECT id, session_id, parent_run_id, status, input_json, provider, model, script_hash, idempotency_scope, idempotency_key, turn_count, input_tokens, output_tokens, error_code, error_message, recovery_reason, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms FROM runs WHERE id = ? LIMIT 1", params, sql_limits(1, 65536));
+    let mode_params: array<SqliteValue> = [sql_text(input.run_id.copy())];
+    let mode_queried: SqliteQueryResult = sqlite::query(&db_id, "SELECT COALESCE(json_extract(response_json, '$.harness_selection.mode'), '') FROM idempotency_records WHERE resource_type = 'run' AND resource_id = ? LIMIT 1", mode_params, sql_limits(1, 8192));
+    let mode_view: SqliteQueryResult = mode_queried.copy();
+    let mode_rows = mode_view.rows.copy();
+    let mut extension: bool = false;
+    if mode_view.truncated == false && mode_rows.length > 0 {
+        let mode_row: SqliteRow = mode_rows[0].copy();
+        let mode_cells: array<SqliteValue> = mode_row.cells.copy();
+        let mode_text: string = mode_cells.copy()[0].text_value.unwrap_or("");
+        extension = mode_text == "tool_extensions";
+    }
+    let read_limits: SqliteLimits = if extension == true => { sql_limits(1, 147456) } else => { sql_limits(1, 65536) };
+    let run_result = sqlite::query(&db_id, "SELECT id, session_id, parent_run_id, status, input_json, provider, model, script_hash, idempotency_scope, idempotency_key, turn_count, input_tokens, output_tokens, error_code, error_message, recovery_reason, created_at_ms, started_at_ms, finished_at_ms, updated_at_ms FROM runs WHERE id = ? LIMIT 1", params, read_limits);
+    let run_view: SqliteQueryResult = run_result.copy();
     let run_result_copy: map = sqlite_query_map(run_result);
-    let run_rows = run_result.rows;
+    let run_rows = run_view.rows;
     let mut result = { ok: true, code: "ok", message: "", result: { run: run_result_copy, events: { columns: [], rows: [] } } };
-    if run_rows.length == 0 {
+    if run_view.truncated {
+        // The transition transaction already committed. A snapshot that does
+        // not fit the confirmation read is not a missing run and not a
+        // precommit rejection. Status is confirmed without input_json.
+        let status_params: array<SqliteValue> = [sql_text(input.run_id.copy())];
+        let status_queried: SqliteQueryResult = sqlite::query(&db_id, "SELECT status FROM runs WHERE id = ? LIMIT 1", status_params, sql_limits(1, 4096));
+        let status_view: SqliteQueryResult = status_queried.copy();
+        let status_rows = status_view.rows.copy();
+        if status_view.truncated || status_rows.length == 0 {
+            result = { ok: false, code: "storage_error", message: "durable terminal result could not be read", result: { run: run_result_copy, events: { columns: [], rows: [] } } };
+        } else {
+            let status_row: SqliteRow = status_rows[0].copy();
+            let status_cells: array<SqliteValue> = status_row.cells.copy();
+            let run_status: string = status_cells.copy()[0].text_value.unwrap_or("");
+            if run_status != input.to_status.copy() {
+                result = { ok: false, code: "transition_conflict", message: "run terminal transition matched no row", result: { run: run_result_copy, events: { columns: [], rows: [] } } };
+            } else {
+                let event_params: array<SqliteValue> = [sql_text(input.run_id.copy()), sql_int(512)];
+                let event_result: map = sqlite_query_map(sqlite::query(&db_id, "SELECT seq, run_id, event_id, event_type, payload_json, created_at_ms FROM run_events WHERE run_id = ? ORDER BY seq ASC LIMIT ?", event_params, sql_limits(512, 2097152)));
+                result = { ok: true, code: "ok", message: "", result: { run: run_result_copy, events: event_result } };
+            }
+        }
+    } else if run_rows.length == 0 {
         result = { ok: false, code: "run_not_found", message: "terminal commit targets an unknown run", result: { run: run_result_copy, events: { columns: [], rows: [] } } };
     } else {
         // A terminal commit that matched no transition (the run was already

@@ -5,6 +5,7 @@
 
 mod control_store;
 mod error;
+pub(crate) mod extension;
 mod manifest;
 mod pin;
 mod prepare;
@@ -30,7 +31,7 @@ pub use pin::{
     restore_owned_pin,
 };
 pub(crate) use pin::{
-    PreparedProductionPin, prepare_checkpoint_pin, prepare_production_pin,
+    PreparedProductionPin, prepare_checkpoint_pin, prepare_production_pin, receipt_selection_value,
     restore_owned_pin_with_cancellation, seal_production_receipt, validate_owned_admission_receipt,
     validate_owned_harness_fact,
 };
@@ -42,8 +43,8 @@ pub(crate) use prepare::{
 };
 pub use resolve::{
     CompatibilityCheck, EffectOrigin, GraphLock, GraphMetadataDiff, HarnessSelection,
-    HarnessSelectionRequest, LockedEdge, LockedEffect, LockedEffectItem, LockedPackage,
-    PackageRequirement, PackageRevisionDiff, PermissionChange, PermissionChangeKind,
+    HarnessSelectionRequest, LockedEdge, LockedEffect, LockedEffectItem, LockedExtension,
+    LockedPackage, PackageRequirement, PackageRevisionDiff, PermissionChange, PermissionChangeKind,
     PermissionDiff, PermissionIdentity, PermissionLocation, PermissionValue, PurePolicySelection,
     ResolveRequest, ScopeBinding, resolve_installed,
 };

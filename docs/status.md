@@ -59,6 +59,7 @@ project is pre-v1, and absent routes or adapters are listed explicitly.
 | Admission graph pin | Implemented: the native admission transaction captures graph ID, activation generation, package refs, callable, registry identity, workspace, and durable ref. Caller JSON cannot mint the execution binding. |
 | Hot activation | Implemented for new admissions. Existing runs retain their original graph; replay uses the original pin instead of the current activation. |
 | Revocation and missing artifacts | Fail closed with typed graph/pin/artifact errors. Historical builtin captures can remain retained without becoming executable defaults. |
+| First-version `tool_extensions` | Limited to non-managed workspaces. A managed workspace keeps the existing ToolOnly activation; a `tool_extensions` selection is refused and does not change the activation pointer. |
 | Plugin state roots and migrations | Implemented for declared supported state/topology paths with revisioned roots, writer fences, checkpoints, and bounded collection. Unsupported topology/state combinations are rejected. |
 
 ## Jobs, release, and exclusions

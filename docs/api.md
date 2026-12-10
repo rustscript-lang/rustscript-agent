@@ -72,6 +72,8 @@ Plugin routes require a verified bearer plus trusted host-side `InstallAuthoriza
 
 Handlers and authorization are in [`src/gateway/plugins.rs`](../src/gateway/plugins.rs); durable locks, refs, activation generations, history, retention, and revocation are in [`src/plugins/control_store.rs`](../src/plugins/control_store.rs).
 
+The first version of `tool_extensions` is limited to non-managed workspaces. An existing managed ToolOnly activation still admits and runs. Selecting a `tool_extensions` graph for a managed workspace is refused, and that refusal does not replace the activation pointer.
+
 ## Jobs and subagent compatibility
 
 | Method | Path | Semantics |
