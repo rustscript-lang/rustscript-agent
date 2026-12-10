@@ -137,7 +137,12 @@ not ordinary run-token authority.
   read by that binding.
 - `RUSTSCRIPT_AGENT_PLUGIN_DEPLOYMENT_SPACE`: deployment-space string passed
   to the host plugin control. There is no default; it is required when the
-  source root is set. A missing or non-UTF-8 value fails startup.
+  source root is set. A missing or non-UTF-8 value fails startup. A database
+  binds to exactly one deployment space on first plugin activation: a later
+  start or activation under another space fails with
+  `plugin_deployment_space_mismatch` and writes nothing, and the database
+  keeps its original binding. A restored database copy therefore works only
+  under the space it was bound to (see [Deployment](deployment.md)).
 - `RUSTSCRIPT_AGENT_PLUGIN_PUBLISHER_DIR`: optional directory of accepted
   publisher verification keys. Default: unset, so no keys are loaded from a
   directory. Each entry's filename is the publisher ID and its file contents

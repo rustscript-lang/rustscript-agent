@@ -119,6 +119,38 @@ fn plugin_query_text(entry: SqliteTransactionResult, column: int) -> string {
     value
 }
 
+fn query_first_text(result: SqliteQueryResult, column: int) -> string {
+    let mut value: string = "";
+    let rows = result.rows.copy();
+    if rows.length > 0 {
+        let row: SqliteRow = rows[0].copy();
+        let cells = row.cells.copy();
+        if cells.length > column {
+            let cell: SqliteValue = cells[column].copy();
+            if cell.kind == "text" && has_string(cell.text_value.copy()) {
+                value = cell.text_value.copy().unwrap_or(value.copy());
+            }
+        }
+    }
+    value
+}
+
+fn query_first_int(result: SqliteQueryResult, column: int) -> int {
+    let mut value: int = -1;
+    let rows = result.rows.copy();
+    if rows.length > 0 {
+        let row: SqliteRow = rows[0].copy();
+        let cells = row.cells.copy();
+        if cells.length > column {
+            let cell: SqliteValue = cells[column].copy();
+            if cell.kind == "int" && has_int(cell.int_value.copy()) {
+                value = cell.int_value.copy().unwrap_or(value);
+            }
+        }
+    }
+    value
+}
+
 struct PluginLockPutInput {
     graph_id: string,
     lock_json: string,
@@ -230,12 +262,50 @@ pub fn storage_plugin_activate(db_id: resource<sqlite.connection>, payload_json:
     // pointer carries a non-empty space, so a first bind committed in the
     // window before this transaction executes cannot be bypassed with a
     // stale pre-transaction snapshot.
+    // A first activation that carries a non-empty space also creates the
+    // durable binding in this same transaction: the binding insert is
+    // gated by the history insert's success conditions (graph lock,
+    // package refs, generation CAS) plus the first-bind gates (no binding
+    // row yet and no foreign non-empty pointer or history space), so a
+    // refused activation writes no binding row and a successful first
+    // spaced activation can never leave spaced pointer/history rows in an
+    // unbound store. An empty-space activation creates no binding (the
+    // unconfigured path), and an existing binding is never replaced
+    // because the insert requires that no binding row exists at all.
+    // When the stored binding is exactly the requested non-empty space
+    // (just inserted above, or bound earlier), the two backfill updates
+    // that follow rewrite only the deployment space of legacy
+    // empty-space pointer/history rows to that space, under the same
+    // activation success gates (graph lock, package refs, generation
+    // CAS, no foreign non-empty space), so a refused activation
+    // backfills nothing and a failpoint abort rolls the backfills back
+    // with everything else in this transaction. Only the space column
+    // changes; the graph, generation and timestamps of the old rows are
+    // preserved, matching the explicit bind path below.
     let receipt_key: string = match input.receipt_key.copy() { Some(value) => value, None => "" };
     let has_receipt: bool = receipt_key.copy() != "";
     let mut statements: array<SqliteStatement> = [
         {
-            sql: "INSERT INTO plugin_activation_history (graph_id, generation, previous_graph_id, activated_at_ms, deployment_space) SELECT ?, ?, COALESCE((SELECT graph_id FROM plugin_activation), ''), ?, COALESCE(NULLIF(?, ''), (SELECT deployment_space FROM plugin_deployment_binding WHERE id = 1), (SELECT NULLIF(deployment_space, '') FROM plugin_activation WHERE id = 1), '') WHERE EXISTS (SELECT 1 FROM plugin_graph_locks WHERE graph_id = ?) AND (SELECT COUNT(*) FROM plugin_package_refs WHERE graph_id = ?) = ? AND (SELECT COUNT(*) FROM json_each(?) AS provided WHERE EXISTS (SELECT 1 FROM plugin_package_refs AS stored WHERE stored.graph_id = ? AND stored.package_id = json_extract(provided.value, '$.package_id') AND stored.version = json_extract(provided.value, '$.version') AND stored.kind = json_extract(provided.value, '$.kind') AND stored.artifact_id = json_extract(provided.value, '$.artifact_id'))) = ? AND (((SELECT COUNT(*) FROM plugin_activation) = 0 AND ? = 0) OR (SELECT generation FROM plugin_activation) = ?) AND NOT EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE ? <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE ? <> '' AND deployment_space <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE ? = '') AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE ? = '' AND deployment_space <> '')",
-            params: Some([sql_text(input.graph_id.copy()), sql_int(next_generation.copy()), sql_int(input.now_ms.copy()), sql_text(requested_space.copy()), sql_text(input.graph_id.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(input.packages_json.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_int(input.expected_generation.copy()), sql_int(input.expected_generation.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy())]),
+            sql: "INSERT INTO plugin_deployment_binding (id, deployment_space, bound_at_ms) SELECT 1, ?, ? WHERE ? <> '' AND NOT EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE id = 1) AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE deployment_space <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_activation_history WHERE deployment_space <> '' AND deployment_space <> ?) AND EXISTS (SELECT 1 FROM plugin_graph_locks WHERE graph_id = ?) AND (SELECT COUNT(*) FROM plugin_package_refs WHERE graph_id = ?) = ? AND (SELECT COUNT(*) FROM json_each(?) AS provided WHERE EXISTS (SELECT 1 FROM plugin_package_refs AS stored WHERE stored.graph_id = ? AND stored.package_id = json_extract(provided.value, '$.package_id') AND stored.version = json_extract(provided.value, '$.version') AND stored.kind = json_extract(provided.value, '$.kind') AND stored.artifact_id = json_extract(provided.value, '$.artifact_id'))) = ? AND (((SELECT COUNT(*) FROM plugin_activation) = 0 AND ? = 0) OR (SELECT generation FROM plugin_activation) = ?)",
+            params: Some([sql_text(requested_space.copy()), sql_int(input.now_ms.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(input.graph_id.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(input.packages_json.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_int(input.expected_generation.copy()), sql_int(input.expected_generation.copy())]),
+            query: Some(false),
+            limits: Some(plugin_limits()),
+        },
+        {
+            sql: "UPDATE plugin_activation SET deployment_space = ? WHERE deployment_space = '' AND EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE id = 1 AND deployment_space = ?) AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE deployment_space <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_activation_history WHERE deployment_space <> '' AND deployment_space <> ?) AND ? <> '' AND EXISTS (SELECT 1 FROM plugin_graph_locks WHERE graph_id = ?) AND (SELECT COUNT(*) FROM plugin_package_refs WHERE graph_id = ?) = ? AND (SELECT COUNT(*) FROM json_each(?) AS provided WHERE EXISTS (SELECT 1 FROM plugin_package_refs AS stored WHERE stored.graph_id = ? AND stored.package_id = json_extract(provided.value, '$.package_id') AND stored.version = json_extract(provided.value, '$.version') AND stored.kind = json_extract(provided.value, '$.kind') AND stored.artifact_id = json_extract(provided.value, '$.artifact_id'))) = ? AND (((SELECT COUNT(*) FROM plugin_activation) = 0 AND ? = 0) OR (SELECT generation FROM plugin_activation) = ?)",
+            params: Some([sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(input.graph_id.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(input.packages_json.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_int(input.expected_generation.copy()), sql_int(input.expected_generation.copy())]),
+            query: Some(false),
+            limits: Some(plugin_limits()),
+        },
+        {
+            sql: "UPDATE plugin_activation_history SET deployment_space = ? WHERE deployment_space = '' AND EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE id = 1 AND deployment_space = ?) AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE deployment_space <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_activation_history WHERE deployment_space <> '' AND deployment_space <> ?) AND ? <> '' AND EXISTS (SELECT 1 FROM plugin_graph_locks WHERE graph_id = ?) AND (SELECT COUNT(*) FROM plugin_package_refs WHERE graph_id = ?) = ? AND (SELECT COUNT(*) FROM json_each(?) AS provided WHERE EXISTS (SELECT 1 FROM plugin_package_refs AS stored WHERE stored.graph_id = ? AND stored.package_id = json_extract(provided.value, '$.package_id') AND stored.version = json_extract(provided.value, '$.version') AND stored.kind = json_extract(provided.value, '$.kind') AND stored.artifact_id = json_extract(provided.value, '$.artifact_id'))) = ? AND (((SELECT COUNT(*) FROM plugin_activation) = 0 AND ? = 0) OR (SELECT generation FROM plugin_activation) = ?)",
+            params: Some([sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(input.graph_id.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(input.packages_json.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_int(input.expected_generation.copy()), sql_int(input.expected_generation.copy())]),
+            query: Some(false),
+            limits: Some(plugin_limits()),
+        },
+        {
+            sql: "INSERT INTO plugin_activation_history (graph_id, generation, previous_graph_id, activated_at_ms, deployment_space) SELECT ?, ?, COALESCE((SELECT graph_id FROM plugin_activation), ''), ?, COALESCE(NULLIF(?, ''), (SELECT deployment_space FROM plugin_deployment_binding WHERE id = 1), (SELECT NULLIF(deployment_space, '') FROM plugin_activation WHERE id = 1), '') WHERE EXISTS (SELECT 1 FROM plugin_graph_locks WHERE graph_id = ?) AND (SELECT COUNT(*) FROM plugin_package_refs WHERE graph_id = ?) = ? AND (SELECT COUNT(*) FROM json_each(?) AS provided WHERE EXISTS (SELECT 1 FROM plugin_package_refs AS stored WHERE stored.graph_id = ? AND stored.package_id = json_extract(provided.value, '$.package_id') AND stored.version = json_extract(provided.value, '$.version') AND stored.kind = json_extract(provided.value, '$.kind') AND stored.artifact_id = json_extract(provided.value, '$.artifact_id'))) = ? AND (((SELECT COUNT(*) FROM plugin_activation) = 0 AND ? = 0) OR (SELECT generation FROM plugin_activation) = ?) AND NOT EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE ? <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE ? <> '' AND deployment_space <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE ? = '') AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE ? = '' AND deployment_space <> '') AND NOT EXISTS (SELECT 1 FROM plugin_activation_history WHERE ? <> '' AND deployment_space <> '' AND deployment_space <> ?)",
+            params: Some([sql_text(input.graph_id.copy()), sql_int(next_generation.copy()), sql_int(input.now_ms.copy()), sql_text(requested_space.copy()), sql_text(input.graph_id.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(input.packages_json.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_int(input.expected_generation.copy()), sql_int(input.expected_generation.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy())]),
             query: Some(false),
             limits: Some(plugin_limits()),
         },
@@ -264,18 +334,18 @@ pub fn storage_plugin_activate(db_id: resource<sqlite.connection>, payload_json:
         limits: Some(plugin_limits()),
     };
     statements[statements.length] = {
-        sql: "SELECT CASE WHEN EXISTS (SELECT 1 FROM plugin_graph_locks WHERE graph_id = ?) THEN 1 ELSE 0 END, COALESCE((SELECT generation FROM plugin_activation), -1), CASE WHEN (SELECT COUNT(*) FROM plugin_package_refs WHERE graph_id = ?) = ? AND (SELECT COUNT(*) FROM json_each(?) AS provided WHERE EXISTS (SELECT 1 FROM plugin_package_refs AS stored WHERE stored.graph_id = ? AND stored.package_id = json_extract(provided.value, '$.package_id') AND stored.version = json_extract(provided.value, '$.version') AND stored.kind = json_extract(provided.value, '$.kind') AND stored.artifact_id = json_extract(provided.value, '$.artifact_id'))) = ? THEN 1 ELSE 0 END, CASE WHEN NOT EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE ? <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE ? <> '' AND deployment_space <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE ? = '') AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE ? = '' AND deployment_space <> '') THEN 1 ELSE 0 END, COALESCE(NULLIF(?, ''), (SELECT deployment_space FROM plugin_deployment_binding WHERE id = 1), (SELECT NULLIF(deployment_space, '') FROM plugin_activation WHERE id = 1), '')",
-        params: Some([sql_text(input.graph_id.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(input.packages_json.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy())]),
+        sql: "SELECT CASE WHEN EXISTS (SELECT 1 FROM plugin_graph_locks WHERE graph_id = ?) THEN 1 ELSE 0 END, COALESCE((SELECT generation FROM plugin_activation), -1), CASE WHEN (SELECT COUNT(*) FROM plugin_package_refs WHERE graph_id = ?) = ? AND (SELECT COUNT(*) FROM json_each(?) AS provided WHERE EXISTS (SELECT 1 FROM plugin_package_refs AS stored WHERE stored.graph_id = ? AND stored.package_id = json_extract(provided.value, '$.package_id') AND stored.version = json_extract(provided.value, '$.version') AND stored.kind = json_extract(provided.value, '$.kind') AND stored.artifact_id = json_extract(provided.value, '$.artifact_id'))) = ? THEN 1 ELSE 0 END, CASE WHEN NOT EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE ? <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE ? <> '' AND deployment_space <> '' AND deployment_space <> ?) AND NOT EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE ? = '') AND NOT EXISTS (SELECT 1 FROM plugin_activation WHERE ? = '' AND deployment_space <> '') AND NOT EXISTS (SELECT 1 FROM plugin_activation_history WHERE ? <> '' AND deployment_space <> '' AND deployment_space <> ?) THEN 1 ELSE 0 END, COALESCE(NULLIF(?, ''), (SELECT deployment_space FROM plugin_deployment_binding WHERE id = 1), (SELECT NULLIF(deployment_space, '') FROM plugin_activation WHERE id = 1), '')",
+        params: Some([sql_text(input.graph_id.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(input.packages_json.copy()), sql_text(input.graph_id.copy()), sql_int(input.package_count.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy()), sql_text(requested_space.copy())]),
         query: Some(true),
         limits: Some(plugin_limits()),
     };
     let transaction_result: array<SqliteTransactionResult> = sqlite::transaction(&db_id, statements);
     let mut result: map = plugin_control_error("plugin_control_unavailable", "plugin control storage is unavailable");
-    let classify_index: int = if has_receipt => { 4 } else => { 3 };
+    let classify_index: int = if has_receipt => { 7 } else => { 6 };
     if transaction_result.length > classify_index {
-        let history_rows: int = plugin_tx_rows(transaction_result[0].copy());
-        let pointer_rows: int = plugin_tx_rows(transaction_result[1].copy());
-        let receipt_rows: int = if has_receipt => { plugin_tx_rows(transaction_result[2].copy()) } else => { 1 };
+        let history_rows: int = plugin_tx_rows(transaction_result[3].copy());
+        let pointer_rows: int = plugin_tx_rows(transaction_result[4].copy());
+        let receipt_rows: int = if has_receipt => { plugin_tx_rows(transaction_result[5].copy()) } else => { 1 };
         let classification: SqliteTransactionResult = transaction_result[classify_index].copy();
         let space_ok: int = plugin_query_int(classification.copy(), 3);
         let effective_space: string = plugin_query_text(classification.copy(), 4);
@@ -320,14 +390,55 @@ struct PluginSpaceInput {
     deployment_space: Option<string>,
 }
 
-// History reads are always space-filtered: an empty or missing space is a
-// mismatch error here, never an unfiltered scan. Legacy empty-space rows
-// become visible only after a first bind backfills them to a real space.
+// History reads are always space-filtered against the durable binding,
+// never an unfiltered scan. A bound store refuses an empty or foreign
+// space. A store that was never bound (no binding row) may read its own
+// empty-space rows, and only those: a non-empty read there returns an
+// empty result even when the history already carries rows in the
+// requested space, so an unbound store never leaks spaced history
+// before its first bind. Legacy empty-space rows become visible under
+// a real space only after a first bind backfills them, either through
+// the explicit bind below or through the first spaced activation,
+// which backfills in its own binding transaction (see
+// `storage_plugin_activate`). Spaced rows in
+// an unbound store are unreachable through the production activation
+// entrypoint, because a first spaced activation creates the binding in
+// the same transaction (see `storage_plugin_activate`); the suppression
+// below is retained as a defense for legacy or crafted rows only.
+fn plugin_activation_history_space_mismatch(classified: SqliteQueryResult, space: string) -> bool {
+    let bound: int = query_first_int(classified.copy(), 0);
+    let bound_space: string = query_first_text(classified.copy(), 1);
+    let mut mismatch: bool = false;
+    if bound == 1 {
+        mismatch = space.copy() == "" || bound_space.copy() != space.copy();
+    }
+    mismatch
+}
+
+fn plugin_activation_history_space_suppressed(classified: SqliteQueryResult, space: string) -> bool {
+    let bound: int = query_first_int(classified.copy(), 0);
+    bound == 0 && space.copy() != ""
+}
+
+fn plugin_activation_history_empty_result() -> map {
+    ok_query({columns: [], rows: [], truncated: false, next_cursor: no_int()})
+}
+
+fn plugin_activation_history_mismatch_error(space: string) -> map {
+    let message: string = if space.copy() == "" => { "plugin deployment space is required to read activation history" } else => { "plugin deployment space does not match the stored deployment space" };
+    plugin_control_error("plugin_deployment_space_mismatch", message)
+}
+
 pub fn storage_plugin_activation_history(db_id: resource<sqlite.connection>, payload_json: string) -> map {
     let input: PluginSpaceInput = json::decode::<PluginSpaceInput>(payload_json);
     let space: string = match input.deployment_space.copy() { Some(value) => value, None => "" };
-    if space.copy() == "" => {
-        plugin_control_error("plugin_deployment_space_mismatch", "plugin deployment space is required to read activation history")
+    let classified: SqliteQueryResult = sqlite::query(&db_id, "SELECT CASE WHEN EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE id = 1) THEN 1 ELSE 0 END, COALESCE((SELECT deployment_space FROM plugin_deployment_binding WHERE id = 1), '')", [], plugin_limits());
+    let space_mismatch: bool = plugin_activation_history_space_mismatch(classified.copy(), space.copy());
+    let space_suppressed: bool = plugin_activation_history_space_suppressed(classified.copy(), space.copy());
+    if space_mismatch => {
+        plugin_activation_history_mismatch_error(space.copy())
+    } else if space_suppressed => {
+        plugin_activation_history_empty_result()
     } else => {
         let params: array<SqliteValue> = [sql_text(space.copy())];
         ok_query(sqlite::query(&db_id, "SELECT graph_id, generation, previous_graph_id, activated_at_ms, deployment_space FROM plugin_activation_history WHERE deployment_space = ? ORDER BY generation ASC", params, plugin_limits()))
@@ -351,8 +462,13 @@ struct PluginHistoryRecentInput {
 pub fn storage_plugin_activation_history_entry(db_id: resource<sqlite.connection>, payload_json: string) -> map {
     let input: PluginHistoryEntryInput = json::decode::<PluginHistoryEntryInput>(payload_json);
     let space: string = match input.deployment_space.copy() { Some(value) => value, None => "" };
-    if space.copy() == "" => {
-        plugin_control_error("plugin_deployment_space_mismatch", "plugin deployment space is required to read activation history")
+    let classified: SqliteQueryResult = sqlite::query(&db_id, "SELECT CASE WHEN EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE id = 1) THEN 1 ELSE 0 END, COALESCE((SELECT deployment_space FROM plugin_deployment_binding WHERE id = 1), '')", [], plugin_limits());
+    let space_mismatch: bool = plugin_activation_history_space_mismatch(classified.copy(), space.copy());
+    let space_suppressed: bool = plugin_activation_history_space_suppressed(classified.copy(), space.copy());
+    if space_mismatch => {
+        plugin_activation_history_mismatch_error(space.copy())
+    } else if space_suppressed => {
+        plugin_activation_history_empty_result()
     } else => {
         let params: array<SqliteValue> = [sql_int(input.generation.copy()), sql_text(space.copy())];
         ok_query(sqlite::query(&db_id, "SELECT graph_id, generation, previous_graph_id, activated_at_ms, deployment_space FROM plugin_activation_history WHERE generation = ? AND deployment_space = ? LIMIT 1", params, plugin_limits()))
@@ -370,8 +486,13 @@ pub fn storage_plugin_activation_history_recent(db_id: resource<sqlite.connectio
         limit = 512;
     }
     let space: string = match input.deployment_space.copy() { Some(value) => value, None => "" };
-    if space.copy() == "" => {
-        plugin_control_error("plugin_deployment_space_mismatch", "plugin deployment space is required to read activation history")
+    let classified: SqliteQueryResult = sqlite::query(&db_id, "SELECT CASE WHEN EXISTS (SELECT 1 FROM plugin_deployment_binding WHERE id = 1) THEN 1 ELSE 0 END, COALESCE((SELECT deployment_space FROM plugin_deployment_binding WHERE id = 1), '')", [], plugin_limits());
+    let space_mismatch: bool = plugin_activation_history_space_mismatch(classified.copy(), space.copy());
+    let space_suppressed: bool = plugin_activation_history_space_suppressed(classified.copy(), space.copy());
+    if space_mismatch => {
+        plugin_activation_history_mismatch_error(space.copy())
+    } else if space_suppressed => {
+        plugin_activation_history_empty_result()
     } else => {
         let params: array<SqliteValue> = [sql_text(space.copy()), sql_int(limit.copy())];
         ok_query(sqlite::query(&db_id, "SELECT graph_id, generation, previous_graph_id, activated_at_ms, deployment_space FROM plugin_activation_history WHERE deployment_space = ? ORDER BY generation DESC LIMIT ?", params, plugin_limits()))

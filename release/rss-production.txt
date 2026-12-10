@@ -68,6 +68,7 @@ rss/tools/dispatch.rss
 rss/tools/dispatch_entry.rss
 rss/tools/patch.rss
 rss/tools/patch_entry.rss
+rss/tools/plugin_evolution.rss
 rss/tools/process.rss
 rss/tools/process_entry.rss
 rss/tools/read_file.rss

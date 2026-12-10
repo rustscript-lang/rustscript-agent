@@ -6986,3 +6986,1180 @@ async fn status_reports_recent_generations_beyond_history_cap() {
     assert_eq!(history[16]["rollbackable"], true);
     http.close().await;
 }
+
+// ---------------------------------------------------------------------------
+// M5: deterministic end-to-end acceptance over the real Gateway chain.
+// The scripted provider freezes only the model replies; file writes, package
+// capture, RSS compilation, staging, human approval over HTTP, graph
+// publication, the tool VM and persistence are all the production paths.
+// Steps follow `m5-acceptance-scenario.md` in order, with the three fault
+// injections (lost acknowledgement, pre-gate stop, tampered candidate)
+// folded into the same chain instead of standing in for it.
+// ---------------------------------------------------------------------------
+
+/// Reads the durable request-keyed publication receipt for one approval
+/// through the production control store. `None` means no publication ever
+/// committed for that approval.
+fn m5_receipt(config: &AgentGatewayConfig, db: &Path, approval_id: &str) -> Option<Value> {
+    let persistence =
+        rustscript_agent::GatewayPersistence::open(config, db).expect("reopen for receipt read");
+    let control = rustscript_agent::plugins::PluginControlStore::new(&persistence);
+    control
+        .publish_receipt(&format!("plugin-publish:{approval_id}"))
+        .expect("publish receipt read")
+        .map(|receipt| receipt.receipt)
+}
+
+/// Collects the production SSE stream for one run in the background and
+/// resolves with the wire text once `run.completed` has been delivered
+/// (or the stream ends or stalls, in which case the partial wire text is
+/// returned so the caller's assertions fail with context).
+fn m5_spawn_sse(address: SocketAddr, run_id: String) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let client: hyper_util::client::legacy::Client<_, Full<Bytes>> =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build_http();
+        let request = hyper::Request::builder()
+            .method("GET")
+            .uri(format!("http://{address}/v1/runs/{run_id}/events"))
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(hyper::header::ACCEPT, "text/event-stream")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response =
+            match tokio::time::timeout(Duration::from_secs(120), client.request(request)).await {
+                Ok(Ok(response)) => response,
+                _ => return String::new(),
+            };
+        let content_type = response
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        if !content_type.starts_with("text/event-stream") {
+            return format!("unexpected SSE content type: {content_type}");
+        }
+        let mut body = response.into_body();
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(120), body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        bytes.extend_from_slice(data);
+                    }
+                    let wire = String::from_utf8_lossy(&bytes).into_owned();
+                    if wire.contains("run.completed") {
+                        return wire;
+                    }
+                }
+                _ => return String::from_utf8_lossy(&bytes).into_owned(),
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn m5_deterministic_full_chain_acceptance() {
+    let setup = m3_setup("m5-full-chain");
+    let (http, service) = m3_gateway(&setup, true).await;
+    // Package contents the model writes through real `write_file` tool
+    // calls in the first run, per the scenario: the two RSS sources plus
+    // `tool.yaml`. The workspace holds `main.rss` at its root and the
+    // package entry `tools.rss` under `wordcount_pkg/`; the manifest is
+    // package metadata (not a captured source) and names `tools.rss` as
+    // the entry. A pure-tool capture admits exactly the entry source
+    // plus `tool.yaml`, so `main.rss` stays a workspace-held source
+    // outside the captured package directory while still landing
+    // byte-exact in the workspace.
+    let entry_source = wordcount_source().to_string();
+    let main_source = format!("// main source written beside the package entry\n{entry_source}");
+    let manifest = format!(
+        "format: rustscript.plugin/v1\n\
+         id: {WORDCOUNT_ID}\n\
+         version: 1.0.0\n\
+         kind: tool\n\
+         runtime: \">=0.1.0, <0.2.0\"\n\
+         contract: agent.tool/v1\n\
+         host_abi: agent.cap/v1\n\
+         entry:\n  \
+         path: tools.rss\n  \
+         export: run\n\
+         dependencies: []\n\
+         capabilities: []\n\
+         effects:\n  \
+         contract: agent.effects/v1\n  \
+         entries:\n    \
+         run:\n      \
+         direct: []\n      \
+         delegated: []\n"
+    );
+    let tool_yaml = format!(
+        "name: wordcount\ndescription: {WORDCOUNT_DESCRIPTION}\nparameters:\n  type: object\n  additionalProperties: false\n  properties:\n    text:\n      type: string\n  required:\n    - text\n"
+    );
+    // Baseline graph at generation 1: the basecount tool plus the builtin
+    // wordcount the first run calls in-run. Publishing both packages in
+    // one activation keeps the staged candidate at target generation 2.
+    let base_dir = setup.source.join("dev/basecount");
+    write_package(
+        &base_dir,
+        M3_BASE_ID,
+        "Base count tool",
+        wordcount_source(),
+        "[]",
+    );
+    std::fs::write(
+        base_dir.join("tool.yaml"),
+        "name: basecount\ndescription: Base count tool\nparameters:\n  type: object\n  additionalProperties: false\n  properties:\n    text:\n      type: string\n  required:\n    - text\n",
+    )
+    .unwrap();
+    // The builtin baseline wordcount is byte-identical to the package
+    // the first run writes below, so both names resolve to one artifact.
+    let wordcount_dir = setup.source.join("dev/wordcount");
+    std::fs::create_dir_all(&wordcount_dir).unwrap();
+    std::fs::write(wordcount_dir.join("manifest.yaml"), &manifest).unwrap();
+    std::fs::write(wordcount_dir.join("tools.rss"), &entry_source).unwrap();
+    std::fs::write(wordcount_dir.join("tool.yaml"), &tool_yaml).unwrap();
+    let (base_graph, base_generation, _) = m4_publish_graph(
+        &http,
+        0,
+        &[
+            ("dev/basecount", M3_BASE_ID, "1.0.0"),
+            ("dev/wordcount", WORDCOUNT_ID, "1.0.0"),
+        ],
+    )
+    .await;
+    assert_eq!(base_generation, 1, "baseline must be generation 1");
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db),
+        (base_graph.clone(), base_generation),
+        "baseline graph must be the published generation-1 graph"
+    );
+
+    // Setup: one session, workspace bound through the HTTP route before any
+    // run starts (the named lifecycle workspace is the same root the run
+    // requests below resolve to).
+    let session_id = m3_create_session(&http).await;
+    let (status, bound, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/sessions/{session_id}/workspace"),
+            json!({"workspace": "name:lifecycle"}),
+        )
+        .await;
+    assert_eq!(status, 200, "workspace bind: {raw}");
+    assert_eq!(bound["session"]["workspace"]["selector"], "name:lifecycle");
+
+    // The package contents defined above are what the first run writes.
+    std::fs::create_dir_all(setup.workspace.join("wordcount_pkg")).unwrap();
+
+    // -- Step 1: first run writes the package, stages it, and completes.
+    let provider = Arc::new(GatedProvider::new());
+    service.inject_provider_host(Arc::clone(&provider) as Arc<dyn AgentProviderHost>);
+    let run_id = m3_create_run(&http, &session_id, "write, stage and activate wordcount").await;
+    let sse = m5_spawn_sse(http.address, run_id.clone());
+    provider
+        .wait_for_index(0, Duration::from_secs(60))
+        .expect("initial provider call");
+    provider.release(tool_call(
+        "m5-w1",
+        "write_file",
+        json!({"path": "main.rss", "content": main_source}),
+    ));
+    provider
+        .wait_for_index(1, Duration::from_secs(60))
+        .expect("main source write follow-up");
+    provider.release(tool_call(
+        "m5-w2",
+        "write_file",
+        json!({"path": "wordcount_pkg/tools.rss", "content": entry_source}),
+    ));
+    provider
+        .wait_for_index(2, Duration::from_secs(60))
+        .expect("entry source write follow-up");
+    provider.release(tool_call(
+        "m5-w3",
+        "write_file",
+        json!({"path": "wordcount_pkg/manifest.yaml", "content": manifest}),
+    ));
+    provider
+        .wait_for_index(3, Duration::from_secs(60))
+        .expect("manifest write follow-up");
+    provider.release(tool_call(
+        "m5-w4",
+        "write_file",
+        json!({"path": "wordcount_pkg/tool.yaml", "content": tool_yaml}),
+    ));
+    let stage_request = provider
+        .wait_for_index(4, Duration::from_secs(60))
+        .expect("stage provider call");
+    let stage_names = m3_tool_names(&stage_request);
+    for expected in [
+        "write_file",
+        "plugin_stage",
+        "plugin_activate",
+        "plugin_status",
+        "plugin_disable",
+        "plugin_rollback",
+    ] {
+        assert!(
+            stage_names.iter().any(|name| name == expected),
+            "enabled run must advertise {expected}: {stage_names:?}"
+        );
+    }
+    // The written bytes are durable before any approval exists, and the
+    // active generation has not moved.
+    assert_eq!(
+        std::fs::read_to_string(setup.workspace.join("main.rss")).unwrap(),
+        main_source,
+        "main.rss bytes written by the tool must land on disk exactly"
+    );
+    assert_eq!(
+        std::fs::read_to_string(setup.workspace.join("wordcount_pkg/tools.rss")).unwrap(),
+        entry_source,
+        "entry source bytes written by the tool must land on disk exactly"
+    );
+    assert_eq!(
+        std::fs::read_to_string(setup.workspace.join("wordcount_pkg/manifest.yaml")).unwrap(),
+        manifest,
+        "manifest bytes written by the tool must land on disk exactly"
+    );
+    assert_eq!(
+        std::fs::read_to_string(setup.workspace.join("wordcount_pkg/tool.yaml")).unwrap(),
+        tool_yaml,
+        "tool.yaml bytes written by the tool must land on disk exactly"
+    );
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db),
+        (base_graph.clone(), base_generation),
+        "writes and staging preparation must not advance the generation"
+    );
+    provider.release(tool_call(
+        "m5-stage",
+        "plugin_stage",
+        m3_stage_args_for(WORDCOUNT_ID, "1.0.0"),
+    ));
+    let after_stage = provider
+        .wait_for_index(5, Duration::from_secs(60))
+        .expect("post-stage provider call");
+    let mut approval_ids = m3_scan_approval_ids(&after_stage.to_string());
+    approval_ids.retain(|id| id.contains(&run_id));
+    assert_eq!(
+        approval_ids.len(),
+        1,
+        "one staged approval: {approval_ids:?} request: {after_stage}"
+    );
+    let approval_id = approval_ids[0].clone();
+
+    // -- Step 2: staging froze a `human_pending` approval whose binding is
+    // server-computed and whose preview names the whole change.
+    let binding = service
+        .staged_plugin_binding(&approval_id)
+        .expect("durable staged binding");
+    assert_eq!(binding["run_id"], run_id);
+    assert_eq!(binding["session_id"], session_id);
+    assert_eq!(binding["deployment_space"], "owner-space");
+    assert_eq!(binding["expected_generation"], 1);
+    assert_eq!(binding["target_generation"], 2);
+    assert_eq!(binding["package_id"], WORDCOUNT_ID);
+    assert_eq!(binding["version"], "1.0.0");
+    assert_eq!(binding["tool_name"], "wordcount");
+    let artifact_id = binding["artifact_id"].as_str().expect("artifact id");
+    assert!(
+        !artifact_id.is_empty(),
+        "binding must carry the artifact id"
+    );
+    let graph_a = binding["graph_id"]
+        .as_str()
+        .expect("candidate graph")
+        .to_string();
+    assert!(!graph_a.is_empty(), "binding must carry the graph id");
+    assert!(
+        binding["expires_at_ms"]
+            .as_u64()
+            .is_some_and(|value| value > 0),
+        "binding must carry a deadline: {binding}"
+    );
+    let packages = binding["packages"].as_array().expect("binding packages");
+    assert!(
+        packages.iter().any(|item| {
+            item["package_id"] == WORDCOUNT_ID && item["artifact_id"] == artifact_id
+        }),
+        "binding packages must pin the candidate artifact: {binding}"
+    );
+    // Schema digest: the binding schema diff must equal the staged change
+    // exactly, and the locked extension captured from the package must
+    // carry the canonical parameters of the written `tool.yaml`.
+    assert_eq!(
+        binding["schema_diff"],
+        json!({"added_tools": [], "removed_tools": ["basecount"], "changed_tools": []}),
+        "binding schema diff must match the staged change exactly: {binding}"
+    );
+    let candidate_lock = {
+        let persistence = rustscript_agent::GatewayPersistence::open(&setup.config, &setup.db)
+            .expect("reopen candidate lock store");
+        rustscript_agent::plugins::PluginControlStore::new(&persistence)
+            .load_lock(&graph_a)
+            .expect("candidate lock")
+            .lock
+    };
+    assert_eq!(
+        candidate_lock.graph_id, graph_a,
+        "binding graph must name the stored candidate lock"
+    );
+    let candidate_extensions = match &candidate_lock.harness_selection {
+        rustscript_agent::plugins::HarnessSelection::ToolExtensions { extensions, .. } => {
+            extensions
+        }
+        other => panic!("candidate lock must select tool extensions: {other:?}"),
+    };
+    let locked_wordcount = candidate_extensions
+        .iter()
+        .find(|extension| extension.name == "wordcount")
+        .unwrap_or_else(|| panic!("candidate lock must carry wordcount: {candidate_extensions:?}"));
+    assert_eq!(locked_wordcount.package_id, WORDCOUNT_ID);
+    assert_eq!(
+        locked_wordcount.artifact_id, artifact_id,
+        "binding artifact digest must equal the locked package artifact"
+    );
+    assert_eq!(locked_wordcount.description, WORDCOUNT_DESCRIPTION);
+    assert_eq!(locked_wordcount.entry, "tools.rss");
+    assert_eq!(
+        serde_json::to_value(&locked_wordcount.parameters).expect("locked schema digest"),
+        json!({"additionalProperties": false, "properties": {"text": {"type": "string"}}, "required": ["text"], "type": "object"}),
+        "locked schema digest must equal the canonical parameters captured from tool.yaml"
+    );
+    let (status, pending, raw) = http
+        .request("GET", &format!("/v1/runs/{run_id}/approvals"), json!({}))
+        .await;
+    assert_eq!(status, 200, "{raw}");
+    let approvals = pending["approvals"].as_array().expect("approvals array");
+    let previewed = approvals
+        .iter()
+        .find(|item| item["approval_id"] == approval_id)
+        .unwrap_or_else(|| panic!("staged approval not listed: {pending}"));
+    assert_eq!(previewed["tool_name"], "plugin_stage");
+    assert_eq!(previewed["state"], "pending");
+    let preview = previewed["preview"].as_str().unwrap_or_default();
+    for expected in [
+        "plugin_stage".to_string(),
+        WORDCOUNT_ID.to_string(),
+        "1.0.0".to_string(),
+        "tool wordcount".to_string(),
+        format!("artifact {artifact_id}"),
+        format!("graph {graph_a}"),
+        "added= removed=basecount changed=".to_string(),
+        "target generation 2".to_string(),
+        "expires ".to_string(),
+    ] {
+        assert!(
+            preview.contains(&expected),
+            "preview must contain {expected:?}: {preview}"
+        );
+    }
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db),
+        (base_graph.clone(), base_generation),
+        "staging must not advance the generation before approval"
+    );
+
+    // -- Steps 3 + fault injection (lost acknowledgement): release the
+    // activate call so it parks on the approval, drop the commit
+    // acknowledgement exactly once, then resolve with the bare decision.
+    provider.release(tool_call(
+        "m5-act",
+        "plugin_activate",
+        json!({"approval_id": approval_id}),
+    ));
+    service.inject_plugin_activate_ack_loss();
+    let (status, resolved, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_id}/approvals/{approval_id}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "exact human approval: {raw}");
+    assert_eq!(resolved["state"], "approved");
+    let after_activate = provider
+        .wait_for_index(6, Duration::from_secs(60))
+        .expect("post-activate provider call");
+    let after_activate_text = after_activate.to_string();
+    assert!(
+        after_activate_text.contains("\"idempotent\":true")
+            || after_activate_text.contains("\"idempotent\": true"),
+        "lost ack must recover the committed receipt by request key: {after_activate_text}"
+    );
+    assert!(
+        m4_has_pair(&after_activate_text, "generation", 2),
+        "lost-ack publication must report generation 2 exactly once: {after_activate_text}"
+    );
+    assert!(
+        after_activate_text.contains(&graph_a),
+        "activation receipt must bind the staged candidate graph: {after_activate_text}"
+    );
+    // Replaying the same approval in its owning run returns the original
+    // receipt and creates no second generation.
+    provider.release(tool_call(
+        "m5-act-replay",
+        "plugin_activate",
+        json!({"approval_id": approval_id}),
+    ));
+    let after_replay = provider
+        .wait_for_index(7, Duration::from_secs(60))
+        .expect("post-replay provider call");
+    let replay_text = after_replay.to_string();
+    assert!(
+        replay_text.contains("\"idempotent\":true") || replay_text.contains("\"idempotent\": true"),
+        "same-run replay must return the original receipt: {replay_text}"
+    );
+    assert!(
+        m4_has_pair(&replay_text, "generation", 2),
+        "replay must report generation 2: {replay_text}"
+    );
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db),
+        (graph_a.clone(), 2),
+        "lost-ack recovery and replay must not create another generation"
+    );
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+    // The first run itself calls the builtin wordcount for
+    // `wordcount("abc def")` and keeps going: the live result and the
+    // persisted row (asserted after completion) must both carry
+    // `data.length = 7`, and the run ends with this exact final answer.
+    provider.release(tool_call(
+        "m5-wc-first",
+        "wordcount",
+        json!({"text": "abc def"}),
+    ));
+    let after_first_wordcount = provider
+        .wait_for_index(8, Duration::from_secs(60))
+        .expect("post-first-wordcount provider call");
+    assert!(
+        m4_has_pair(&after_first_wordcount.to_string(), "length", 7),
+        "first-run builtin wordcount must return data.length=7 live: {after_first_wordcount}"
+    );
+    provider.release_final(json!({
+        "text": "m5 first run complete",
+        "tool_calls": [],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        "reasoning": "",
+        "stop_reason": "stop"
+    }));
+    let events = wait_run_terminal(&service, &run_id).await;
+    assert!(
+        events.iter().any(|event| event["event"] == "run.completed"),
+        "first run must complete over SSE: {events:?}"
+    );
+    for call_id in [
+        "m5-w1",
+        "m5-w2",
+        "m5-w3",
+        "m5-w4",
+        "m5-stage",
+        "m5-act",
+        "m5-act-replay",
+        "m5-wc-first",
+    ] {
+        assert!(
+            events.iter().any(|event| {
+                event["event"] == "tool.completed"
+                    && event["data"]["tool_call_id"].as_str() == Some(call_id)
+            }),
+            "every completed tool call of the first run must publish tool.completed ({call_id}): {events:?}"
+        );
+    }
+    let wire = tokio::time::timeout(Duration::from_secs(30), sse)
+        .await
+        .expect("SSE collector must finish after run.completed")
+        .unwrap_or_else(|_| String::new());
+    assert!(
+        wire.contains("run.completed") && wire.contains("tool.completed"),
+        "the SSE wire must carry tool.completed through run.completed: {wire}"
+    );
+    for call_id in ["m5-w1", "m5-w2", "m5-w3", "m5-w4", "m5-wc-first"] {
+        assert!(
+            wire.contains(call_id),
+            "SSE wire must carry {call_id}: {wire}"
+        );
+    }
+    // Step 3 receipt: request-keyed, durable, bound to the candidate graph.
+    let receipt = m5_receipt(&setup.config, &setup.db, &approval_id).expect("durable receipt");
+    assert_eq!(receipt["generation"], 2);
+    assert_eq!(
+        receipt["graph_id"], graph_a,
+        "receipt must bind candidate A"
+    );
+    assert_eq!(
+        receipt["artifact_id"], artifact_id,
+        "receipt must bind the staged artifact digest"
+    );
+    let generation_a = 2;
+
+    // Step 1 persistence: the first run's own wordcount call and its
+    // final answer are durable session rows, read back over HTTP.
+    let messages = m4_session_messages(&http, &session_id).await;
+    let result_first = tool_result_text(&messages, "m5-wc-first");
+    assert!(
+        m4_has_pair(&result_first, "length", 7),
+        "first run must persist data.length=7 for wordcount(\"abc def\"): {result_first}"
+    );
+    let rows = messages
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| messages.as_array())
+        .unwrap_or_else(|| panic!("messages have no rows: {messages}"));
+    let mut final_texts: Vec<String> = Vec::new();
+    for message in rows {
+        if let Some(text) = message.get("text").and_then(Value::as_str) {
+            final_texts.push(text.to_string());
+        }
+        match message.get("content") {
+            Some(Value::String(text)) => final_texts.push(text.clone()),
+            Some(Value::Array(blocks)) => {
+                for block in blocks {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        final_texts.push(text.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        final_texts
+            .iter()
+            .any(|text| text == "m5 first run complete"),
+        "first run final answer text must persist exactly: {final_texts:?} {messages}"
+    );
+
+    // -- Step 4: a fresh run in the same session discovers and really calls
+    // the published tool; the result persists with `data.length = 7`.
+    let requests_a = m4_scripted_run(
+        &http,
+        &service,
+        &session_id,
+        "count with the published wordcount",
+        vec![tool_call(
+            "m5-wc-a",
+            "wordcount",
+            json!({"text": "abc def"}),
+        )],
+    )
+    .await;
+    let schema_a = tool_by_name(&requests_a[0], "wordcount").clone();
+    assert_eq!(schema_a["description"], WORDCOUNT_DESCRIPTION);
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db),
+        (graph_a.clone(), generation_a),
+        "activation must stay on candidate A while the step-4 run executes"
+    );
+    let messages = m4_session_messages(&http, &session_id).await;
+    let result_a = tool_result_text(&messages, "m5-wc-a");
+    assert!(
+        m4_has_pair(&result_a, "length", 7),
+        "step-4 run must persist data.length=7 for wordcount(\"abc def\"): {result_a}"
+    );
+
+    // -- Step 5: negative controls. A denied candidate and, separately, an
+    // expired approval must leave pointer, history and receipts untouched.
+    let denied_provider = Arc::new(GatedProvider::new());
+    let (run_denied, approval_denied) = m3_parked_stage(
+        &http,
+        &service,
+        &denied_provider,
+        &session_id,
+        m3_stage_args_for(WORDCOUNT_ID, "1.0.0"),
+    )
+    .await;
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_denied}/approvals/{approval_denied}"),
+            json!({"decision": "denied"}),
+        )
+        .await;
+    assert_eq!(status, 200, "deny: {raw}");
+    let denied_text = m3_finish_parked(&service, &denied_provider, &run_denied).await;
+    assert!(
+        denied_text.contains("plugin_approval_denied"),
+        "denied activation must fail closed: {denied_text}"
+    );
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db),
+        (graph_a.clone(), generation_a)
+    );
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+    assert!(
+        m5_receipt(&setup.config, &setup.db, &approval_denied).is_none(),
+        "a denied candidate must record no publication receipt"
+    );
+
+    service.set_plugin_stage_ttl_ms(300);
+    let expired_provider = Arc::new(GatedProvider::new());
+    let (run_expired, approval_expired) = m3_parked_stage(
+        &http,
+        &service,
+        &expired_provider,
+        &session_id,
+        m3_stage_args_for(WORDCOUNT_ID, "1.0.0"),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_expired}/approvals/{approval_expired}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 410, "expired approval must be refused: {raw}");
+    let expired_text = m3_finish_parked(&service, &expired_provider, &run_expired).await;
+    assert!(
+        expired_text.contains("plugin_approval_expired"),
+        "expired activation must fail closed: {expired_text}"
+    );
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db),
+        (graph_a.clone(), generation_a)
+    );
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+    assert!(
+        m5_receipt(&setup.config, &setup.db, &approval_expired).is_none(),
+        "an expired candidate must record no publication receipt"
+    );
+    service.set_plugin_stage_ttl_ms(900_000);
+    // Step 5 schema witness: the denied and expired candidates must also
+    // leave the live schema untouched, read back on a fresh run.
+    let requests_unchanged = m4_scripted_run(
+        &http,
+        &service,
+        &session_id,
+        "wordcount after denied and expired candidates",
+        vec![tool_call(
+            "m5-wc-unchanged",
+            "wordcount",
+            json!({"text": "abc def"}),
+        )],
+    )
+    .await;
+    assert_eq!(
+        tool_by_name(&requests_unchanged[0], "wordcount"),
+        &schema_a,
+        "denied and expired candidates must leave the live schema unchanged"
+    );
+    let messages = m4_session_messages(&http, &session_id).await;
+    let result_unchanged = tool_result_text(&messages, "m5-wc-unchanged");
+    assert!(
+        m4_has_pair(&result_unchanged, "length", 7),
+        "unchanged schema must still execute with data.length=7: {result_unchanged}"
+    );
+
+    // -- Fault injection: tampered candidate bytes after approval. The
+    // activation must refuse with `plugin_candidate_tampered` and the
+    // pointer must not move; the exact bytes are then restored.
+    let tamper_provider = Arc::new(GatedProvider::new());
+    let (run_tamper, approval_tamper) = m3_parked_stage(
+        &http,
+        &service,
+        &tamper_provider,
+        &session_id,
+        m3_stage_args_for(WORDCOUNT_ID, "1.0.0"),
+    )
+    .await;
+    std::fs::write(
+        setup.workspace.join("wordcount_pkg/tools.rss"),
+        marked_length_source(),
+    )
+    .unwrap();
+    // Read the approval back over HTTP after the tamper and before the
+    // decision: the staged approval must still list as pending.
+    let (status, pending, raw) = http
+        .request(
+            "GET",
+            &format!("/v1/runs/{run_tamper}/approvals"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "tampered approval read-back: {raw}");
+    let approvals = pending["approvals"].as_array().expect("approvals array");
+    let tampered_row = approvals
+        .iter()
+        .find(|item| item["approval_id"] == approval_tamper)
+        .unwrap_or_else(|| panic!("tampered approval not listed: {pending}"));
+    assert_eq!(
+        tampered_row["state"], "pending",
+        "tampered candidate approval must still be pending: {pending}"
+    );
+    let (status, _, raw) = http
+        .request(
+            "POST",
+            &format!("/v1/runs/{run_tamper}/approvals/{approval_tamper}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+    assert_eq!(status, 200, "approve tampered candidate: {raw}");
+    let tamper_text = m3_finish_parked(&service, &tamper_provider, &run_tamper).await;
+    assert!(
+        tamper_text.contains("plugin_candidate_tampered"),
+        "tampered candidate must be refused: {tamper_text}"
+    );
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db),
+        (graph_a.clone(), generation_a)
+    );
+    assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+    assert!(
+        m5_receipt(&setup.config, &setup.db, &approval_tamper).is_none(),
+        "a tampered candidate must record no publication receipt"
+    );
+    std::fs::write(
+        setup.workspace.join("wordcount_pkg/tools.rss"),
+        wordcount_source(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(setup.workspace.join("wordcount_pkg/tools.rss")).unwrap(),
+        wordcount_source(),
+        "workspace bytes must be restored exactly after the tamper witness"
+    );
+
+    // -- Fault injection: a stop accepted after approval but before the
+    // publication gate is taken must refuse with zero writes and settle
+    // the run with the `requested` reason. The deterministic pre-gate
+    // observer exists only under the workspace-io-fault feature, exactly
+    // like the neighbouring stop tests; the full-feature gate runs it.
+    #[cfg(feature = "workspace-io-fault")]
+    {
+        let stop_provider = Arc::new(GatedProvider::new());
+        let (run_stop, approval_stop) = m3_parked_stage(
+            &http,
+            &service,
+            &stop_provider,
+            &session_id,
+            m3_stage_args_for(WORDCOUNT_ID, "1.0.0"),
+        )
+        .await;
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let service_for_observer = Arc::clone(&service);
+        let run_for_observer = run_stop.clone();
+        let fired_for_observer = Arc::clone(&fired);
+        service.inject_commit_prepublish_observer_for_test(Arc::new(move || {
+            if !fired_for_observer.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let _ = service_for_observer.stop(&run_for_observer);
+            }
+        }));
+        let (status, _, raw) = http
+            .request(
+                "POST",
+                &format!("/v1/runs/{run_stop}/approvals/{approval_stop}"),
+                json!({"decision": "approved"}),
+            )
+            .await;
+        assert_eq!(status, 200, "approve before the pre-gate stop lands: {raw}");
+        m3_wait_settled_cancelled(&service, &run_stop).await;
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the pre-gate observer must fire before the gate is taken"
+        );
+        let stop_events = service.run_events(&run_stop);
+        assert_eq!(
+            terminal_reason(&stop_events),
+            "requested",
+            "pre-gate stop must settle with the requested reason: {stop_events:?}"
+        );
+        assert_eq!(
+            m3_activation(&setup.config, &setup.db),
+            (graph_a.clone(), generation_a),
+            "pre-gate stop must write no activation"
+        );
+        assert_eq!(m3_history_len(&setup.config, &setup.db), 2);
+        assert!(
+            m5_receipt(&setup.config, &setup.db, &approval_stop).is_none(),
+            "pre-gate stop must record no publication receipt"
+        );
+    }
+
+    // -- Step 6: publish B (upgraded wordcount plus a second pure tool),
+    // prove B live, park a run on B, then roll back to A through human
+    // approval. The rollback publishes a generation greater than B whose
+    // graph identity equals A; the parked B run keeps its pin.
+    // The 1.0.0 package stays byte-identical to the baseline and staged
+    // candidate packages above (one artifact for this id and version).
+    std::fs::write(setup.source.join("dev/wordcount/manifest.yaml"), &manifest).unwrap();
+    std::fs::write(setup.source.join("dev/wordcount/tools.rss"), &entry_source).unwrap();
+    std::fs::write(setup.source.join("dev/wordcount/tool.yaml"), &tool_yaml).unwrap();
+    m4_write_package(
+        &setup.source.join("dev/wordcount2"),
+        WORDCOUNT_ID,
+        "2.0.0",
+        "wordcount",
+        M4_WORDCOUNT_V2_DESCRIPTION,
+        marked_length_source(),
+    );
+    m4_write_package(
+        &setup.source.join("dev/wordcountb"),
+        M4_WORDCOUNT_B_ID,
+        "1.0.0",
+        "wordcountb",
+        M4_WORDCOUNT_B_DESCRIPTION,
+        wordcount_source(),
+    );
+    let (graph_b, generation_b, _) = m4_publish_graph(
+        &http,
+        generation_a,
+        &[
+            ("dev/wordcount2", WORDCOUNT_ID, "2.0.0"),
+            ("dev/wordcountb", M4_WORDCOUNT_B_ID, "1.0.0"),
+        ],
+    )
+    .await;
+    assert_eq!(generation_b, generation_a + 1);
+    assert_ne!(graph_b, graph_a);
+    let requests_b = m4_scripted_run(
+        &http,
+        &service,
+        &session_id,
+        "count on B",
+        vec![tool_call(
+            "m5-wc-b",
+            "wordcount",
+            json!({"text": "abc def"}),
+        )],
+    )
+    .await;
+    let schema_b = tool_by_name(&requests_b[0], "wordcount").clone();
+    assert_eq!(schema_b["description"], M4_WORDCOUNT_V2_DESCRIPTION);
+    assert_ne!(schema_b, schema_a, "B wordcount schema must differ from A");
+    assert!(
+        m3_tool_names(&requests_b[0])
+            .iter()
+            .any(|name| name == "wordcountb"),
+        "B must advertise the second pure tool"
+    );
+    let messages = m4_session_messages(&http, &session_id).await;
+    let result_b = tool_result_text(&messages, "m5-wc-b");
+    assert!(m4_has_pair(&result_b, "length", 2), "B output: {result_b}");
+
+    let parked_provider = Arc::new(GatedProvider::new());
+    service.inject_provider_host(Arc::clone(&parked_provider) as Arc<dyn AgentProviderHost>);
+    let run_on_b = m3_create_run(&http, &session_id, "parked on B").await;
+    let parked_first = parked_provider
+        .wait_for_index(0, Duration::from_secs(60))
+        .expect("parked B provider call");
+    assert_eq!(
+        tool_by_name(&parked_first, "wordcount")["description"],
+        M4_WORDCOUNT_V2_DESCRIPTION
+    );
+    let pin_on_b = run_pin(&setup.config, &setup.db, &run_on_b);
+    assert_eq!(pin_on_b["graph_id"], graph_b, "parked run pin: {pin_on_b}");
+
+    let rollback_provider = Arc::new(GatedProvider::new());
+    let activation_a = format!("owner-space.{generation_a}");
+    let (run_rb, _approval_rb, after_rb) = m4_publish_tool_call(
+        &http,
+        &service,
+        &rollback_provider,
+        &session_id,
+        "roll back to A",
+        "m5-rb-a",
+        "plugin_rollback",
+        json!({"activation_id": activation_a}),
+    )
+    .await;
+    let after_rb_text = after_rb.to_string();
+    let rollback_generation = generation_b + 1;
+    assert!(
+        m4_has_pair(&after_rb_text, "generation", rollback_generation),
+        "rollback must publish the next generation: {after_rb_text}"
+    );
+    assert!(
+        rollback_generation > generation_b,
+        "rollback generation must exceed B"
+    );
+    assert!(
+        after_rb_text.contains(&graph_a),
+        "rollback receipt must bind graph A: {after_rb_text}"
+    );
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db),
+        (graph_a.clone(), rollback_generation),
+        "rolled-back pointer must be graph A at a generation greater than B"
+    );
+    assert_eq!(m4_history(&setup.config, &setup.db).len(), 4);
+    rollback_provider.release_final(stop_turn());
+    let events_rb = wait_run_terminal(&service, &run_rb).await;
+    assert!(
+        events_rb
+            .iter()
+            .any(|event| event["event"] == "run.completed"),
+        "rollback run must complete: {events_rb:?}"
+    );
+
+    parked_provider.release(tool_call(
+        "m5-wc-parked-b",
+        "wordcount",
+        json!({"text": "abc def"}),
+    ));
+    let parked_after = parked_provider
+        .wait_for_index(1, Duration::from_secs(60))
+        .expect("parked B follow-up call");
+    assert_eq!(
+        tool_by_name(&parked_after, "wordcount")["description"],
+        M4_WORDCOUNT_V2_DESCRIPTION,
+        "parked B run must keep B schemas call by call"
+    );
+    assert!(
+        m4_has_pair(&parked_after.to_string(), "length", 2),
+        "parked B run must still execute B: {parked_after}"
+    );
+    parked_provider.release_final(stop_turn());
+    let events_on_b = wait_run_terminal(&service, &run_on_b).await;
+    assert!(
+        events_on_b
+            .iter()
+            .any(|event| event["event"] == "run.completed"),
+        "parked B run must complete on its pin: {events_on_b:?}"
+    );
+    assert_eq!(
+        run_pin(&setup.config, &setup.db, &run_on_b),
+        pin_on_b,
+        "rollback must not rewrite the B pin"
+    );
+
+    let requests_after = m4_scripted_run(
+        &http,
+        &service,
+        &session_id,
+        "count after rollback to A",
+        vec![tool_call(
+            "m5-wc-after",
+            "wordcount",
+            json!({"text": "abc def"}),
+        )],
+    )
+    .await;
+    assert_eq!(tool_by_name(&requests_after[0], "wordcount"), &schema_a);
+    assert!(
+        !m3_tool_names(&requests_after[0])
+            .iter()
+            .any(|name| name == "wordcountb"),
+        "B's extra tool must disappear after rolling back to A"
+    );
+    let messages = m4_session_messages(&http, &session_id).await;
+    let result_after = tool_result_text(&messages, "m5-wc-after");
+    assert!(
+        m4_has_pair(&result_after, "length", 7),
+        "rolled-back output must be A's again: {result_after}"
+    );
+    assert_eq!(
+        tool_result_text(&messages, "m5-wc-b"),
+        result_b,
+        "history must not be rewritten by the rollback"
+    );
+
+    // -- Step 7: close the gateway and reopen the same durable store. The
+    // active graph and generation read back identically, and a new run
+    // still resolves the tool and persists `data.length = 7`.
+    http.close().await;
+    let (http, service) = m3_gateway(&setup, true).await;
+    assert_eq!(
+        m3_activation(&setup.config, &setup.db),
+        (graph_a.clone(), rollback_generation),
+        "active graph and generation must read back identically after restart"
+    );
+    assert_eq!(m4_history(&setup.config, &setup.db).len(), 4);
+    let requests_restart = m4_scripted_run(
+        &http,
+        &service,
+        &session_id,
+        "count after gateway restart",
+        vec![tool_call(
+            "m5-wc-restart",
+            "wordcount",
+            json!({"text": "abc def"}),
+        )],
+    )
+    .await;
+    assert_eq!(
+        tool_by_name(&requests_restart[0], "wordcount")["description"],
+        WORDCOUNT_DESCRIPTION,
+        "restarted gateway must resolve graph A's wordcount"
+    );
+    let messages = m4_session_messages(&http, &session_id).await;
+    let result_restart = tool_result_text(&messages, "m5-wc-restart");
+    assert!(
+        m4_has_pair(&result_restart, "length", 7),
+        "post-restart run must persist data.length=7: {result_restart}"
+    );
+
+    // -- Step 8: HTTP-witnessed `plugin_disable`. Publish a two-extension
+    // graph through the operator routes so the disable witness has a
+    // surviving extension beside the disabled one, then disable
+    // `wordcount` through the agent tool and its HTTP approval. The other
+    // extension and the builtin dispatcher must keep working, and the
+    // disabled tool must be absent from schema and refused if called.
+    let (graph_ab, generation_ab, _) = m4_publish_graph(
+        &http,
+        rollback_generation,
+        &[
+            ("dev/wordcount", WORDCOUNT_ID, "1.0.0"),
+            ("dev/wordcountb", M4_WORDCOUNT_B_ID, "1.0.0"),
+        ],
+    )
+    .await;
+    assert_eq!(generation_ab, rollback_generation + 1);
+    let requests_ab = m4_scripted_run(
+        &http,
+        &service,
+        &session_id,
+        "count on the two-extension graph",
+        vec![tool_call(
+            "m5-wc-ab",
+            "wordcount",
+            json!({"text": "abc def"}),
+        )],
+    )
+    .await;
+    let names_ab = m3_tool_names(&requests_ab[0]);
+    assert!(
+        names_ab.iter().any(|name| name == "wordcount")
+            && names_ab.iter().any(|name| name == "wordcountb"),
+        "two-extension graph must advertise both tools: {names_ab:?}"
+    );
+
+    let disable_provider = Arc::new(GatedProvider::new());
+    let (run_dis, approval_dis, after_dis) = m4_publish_tool_call(
+        &http,
+        &service,
+        &disable_provider,
+        &session_id,
+        "disable wordcount",
+        "m5-dis-wc",
+        "plugin_disable",
+        json!({"tool_name": "wordcount"}),
+    )
+    .await;
+    let disable_generation = generation_ab + 1;
+    assert!(
+        m4_has_pair(&after_dis.to_string(), "generation", disable_generation),
+        "disable must publish the next generation: {after_dis}"
+    );
+    disable_provider.release_final(stop_turn());
+    let events_dis = wait_run_terminal(&service, &run_dis).await;
+    assert!(
+        events_dis
+            .iter()
+            .any(|event| event["event"] == "run.completed"),
+        "disable run must complete: {events_dis:?}"
+    );
+    let (disabled_graph, disabled_generation) = m3_activation(&setup.config, &setup.db);
+    assert_eq!(disabled_generation, disable_generation);
+    assert_ne!(disabled_graph, graph_ab);
+    assert_eq!(m4_history(&setup.config, &setup.db).len(), 6);
+    let disable_receipt =
+        m5_receipt(&setup.config, &setup.db, &approval_dis).expect("disable receipt");
+    assert_eq!(disable_receipt["generation"], disable_generation);
+    assert_eq!(disable_receipt["graph_id"], disabled_graph);
+    // HTTP graph view witness: exactly the surviving extension remains.
+    let (status, view, raw) = http
+        .request(
+            "GET",
+            &format!("/v1/plugin-graphs/{disabled_graph}"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "disabled graph view: {raw}");
+    let extension_names: Vec<&str> = view["contract"]["extensions"]
+        .as_array()
+        .expect("extension contract")
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert_eq!(
+        extension_names,
+        vec!["wordcountb"],
+        "disabled graph must keep exactly the other extension: {view}"
+    );
+
+    // The surviving extension and the builtin dispatcher still execute on
+    // fresh runs; the disabled tool is gone from the schema.
+    let requests_surv = m4_scripted_run(
+        &http,
+        &service,
+        &session_id,
+        "use the surviving extension and the builtin dispatcher",
+        vec![
+            tool_call("m5-wcb-after", "wordcountb", json!({"text": "abc def"})),
+            tool_call(
+                "m5-write-after",
+                "write_file",
+                json!({"path": "after-disable.txt", "content": "native-after-disable"}),
+            ),
+        ],
+    )
+    .await;
+    let names_surv = m3_tool_names(&requests_surv[0]);
+    assert!(
+        !names_surv.iter().any(|name| name == "wordcount"),
+        "disabled tool must leave the schema: {names_surv:?}"
+    );
+    assert!(
+        names_surv.iter().any(|name| name == "wordcountb"),
+        "surviving extension must stay in the schema: {names_surv:?}"
+    );
+    assert!(
+        names_surv.iter().any(|name| name == "write_file"),
+        "builtin dispatcher must stay in the schema: {names_surv:?}"
+    );
+    assert!(
+        names_surv.iter().any(|name| name == "plugin_status"),
+        "control tools must stay available after a disable: {names_surv:?}"
+    );
+    let messages = m4_session_messages(&http, &session_id).await;
+    let surviving = tool_result_text(&messages, "m5-wcb-after");
+    assert!(
+        m4_has_pair(&surviving, "length", 7),
+        "surviving extension must still execute after the disable: {surviving}"
+    );
+    let write_block = m4_tool_block_text(&messages, "m5-write-after");
+    assert!(
+        !write_block.contains("unknown_tool") && !write_block.contains("plugin_tool_not_found"),
+        "builtin write_file must dispatch after the disable: {write_block}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(setup.workspace.join("after-disable.txt")).unwrap(),
+        "native-after-disable",
+        "builtin write_file bytes must land after the disable"
+    );
+
+    // Calling the disabled tool is refused and persists no result payload.
+    m4_scripted_run(
+        &http,
+        &service,
+        &session_id,
+        "call the disabled tool",
+        vec![tool_call(
+            "m5-wc-disabled",
+            "wordcount",
+            json!({"text": "abc def"}),
+        )],
+    )
+    .await;
+    let messages = m4_session_messages(&http, &session_id).await;
+    let disabled_block = m4_tool_block_text(&messages, "m5-wc-disabled");
+    assert!(
+        !m4_has_pair(&disabled_block, "length", 7),
+        "disabled tool must not produce a result payload: {disabled_block}"
+    );
+    assert!(
+        disabled_block.contains("unknown_tool")
+            || disabled_block.contains("plugin_tool_not_found")
+            || disabled_block.contains("unknown tool"),
+        "disabled tool call must be refused as unknown: {disabled_block}"
+    );
+
+    // -- Step 9: close the gateway. Receipts for the whole chain stay in
+    // the durable store under their request keys (asserted above).
+    http.close().await;
+}

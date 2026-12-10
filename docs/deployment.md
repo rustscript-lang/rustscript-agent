@@ -161,6 +161,25 @@ is unset; a bare absolute path there migrates to a `file:` source and raises the
   multi-process access to one state file; use one file per instance.
 - Without `RUSTSCRIPT_AGENT_STATE_DB` the gateway runs fully in memory:
   sessions, runs, jobs, and events are lost on restart.
+- **Plugin activation state and upgrade.** Plugin activation state lives in
+  the same database and binds it to one deployment space
+  (`RUSTSCRIPT_AGENT_PLUGIN_DEPLOYMENT_SPACE`) on first plugin activation.
+  The gateway schema migrates to version 7 at open under the version gate;
+  the v7 step adds that binding, and activation and history rows written
+  before it are backfilled with the bound space on first bind. A later
+  start or activation under another space fails with
+  `plugin_deployment_space_mismatch` and writes nothing.
+- **Restore boundary for plugin state.** A restored copy keeps the
+  deployment-space binding it was created with. Restore it only under that
+  same space: starting the restored database under a different space fails
+  closed with `plugin_deployment_space_mismatch` instead of silently
+  adopting the new space or rebinding the restored rows.
+- **Runs and pending candidates across a restart.** A run that was queued
+  or running when the gateway stopped is ended during load with the typed
+  `gateway_restart` failure, and the same `run_id` does not continue after
+  the restart. Durable pending plugin candidates and their approvals remain
+  stored and readable after a restart, even though the interrupted run
+  itself cannot continue to publication.
 
 ## 5. Network and capability policy
 

@@ -262,6 +262,12 @@ fn activation_cas_history_and_concurrent_single_winner() {
     let second = sample_lock("graph-b", "artifact-b");
     store.store_lock(&first).expect("store a");
     store.store_lock(&second).expect("store b");
+    assert_eq!(
+        store
+            .bind_deployment_space("test-space")
+            .expect("bind test-space"),
+        "test-space"
+    );
     let stale = store
         .activate_for_space("graph-a", 7, &refs_of(&first), "test-space")
         .expect_err("stale generation");
@@ -416,6 +422,12 @@ fn partial_commit_rolls_back_and_preserves_existing_rows() {
     let store = PluginControlStore::new(&persistence);
     let kept = sample_lock("graph-kept", "artifact-kept");
     store.store_lock(&kept).expect("store kept");
+    assert_eq!(
+        store
+            .bind_deployment_space("test-space")
+            .expect("bind test-space"),
+        "test-space"
+    );
     store
         .activate_for_space("graph-kept", 0, &refs_of(&kept), "test-space")
         .expect("activate kept");
@@ -776,6 +788,12 @@ fn same_graph_same_generation_activate_has_one_winner() {
     let store = PluginControlStore::new(&persistence);
     let lock = sample_lock("graph-cas", "artifact-cas");
     store.store_lock(&lock).expect("store");
+    assert_eq!(
+        store
+            .bind_deployment_space("test-space")
+            .expect("bind test-space"),
+        "test-space"
+    );
     let refs = refs_of(&lock);
     let _precommit_gate = persistence.arm_plugin_control_precommit_gate(2);
     let spawn = || {
@@ -885,12 +903,17 @@ fn empty_space_activation_after_first_bind_is_refused_inside_transaction() {
     persistence.shutdown();
 }
 
-/// B2: an unbound store whose pointer already carries another space.
-/// The first bind must be refused inside its own transaction with zero
-/// writes: in particular the binding row must not be inserted before
-/// the pointer check runs.
+/// B2: the first spaced activation on an unbound store creates the
+/// durable binding in the same `plugin.activate` transaction, so the
+/// spaced pointer/history rows it writes are immediately readable in
+/// that space and the binding can never be replaced afterwards: a later
+/// bind or activation naming another space is refused inside its own
+/// transaction with zero writes. (The former unbound-but-spaced state
+/// is unreachable through the production activation entrypoint; its
+/// read suppression is retained as a defense and exercised with a
+/// crafted row in `storage_tests`.)
 #[test]
-fn first_bind_refuses_foreign_pointer_space_without_inserting_binding() {
+fn first_spaced_activation_binds_atomically_and_foreign_space_is_refused() {
     let path = db_path("space-first-bind-mismatch");
     let persistence = Arc::new(open(&path));
     let store = PluginControlStore::new(&persistence);
@@ -899,39 +922,69 @@ fn first_bind_refuses_foreign_pointer_space_without_inserting_binding() {
     let refs = refs_of(&lock);
     let activated = store
         .activate_for_space("graph-foreign", 0, &refs, "other-space")
-        .expect("unbound activation names its space");
+        .expect("first spaced activation names its space");
     assert_eq!(activated.deployment_space, "other-space");
     assert_eq!(
-        store.deployment_space().expect("no binding yet"),
-        None,
-        "activation alone creates no binding row"
+        store.deployment_space().expect("binding read"),
+        Some("other-space".to_string()),
+        "the first spaced activation binds atomically in its own transaction"
     );
+    let history = store
+        .activation_history_for_space("other-space")
+        .expect("bound spaced read");
+    assert_eq!(
+        history.len(),
+        1,
+        "the activating row is readable: {history:?}"
+    );
+    assert_eq!(history[0].graph_id, "graph-foreign");
+    assert_eq!(history[0].generation, 1);
+    assert_eq!(history[0].deployment_space, "other-space");
 
     let refused = store
         .bind_deployment_space("owner-space")
-        .expect_err("first bind against a foreign pointer space must refuse");
+        .expect_err("bind against the atomically bound space must refuse");
     assert_eq!(code(&refused), "plugin_deployment_space_mismatch");
     assert_eq!(
         store.deployment_space().expect("binding read"),
-        None,
-        "refused first bind must not insert the binding row"
+        Some("other-space".to_string()),
+        "refused foreign bind writes nothing and never replaces the binding"
+    );
+    let refused_activation = store
+        .activate_for_space("graph-foreign", 1, &refs, "owner-space")
+        .expect_err("foreign-space activation against the bound space must refuse");
+    assert_eq!(
+        code(&refused_activation),
+        "plugin_deployment_space_mismatch"
+    );
+    assert_eq!(
+        store.deployment_space().expect("binding read"),
+        Some("other-space".to_string()),
+        "refused foreign activation writes nothing"
     );
     let pointer = store.activation().expect("pointer unchanged");
     assert_eq!(pointer.graph_id, "graph-foreign");
     assert_eq!(pointer.generation, 1);
     assert_eq!(pointer.deployment_space, "other-space");
-    let history = store
-        .activation_history_for_space("other-space")
-        .expect("history unchanged");
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].deployment_space, "other-space");
+    assert_eq!(
+        store
+            .activation_history_for_space("other-space")
+            .expect("history unchanged"),
+        history
+    );
 
-    // The original pointer space can still bind, in place, afterwards.
+    // Binding the atomically bound space itself stays an idempotent success.
     assert_eq!(
         store
             .bind_deployment_space("other-space")
             .expect("matching bind"),
         "other-space"
+    );
+    assert_eq!(
+        store
+            .activation_history_for_space("other-space")
+            .expect("history unchanged"),
+        history
     );
     persistence.shutdown();
 }
@@ -943,6 +996,12 @@ fn activate_receipt_survives_later_legitimate_activation() {
     let store = PluginControlStore::new(&persistence);
     let lock = sample_lock("graph-receipt", "artifact-receipt");
     store.store_lock(&lock).expect("store");
+    assert_eq!(
+        store
+            .bind_deployment_space("test-space")
+            .expect("bind test-space"),
+        "test-space"
+    );
     let refs = refs_of(&lock);
     let hook_persistence = Arc::clone(&persistence);
     let hook_refs = refs.clone();

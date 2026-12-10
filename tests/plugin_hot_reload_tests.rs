@@ -1189,14 +1189,21 @@ fn readonly_diff(
                 )
             })
             .collect::<Vec<_>>();
-        (
-            ids,
-            graphs,
-            store.activation().expect("pointer"),
-            store
-                .activation_history_for_space("test-space")
-                .expect("history"),
-        )
+        let pointer = store.activation().expect("pointer");
+        // Read history in the space this store is actually bound to,
+        // never a literal borrowed from another fixture: callers that
+        // activate first bind their own test space, and the solo cycle
+        // fixture binds `owner-space` instead of using this helper.
+        // An unbound store exposes no spaced history through the typed
+        // API (a non-empty read is suppressed to an empty result), so
+        // its readable history snapshot is empty.
+        let history = match store.deployment_space().expect("durable deployment space") {
+            Some(space) => store
+                .activation_history_for_space(&space)
+                .expect("history in the bound space"),
+            None => Vec::new(),
+        };
+        (ids, graphs, pointer, history)
     };
     let before = snapshot();
     let diff = store.permission_diff(old, new);
@@ -1626,9 +1633,19 @@ mod solo_signed_tool_revocation {
         let persistence = GatewayPersistence::open(&cycle.config, &cycle.db).unwrap();
         let control = PluginControlStore::new(&persistence);
         let activation_before = control.activation().expect("activation before revoke");
+        // The cycle fixture binds `owner-space` (its published plugin
+        // control and every activation payload name that space), so the
+        // spaced history reads below must use the bound space, not the
+        // `test-space` literal the direct control-store cases bind.
         let history_before = control
-            .activation_history_for_space("test-space")
+            .activation_history_for_space("owner-space")
             .expect("activation history before revoke");
+        assert!(
+            history_before.iter().any(|entry| entry.graph_id == graph_a
+                && entry.generation == generation
+                && entry.deployment_space == "owner-space"),
+            "bound-space history must name the activated solo graph: {history_before:?}"
+        );
         let refs_before = control.package_refs(&graph_a).expect("refs before revoke");
         let held_before = control
             .retained(&graph_a)
@@ -1675,7 +1692,7 @@ mod solo_signed_tool_revocation {
         );
         assert_eq!(
             control
-                .activation_history_for_space("test-space")
+                .activation_history_for_space("owner-space")
                 .expect("history after revoke"),
             history_before,
             "revocation must not rewrite activation history"

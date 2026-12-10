@@ -1297,3 +1297,142 @@ mod t14_lock_budget_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod first_spaced_backfill_tests {
+    use super::*;
+
+    /// Regression: `activate_unconfigured` commits generation 1 with the
+    /// empty deployment space and no binding row; the first
+    /// `activate_for_space("s1")` must then bind `s1` and backfill that
+    /// generation in the same transaction, so both history rows belong
+    /// to `s1`, generation 1 stays an exact rollback target with its
+    /// graph/generation/time untouched (only the space changes), a
+    /// foreign-space activation afterwards refuses with zero writes, and
+    /// empty-space reads are refused once bound. While still unbound,
+    /// a non-empty history read returns the suppressed empty set.
+    #[test]
+    fn unconfigured_then_first_spaced_activation_backfills_empty_space_history() {
+        let root = std::path::PathBuf::from(std::env::var("RUSTSCRIPT_AGENT_TEST_TMP").unwrap())
+            .join(format!("control-store-backfill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let persistence = crate::GatewayPersistence::open(
+            &crate::AgentGatewayConfig::default(),
+            &root.join("state.sqlite"),
+        )
+        .unwrap();
+        let packages = crate::plugins::PackageStore::open(root.join("packages")).unwrap();
+        packages.bind_policy(&crate::plugins::InstallAuthorization {
+            admin: false,
+            accepted_publishers: vec![],
+            unsigned_dev_space: None,
+        });
+        packages.install_embedding_owned().unwrap();
+        let lock = packages
+            .resolve(&crate::plugins::ResolveRequest {
+                roots: vec![crate::plugins::PackageRequirement {
+                    id: crate::runtime::native_tools::EMBEDDING_PACKAGE_ID.into(),
+                    version: "1.0.0".into(),
+                }],
+                host_runtime: crate::plugins::HOST_RUNTIME.into(),
+                harness_selection: crate::plugins::HarnessSelectionRequest::ToolOnly {
+                    tool_package: crate::runtime::native_tools::EMBEDDING_PACKAGE_ID.into(),
+                },
+            })
+            .unwrap();
+        let control = PluginControlStore::new(&persistence);
+        control.store_lock(&lock).unwrap();
+        let refs = refs_of(&lock);
+
+        let first = control
+            .activate_unconfigured(&lock.graph_id, 0, &refs)
+            .expect("unconfigured activation");
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.deployment_space, "");
+        assert_eq!(control.deployment_space().unwrap(), None);
+        // Unbound store: a non-empty read is suppressed to the empty set.
+        assert!(
+            control
+                .activation_history_for_space("s1")
+                .unwrap()
+                .is_empty(),
+            "unbound non-empty read must stay suppressed"
+        );
+        assert_eq!(
+            control.activation_history_entry_for_space(1, "s1").unwrap(),
+            None,
+            "unbound entry read must stay suppressed"
+        );
+
+        let second = control
+            .activate_for_space(&lock.graph_id, 1, &refs, "s1")
+            .expect("first spaced activation");
+        assert_eq!(second.generation, 2);
+        assert_eq!(second.deployment_space, "s1");
+        assert_eq!(
+            control.deployment_space().unwrap(),
+            Some("s1".to_string()),
+            "first spaced activation binds atomically"
+        );
+
+        let history = control.activation_history_for_space("s1").unwrap();
+        assert_eq!(history.len(), 2, "both generations under s1: {history:?}");
+        assert_eq!(history[0].graph_id, lock.graph_id);
+        assert_eq!(history[0].generation, 1);
+        assert_eq!(history[0].previous_graph_id, "");
+        assert_eq!(
+            history[0].activated_at_ms, first.updated_at_ms,
+            "backfill preserves the original activation time"
+        );
+        assert_eq!(history[0].deployment_space, "s1");
+        assert_eq!(history[1].graph_id, lock.graph_id);
+        assert_eq!(history[1].generation, 2);
+        assert_eq!(history[1].previous_graph_id, lock.graph_id);
+        assert_eq!(history[1].activated_at_ms, second.updated_at_ms);
+        assert_eq!(history[1].deployment_space, "s1");
+
+        // Generation 1 remains an exact rollback target under `s1`.
+        assert_eq!(
+            control.activation_history_entry_for_space(1, "s1").unwrap(),
+            Some(history[0].clone())
+        );
+
+        // Empty-space reads are refused once bound.
+        for err in [
+            control.activation_history_for_space("").unwrap_err(),
+            control
+                .activation_history_entry_for_space(1, "")
+                .unwrap_err(),
+            control
+                .activation_history_recent_for_space(10, "")
+                .unwrap_err(),
+        ] {
+            assert_eq!(err.code, "plugin_deployment_space_mismatch");
+        }
+
+        // A foreign-space activation refuses with zero writes.
+        let foreign = control
+            .activate_for_space(&lock.graph_id, 2, &refs, "other-space")
+            .unwrap_err();
+        assert_eq!(foreign.code, "plugin_deployment_space_mismatch");
+        assert_eq!(control.deployment_space().unwrap(), Some("s1".to_string()));
+        let pointer = control.activation().unwrap();
+        assert_eq!(pointer.graph_id, lock.graph_id);
+        assert_eq!(pointer.generation, 2);
+        assert_eq!(pointer.deployment_space, "s1");
+        assert_eq!(control.activation_history_for_space("s1").unwrap(), history);
+
+        // The bound space still activates afterwards.
+        let third = control
+            .activate_for_space(&lock.graph_id, 2, &refs, "s1")
+            .expect("bound space activates");
+        assert_eq!(third.generation, 3);
+        let final_history = control.activation_history_for_space("s1").unwrap();
+        assert_eq!(final_history.len(), 3);
+        assert_eq!(
+            final_history[0], history[0],
+            "generation 1 row never rewritten again"
+        );
+        persistence.shutdown();
+    }
+}
