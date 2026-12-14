@@ -13,15 +13,15 @@ use rustscript_agent::{
     AgentConfig, AgentHostBridges, AgentRunner, CancellationReason, RunCancellation,
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value as VmValue, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostFunctionRegistry, Program, SourceFlavor, Value as VmValue, Vm,
+    VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -148,18 +148,32 @@ impl BoundedHttpsTransport for BoundaryTokenTransport {
     }
 }
 
+fn provider_runtime_catalog() -> &'static Arc<rustscript_vm::HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<rustscript_vm::HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn provider_runtime_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/provider_runtime.rss");
+        let source = fs::read_to_string(&path).expect("production provider_runtime RSS");
+        let catalog = Arc::clone(provider_runtime_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile production provider_runtime against the real auth catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn compile_provider_runtime_vm() -> (Vm, Arc<rustscript_vm::HostApiCatalog>) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/provider_runtime.rss");
-    let source = fs::read_to_string(&path).expect("production provider_runtime RSS");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .expect("compile production provider_runtime against the real auth catalog");
-    (Vm::new_shared(Arc::new(compiled.program)), catalog)
+    let catalog = Arc::clone(provider_runtime_catalog());
+    let vm = Vm::new_shared(Arc::clone(provider_runtime_program()));
+    (vm, catalog)
 }
 
 fn bind_provider_runtime_vm(

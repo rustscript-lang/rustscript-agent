@@ -12,13 +12,13 @@ use rustscript_agent::{
     },
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -230,18 +230,56 @@ fn string(value: &Value) -> &str {
     value
 }
 
-fn compile_vm(auth: &AuthHost, source: &str) -> Vm {
+fn command_host_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn compile_command_host_program_uncached(source: &str) -> Arc<Program> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/config_auth_rss/config.yaml");
-    let catalog = auth_host_catalog();
     let compiled = compile_source_at_path_with_flavor_and_options(
         &path,
         source,
         SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog)),
+        CompileSourceFileOptions::default()
+            .with_host_api_catalog(Arc::clone(command_host_catalog())),
     )
     .expect("compile real RSS against auth host catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    Arc::new(compiled.program)
+}
+
+fn command_host_program(source: &str) -> Arc<Program> {
+    if source == SNAPSHOT_RSS {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        return Arc::clone(
+            PROGRAM.get_or_init(|| compile_command_host_program_uncached(SNAPSHOT_RSS)),
+        );
+    }
+    if source == METADATA_RSS {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        return Arc::clone(
+            PROGRAM.get_or_init(|| compile_command_host_program_uncached(METADATA_RSS)),
+        );
+    }
+    if source == DELETE_RSS {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        return Arc::clone(
+            PROGRAM.get_or_init(|| compile_command_host_program_uncached(DELETE_RSS)),
+        );
+    }
+    if source == COMMAND_ENROLLMENT_RSS {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        return Arc::clone(
+            PROGRAM.get_or_init(|| compile_command_host_program_uncached(COMMAND_ENROLLMENT_RSS)),
+        );
+    }
+    compile_command_host_program_uncached(source)
+}
+
+fn compile_vm(auth: &AuthHost, source: &str) -> Vm {
+    let catalog = Arc::clone(command_host_catalog());
+    let mut vm = Vm::new_shared(command_host_program(source));
     let mut registry = HostFunctionRegistry::restricted();
     auth.register(&mut registry, catalog.as_ref())
         .expect("register exact auth host catalog");

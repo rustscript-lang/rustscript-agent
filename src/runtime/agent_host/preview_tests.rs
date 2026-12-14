@@ -11,11 +11,12 @@
 
 use super::*;
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, VmStatus,
-    compile_source_at_path_with_flavor_and_options, compile_source_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor,
+    VmStatus, compile_source_at_path_with_flavor_and_options,
+    compile_source_with_flavor_and_options,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const CANCEL: Duration = Duration::from_secs(30);
@@ -168,12 +169,26 @@ pub fn run() -> map {
 }
 "#;
 
+fn preview_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(agent_host_catalog)
+}
+
+fn preview_probe_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let catalog = Arc::clone(preview_catalog());
+        let options = CompileSourceFileOptions::default().with_host_api_catalog(catalog);
+        let compiled =
+            compile_source_with_flavor_and_options(PROBE, SourceFlavor::RustScript, options)
+                .expect("compile the preview-arguments probe against the published catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn probe_vm(provider: Arc<dyn AgentProviderHost>) -> Vm {
-    let catalog = agent_host_catalog();
-    let options = CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone());
-    let compiled = compile_source_with_flavor_and_options(PROBE, SourceFlavor::RustScript, options)
-        .expect("compile the preview-arguments probe against the published catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(preview_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(preview_probe_program()));
     let mut registry = HostFunctionRegistry::restricted();
     register_agent_host_functions(&mut registry, catalog.as_ref())
         .expect("register the published agent descriptors");

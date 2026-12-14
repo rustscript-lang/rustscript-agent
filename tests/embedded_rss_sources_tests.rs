@@ -1,13 +1,13 @@
 //! Real RSS policy execution and trusted embedded-source compile qualification.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustscript_agent::{agent_host_catalog, bundled_rss_sources};
 use rustscript_vm::{
-    CompileSourceFileOptions, InvocationItem, InvocationPoll, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, InvocationItem, InvocationPoll, Program,
+    SourceFlavor, Value, Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 
 const VIRTUAL_ROOT: &str = "/__task9_embedded_rss_absent_root__";
@@ -32,31 +32,49 @@ fn catalog_source(key: &str) -> &'static str {
         .unwrap_or_else(|| panic!("catalog is missing {key}"))
 }
 
+fn embedded_agent_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(agent_host_catalog)
+}
+
 fn compile_options() -> CompileSourceFileOptions {
-    let catalog = agent_host_catalog();
-    let mut options =
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
+    let mut options = CompileSourceFileOptions::default()
+        .with_host_api_catalog(Arc::clone(embedded_agent_catalog()));
     for (key, source) in bundled_rss_sources() {
         options.set_module_override_source(virtual_path(key), *source);
     }
     options
 }
 
-fn compile_entry(entry_key: &str) -> rustscript_vm::Program {
+fn compile_entry_uncached(entry_key: &'static str) -> Arc<Program> {
     let entry_path = virtual_path(entry_key);
     let source = catalog_source(entry_key);
-    compile_source_at_path_with_flavor_and_options(
+    let compiled = compile_source_at_path_with_flavor_and_options(
         entry_path,
         source,
         SourceFlavor::RustScript,
         compile_options(),
     )
-    .unwrap_or_else(|error| panic!("catalog entry {entry_key} must compile: {error}"))
-    .program
+    .unwrap_or_else(|error| panic!("catalog entry {entry_key} must compile: {error}"));
+    Arc::new(compiled.program)
 }
 
-fn invoke(program: rustscript_vm::Program, context: Value) -> Value {
-    let mut vm = Vm::try_new(program).expect("fresh Core VM");
+fn compile_entry(entry_key: &str) -> Arc<Program> {
+    if entry_key == "rss/agent/source_policy.rss" {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        return Arc::clone(
+            PROGRAM.get_or_init(|| compile_entry_uncached("rss/agent/source_policy.rss")),
+        );
+    }
+    if entry_key == MAIN_KEY {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        return Arc::clone(PROGRAM.get_or_init(|| compile_entry_uncached(MAIN_KEY)));
+    }
+    panic!("unexpected embedded RSS compile entry {entry_key}");
+}
+
+fn invoke(program: Arc<Program>, context: Value) -> Value {
+    let mut vm = Vm::new_shared(program);
     assert_eq!(vm.run().expect("run RSS root frame"), VmStatus::Halted);
     let callable = vm
         .resolve_exported_callable("run")

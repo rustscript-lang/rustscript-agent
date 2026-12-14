@@ -12,15 +12,15 @@ use rustscript_agent::{
     },
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
@@ -86,17 +86,31 @@ impl Drop for TempHome {
     }
 }
 
+fn timing_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn timing_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/timing_contract.rss");
+        let source = [TIMING_SOURCE, UI_PROBE].concat();
+        let catalog = Arc::clone(timing_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile real RSS against auth host catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn registered_vm(auth: &AuthHost) -> Vm {
-    let catalog = auth_host_catalog();
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/timing_contract.rss");
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &[TIMING_SOURCE, UI_PROBE].concat(),
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog)),
-    )
-    .expect("compile real RSS against auth host catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(timing_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(timing_program()));
     let mut registry = HostFunctionRegistry::restricted();
     auth.register(&mut registry, catalog.as_ref())
         .expect("register exact auth catalog");

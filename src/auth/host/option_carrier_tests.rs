@@ -22,7 +22,7 @@ use rustscript_vm::resource::ResourceCloseReason;
 use rustscript_vm::{CallOutcome, CallReturn, HostTypeSchema, Value, Vm, VmError, VmResult};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const PROBE: &str = r#"
@@ -161,16 +161,28 @@ fn oauth_host() -> Arc<OAuthHost> {
     ))
 }
 
+fn option_carrier_catalog() -> &'static Arc<rustscript_vm::HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<rustscript_vm::HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn option_carrier_program() -> &'static Arc<rustscript_vm::Program> {
+    static PROGRAM: OnceLock<Arc<rustscript_vm::Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let catalog = Arc::clone(option_carrier_catalog());
+        let compiled = rustscript_vm::compile_source_with_flavor_and_options(
+            PROBE,
+            rustscript_vm::SourceFlavor::RustScript,
+            rustscript_vm::CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile carrier probe against the published catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn vm_for(host: &AuthHost) -> Vm {
-    let catalog = auth_host_catalog();
-    let compiled = rustscript_vm::compile_source_with_flavor_and_options(
-        PROBE,
-        rustscript_vm::SourceFlavor::RustScript,
-        rustscript_vm::CompileSourceFileOptions::default()
-            .with_host_api_catalog(Arc::clone(&catalog)),
-    )
-    .expect("compile carrier probe against the published catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(option_carrier_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(option_carrier_program()));
     let mut registry = rustscript_vm::HostFunctionRegistry::restricted();
     host.register(&mut registry, catalog.as_ref())
         .expect("register the published auth catalog");

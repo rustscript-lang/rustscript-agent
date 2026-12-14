@@ -4,7 +4,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -22,8 +22,8 @@ use rustscript_agent::{
     runtime::{AuthCommandInput, AuthEntryError, AuthEntryRunner},
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 use url::Url;
 
@@ -343,23 +343,35 @@ impl BrowserOpener for LoopbackBrowser {
     }
 }
 
+fn pkce_session_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn pkce_session_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let module_source = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/pkce_session.rss"),
+        )
+        .expect("real session RSS");
+        let catalog = Arc::clone(pkce_session_catalog());
+        let mut options = CompileSourceFileOptions::default().with_host_api_catalog(catalog);
+        options.set_module_override_source(MODULE, &module_source);
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            ENTRY,
+            TEST_SOURCE,
+            SourceFlavor::RustScript,
+            options,
+        )
+        .expect("compile wrapper and actual PKCE session module with the production catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn compiled_vm() -> Vm {
-    let catalog = auth_host_catalog();
-    let module_source = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/pkce_session.rss"),
-    )
-    .expect("real session RSS");
-    let mut options =
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
-    options.set_module_override_source(MODULE, &module_source);
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        ENTRY,
-        TEST_SOURCE,
-        SourceFlavor::RustScript,
-        options,
-    )
-    .expect("compile wrapper and actual PKCE session module with the production catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(pkce_session_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(pkce_session_program()));
     let mut registry = HostFunctionRegistry::restricted();
     let registration_home = TempHome::new("registration");
     let registration_host = AuthHost::new_for_login(
@@ -479,16 +491,19 @@ fn create_auth(
         .with_oauth_host(oauth)
 }
 
-fn closed_runner() -> AuthEntryRunner {
-    let sources = [
-        (RUNNER_ENTRY, RUNNER_SOURCE),
-        (
-            BUNDLE_MODULE,
-            include_str!("../../rss/auth/pkce_session.rss"),
-        ),
-    ];
-    AuthEntryRunner::from_bundle(RUNNER_ENTRY, &sources)
-        .expect("compile actual closed two-source auth bundle")
+fn closed_runner() -> &'static AuthEntryRunner {
+    static RUNNER: OnceLock<AuthEntryRunner> = OnceLock::new();
+    RUNNER.get_or_init(|| {
+        let sources = [
+            (RUNNER_ENTRY, RUNNER_SOURCE),
+            (
+                BUNDLE_MODULE,
+                include_str!("../../rss/auth/pkce_session.rss"),
+            ),
+        ];
+        AuthEntryRunner::from_bundle(RUNNER_ENTRY, &sources)
+            .expect("compile actual closed two-source auth bundle")
+    })
 }
 
 fn run_auth_entry(
@@ -1126,7 +1141,7 @@ fn closed_auth_entry_runner_completes_native_success_before_sanitized_projection
     let home = TempHome::new("runner-success");
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let browser = Arc::new(LoopbackBrowser::new(BrowserResult::Valid));
-    let (result, _oauth) = run_auth_entry(&runner, &home, browser.clone(), &cancellation)
+    let (result, _oauth) = run_auth_entry(runner, &home, browser.clone(), &cancellation)
         .expect("closed runner invokes real PKCE session");
     assert_eq!(field(&result, "ok"), Value::Bool(true));
     assert_eq!(field(&result, "operation"), Value::string("pkce-run"));
@@ -1154,7 +1169,7 @@ fn closed_auth_entry_runner_projects_typed_failure_and_reclaims_native_state() {
     let home = TempHome::new("runner-failure");
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let browser = Arc::new(LoopbackBrowser::new(BrowserResult::TransportFailure));
-    let (result, _oauth) = run_auth_entry(&runner, &home, browser.clone(), &cancellation)
+    let (result, _oauth) = run_auth_entry(runner, &home, browser.clone(), &cancellation)
         .expect("native begin failure is projected as sanitized runner data");
     assert_eq!(field(&result, "ok"), Value::Bool(false));
     assert_eq!(field(&result, "operation"), Value::string("pkce-run"));

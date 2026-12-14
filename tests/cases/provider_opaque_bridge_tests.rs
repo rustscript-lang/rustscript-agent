@@ -4,7 +4,7 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustscript_agent::auth::{
@@ -110,12 +110,22 @@ impl Drop for ModuleTree {
     }
 }
 
+fn immutable_fixture_runner() -> &'static AgentRunner {
+    static RUNNER: OnceLock<AgentRunner> = OnceLock::new();
+    RUNNER.get_or_init(|| {
+        let modules = ModuleTree::new();
+        let runner = AgentRunner::from_file(modules.entry(), AgentConfig::default())
+            .expect("compile fixture driver and checked-in RSS helpers");
+        drop(modules);
+        runner
+    })
+}
+
 fn fixture_runner(
     home: &FixtureHome,
     transport: Arc<ScriptedHttpsTransport>,
     cancellation: Option<RunCancellation>,
 ) -> AgentRunner {
-    let modules = ModuleTree::new();
     let oauth = Arc::new(OAuthHost::new(
         transport,
         Arc::new(ScriptedCallback::new()),
@@ -132,14 +142,11 @@ fn fixture_runner(
         auth_host_factory: Some(factory),
         ..AgentHostBridges::default()
     };
-    let mut runner = AgentRunner::from_file(modules.entry(), AgentConfig::default())
-        .expect("compile fixture driver and checked-in RSS helpers")
-        .with_host(bridges);
+    let mut runner = immutable_fixture_runner().clone().with_host(bridges);
     if let Some(cancellation) = cancellation {
         runner = runner.with_cancellation(cancellation);
     }
     // AgentRunner::from_file compiles the module tree before returning.
-    drop(modules);
     runner
 }
 

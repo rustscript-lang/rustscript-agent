@@ -5,12 +5,17 @@ use rustscript_agent::{
     auth::host::{AuthHost, auth_host_catalog},
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 fn fixture_home() -> PathBuf {
     let root = PathBuf::from(std::env::var("RUSTSCRIPT_AGENT_TEST_TMP").expect("assigned temp"));
@@ -35,18 +40,31 @@ fn fixture_home() -> PathBuf {
     home
 }
 
+fn bridge_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn bridge_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/bridge_contract.rss");
+        let source = fs::read_to_string(&path).expect("real RSS bridge entry must exist");
+        let catalog = Arc::clone(bridge_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile real RSS bridge entry");
+        Arc::new(compiled.program)
+    })
+}
+
 fn bridge_vm() -> Vm {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/bridge_contract.rss");
-    let source = fs::read_to_string(&path).expect("real RSS bridge entry must exist");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .expect("compile real RSS bridge entry");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(bridge_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(bridge_program()));
     let mut registry = HostFunctionRegistry::restricted();
     let host = AuthHost::new(
         fixture_home(),

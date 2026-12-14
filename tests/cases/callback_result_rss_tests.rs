@@ -4,7 +4,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -21,8 +21,8 @@ use rustscript_agent::{
     },
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 use url::Url;
 
@@ -282,18 +282,32 @@ pub fn branch_after_wait_failure(
     source
 }
 
+fn callback_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn callback_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let source_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/config_auth_rss/config.yaml");
+        let source = callback_contract_with_rss_branch();
+        let catalog = Arc::clone(callback_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &source_path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile actual callback RSS against restricted auth catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn compiled_callback_rss() -> Vm {
-    let source_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/config_auth_rss/config.yaml");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &source_path,
-        &callback_contract_with_rss_branch(),
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog)),
-    )
-    .expect("compile actual callback RSS against restricted auth catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(callback_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(callback_program()));
     let mut registry = HostFunctionRegistry::restricted();
     let registration_home = TempHome::new("registration");
     let host = AuthHost::new_for_login(

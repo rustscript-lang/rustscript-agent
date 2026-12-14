@@ -21,15 +21,15 @@
 //! fails here instead of silently drifting.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustscript_agent::auth::host::AuthHost;
 use rustscript_agent::{AuthConfig, ConfigFile, RunCancellation};
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, InvocationItem, InvocationPoll, SourceFlavor,
-    Value, Vm, VmStatus, catalog_named_struct_schemas, compile_source_with_flavor_and_options,
-    option,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, InvocationItem, InvocationPoll,
+    Program, SourceFlavor, Value, Vm, VmStatus, catalog_named_struct_schemas,
+    compile_source_with_flavor_and_options, option,
 };
 
 fn repo_root() -> PathBuf {
@@ -900,6 +900,47 @@ impl Drop for SelectionHome {
     }
 }
 
+fn documentation_auth_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(rustscript_agent::auth::host::auth_host_catalog)
+}
+
+fn selection_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let selection = read_relative("rss/config/selection.rss");
+        let source = format!(
+            "use config;\n{selection}\n{}",
+            r#"
+pub fn example_snapshot(home: resource<auth.host_home>) -> ConfigSnapshotEnvelope {
+    config::load_snapshot(&home)
+}
+"#,
+        );
+        let options = CompileSourceFileOptions::default()
+            .with_host_api_catalog(Arc::clone(documentation_auth_catalog()));
+        Arc::new(
+            compile_source_with_flavor_and_options(&source, SourceFlavor::RustScript, options)
+                .expect("selection and snapshot probe must compile against the auth host catalog")
+                .program,
+        )
+    })
+}
+
+fn source_policy_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let source = read_relative("rss/agent/source_policy.rss");
+        let options = CompileSourceFileOptions::default()
+            .with_host_api_catalog(Arc::clone(documentation_auth_catalog()));
+        Arc::new(
+            compile_source_with_flavor_and_options(&source, SourceFlavor::RustScript, options)
+                .expect("rss/agent/source_policy.rss must compile against the auth host catalog")
+                .program,
+        )
+    })
+}
+
 /// Load the documented example through the production snapshot bridge and
 /// return its typed public config for calls to the real selection export.
 fn selection_vm(config_yaml: &str) -> (SelectionHome, Vm, Value) {
@@ -919,21 +960,8 @@ fn selection_vm(config_yaml: &str) -> (SelectionHome, Vm, Value) {
     let home = SelectionHome(path);
     std::fs::write(home.0.join("config.yaml"), config_yaml).expect("write example config");
 
-    let selection = read_relative("rss/config/selection.rss");
-    let source = format!(
-        "use config;\n{selection}\n{}",
-        r#"
-pub fn example_snapshot(home: resource<auth.host_home>) -> ConfigSnapshotEnvelope {
-    config::load_snapshot(&home)
-}
-"#,
-    );
-    let catalog = rustscript_agent::auth::host::auth_host_catalog();
-    let options = CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
-    let program =
-        compile_source_with_flavor_and_options(source.as_str(), SourceFlavor::RustScript, options)
-            .expect("selection and snapshot probe must compile against the auth host catalog")
-            .program;
+    let catalog = Arc::clone(documentation_auth_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(selection_program()));
     let auth = AuthHost::new(
         &home.0,
         RunCancellation::with_timeout(Duration::from_secs(10)),
@@ -942,7 +970,6 @@ pub fn example_snapshot(home: resource<auth.host_home>) -> ConfigSnapshotEnvelop
     let mut registry = HostFunctionRegistry::restricted();
     auth.register(&mut registry, &catalog)
         .expect("register typed auth host");
-    let mut vm = Vm::try_new(program).expect("fresh VM for selection policy");
     registry
         .bind_vm_cached(&mut vm)
         .expect("bind selection VM registry");
@@ -1054,18 +1081,12 @@ fn docs_example_selection_runs_through_the_real_rss_source_selection() {
 /// pure-RSS pattern (fresh VM, module root driven to halt, exported callable
 /// invoked) is sufficient.
 fn run_agent_source_policy(context: Vec<(Value, Value)>) -> Value {
-    let source = read_relative("rss/agent/source_policy.rss");
-    let catalog = rustscript_agent::auth::host::auth_host_catalog();
-    let options = CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
-    let program =
-        compile_source_with_flavor_and_options(source.as_str(), SourceFlavor::RustScript, options)
-            .expect("rss/agent/source_policy.rss must compile against the auth host catalog")
-            .program;
+    let catalog = Arc::clone(documentation_auth_catalog());
     let mut registry = HostFunctionRegistry::new();
     registry
         .install_named_struct_schemas(catalog_named_struct_schemas(catalog.as_ref()))
         .expect("install catalog named-struct schemas");
-    let mut vm = Vm::try_new(program).expect("fresh VM for the agent source policy");
+    let mut vm = Vm::new_shared(Arc::clone(source_policy_program()));
     registry
         .bind_vm_cached(&mut vm)
         .expect("bind source-policy VM registry");

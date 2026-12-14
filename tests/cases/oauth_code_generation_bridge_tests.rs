@@ -5,7 +5,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -21,8 +21,8 @@ use rustscript_agent::auth::{
 };
 use rustscript_agent::{CancellationReason, RunCancellation};
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 use url::Url;
 
@@ -317,20 +317,33 @@ fn native_enrollment_auth(
         .with_oauth_host(oauth)
 }
 
+fn code_exchange_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn code_exchange_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/code_exchange_contract.rss");
+        let source = fs::read_to_string(&path).expect("real code exchange RSS");
+        let source = format!("{source}\n{TEST_RSS}");
+        let catalog = Arc::clone(code_exchange_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile actual RSS against exact catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn compile_vm(auth: &AuthHost) -> Vm {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/code_exchange_contract.rss");
-    let source = fs::read_to_string(&path).expect("real code exchange RSS");
-    let source = format!("{source}\n{TEST_RSS}");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog)),
-    )
-    .expect("compile actual RSS against exact catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(code_exchange_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(code_exchange_program()));
     let mut registry = HostFunctionRegistry::restricted();
     auth.register(&mut registry, catalog.as_ref())
         .expect("register exact restricted catalog");

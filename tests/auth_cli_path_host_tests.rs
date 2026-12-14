@@ -3,13 +3,14 @@ use rustscript_agent::runtime::{AuthCommandInput, AuthEntryError, AuthEntryRunne
 use rustscript_agent::{CancellationReason, RunCancellation};
 use rustscript_vm::resource::{CloseProgress, HostResource, ResourceCloseReason, ResourceResult};
 use rustscript_vm::{
-    CapabilityProfile, CompileSourceFileOptions, HostFunctionRegistry, HostResourceType,
-    ResourceTypeKey, SourceFlavor, Value, Vm, VmStatus, compile_source_with_flavor_and_options,
+    CapabilityProfile, CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry,
+    HostResourceType, Program, ResourceTypeKey, SourceFlavor, Value, Vm, VmStatus,
+    compile_source_with_flavor_and_options,
 };
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -60,9 +61,12 @@ fn runner_from(source: &str) -> AuthEntryRunner {
 const PATH_ENTRY_PATH: &str = "rss/config/path.rss";
 const PATH_SOURCES: &[(&str, &str)] = &[(PATH_ENTRY_PATH, include_str!("../rss/config/path.rss"))];
 
-fn runner() -> AuthEntryRunner {
-    AuthEntryRunner::from_bundle(PATH_ENTRY_PATH, PATH_SOURCES)
-        .expect("compile the production closed path bundle")
+fn runner() -> &'static AuthEntryRunner {
+    static RUNNER: OnceLock<AuthEntryRunner> = OnceLock::new();
+    RUNNER.get_or_init(|| {
+        AuthEntryRunner::from_bundle(PATH_ENTRY_PATH, PATH_SOURCES)
+            .expect("compile the production closed path bundle")
+    })
 }
 
 fn command() -> AuthCommandInput {
@@ -90,16 +94,22 @@ fn run_path(runner: &AuthEntryRunner, home: PathBuf) -> Result<Value, AuthEntryE
     })
 }
 
-fn path_program() -> (rustscript_vm::Program, Arc<rustscript_vm::HostApiCatalog>) {
-    let catalog = auth_host_catalog();
-    let program = compile_source_with_flavor_and_options(
-        RSS,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog)),
-    )
-    .expect("compile real path RSS against the production catalog")
-    .program;
-    (program, catalog)
+fn path_program() -> (Arc<Program>, Arc<HostApiCatalog>) {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    let catalog = CATALOG.get_or_init(auth_host_catalog);
+    let program = PROGRAM.get_or_init(|| {
+        Arc::new(
+            compile_source_with_flavor_and_options(
+                RSS,
+                SourceFlavor::RustScript,
+                CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(catalog)),
+            )
+            .expect("compile real path RSS against the production catalog")
+            .program,
+        )
+    });
+    (Arc::clone(program), Arc::clone(catalog))
 }
 
 fn native_path_vm(
@@ -111,12 +121,12 @@ fn native_path_vm(
 }
 
 fn native_path_vm_for_program(
-    program: rustscript_vm::Program,
-    catalog: Arc<rustscript_vm::HostApiCatalog>,
+    program: Arc<Program>,
+    catalog: Arc<HostApiCatalog>,
     home: PathBuf,
     cancellation: RunCancellation,
 ) -> (Vm, ConfigPathHost, Value, Value) {
-    let mut vm = Vm::try_new(program).expect("create fresh native VM");
+    let mut vm = Vm::new_shared(program);
     let host = ConfigPathHost::new(home, cancellation).expect("create no-store path host");
     let mut registry = HostFunctionRegistry::empty();
     registry.set_capability_profile(CapabilityProfile::deny_all());
@@ -241,7 +251,7 @@ fn rss_native_path_invocation_reads_no_config_or_auth_files() {
     #[cfg(unix)]
     let symlink_before = fs::read_link(&linked_home).expect("read home symlink");
 
-    let output = run_path(&runner(), linked_home.clone()).expect("path-only RSS run");
+    let output = run_path(runner(), linked_home.clone()).expect("path-only RSS run");
     assert_path_status(
         &output,
         linked_home
@@ -274,7 +284,7 @@ fn rss_native_path_invocation_reads_no_config_or_auth_files() {
 fn missing_nested_home_is_reported_lexically_without_creation() {
     let base = temp_path("missing");
     let missing_home = base.join("nested").join("absent home");
-    let output = run_path(&runner(), missing_home.clone()).expect("missing home remains valid");
+    let output = run_path(runner(), missing_home.clone()).expect("missing home remains valid");
     assert_path_status(&output, missing_home.join("config.yaml").to_str().unwrap());
     assert!(
         !base.exists(),
@@ -286,17 +296,17 @@ fn missing_nested_home_is_reported_lexically_without_creation() {
 fn legal_path_bytes_are_preserved_and_invalid_paths_return_static_failures() {
     let root = temp_path("legal");
     let legal_home = root.join(r#"space "quoted" and \backslash"#);
-    let output = run_path(&runner(), legal_home.clone()).expect("legal path run");
+    let output = run_path(runner(), legal_home.clone()).expect("legal path run");
     assert_path_status(&output, legal_home.join("config.yaml").to_str().unwrap());
 
     let control_home = root.join(format!("line{}break", '\n'));
-    let output = run_path(&runner(), control_home.clone()).expect("control path envelope");
+    let output = run_path(runner(), control_home.clone()).expect("control path envelope");
     assert_path_error(&output, "invalid_path");
     assert!(!format!("{output:?}").contains("line\nbreak"));
 
     let long_home = (0..11).fold(root.clone(), |path, _| path.join("x".repeat(220)));
     assert!(long_home.join("config.yaml").as_os_str().len() > 2048);
-    let output = run_path(&runner(), long_home).expect("long path envelope");
+    let output = run_path(runner(), long_home).expect("long path envelope");
     assert_path_error(&output, "invalid_path");
 
     #[cfg(unix)]
@@ -305,7 +315,7 @@ fn legal_path_bytes_are_preserved_and_invalid_paths_return_static_failures() {
         let mut bytes = root.as_os_str().as_encoded_bytes().to_vec();
         bytes.extend_from_slice(b"/invalid-\xff-home");
         let invalid_utf8 = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-        let output = run_path(&runner(), invalid_utf8).expect("non-UTF-8 path envelope");
+        let output = run_path(runner(), invalid_utf8).expect("non-UTF-8 path envelope");
         assert_path_error(&output, "invalid_path");
     }
 }
@@ -317,7 +327,7 @@ fn invalid_home_paths_follow_agent_path_validation_without_disclosure() {
         PathBuf::from("/root/../outside"),
     ];
     for home in invalid_homes {
-        let error = run_path(&runner(), home.clone()).expect_err("invalid home must be rejected");
+        let error = run_path(runner(), home.clone()).expect_err("invalid home must be rejected");
         assert_eq!(error, AuthEntryError::HostSetup);
         assert!(!format!("{error:?}").contains(&home.to_string_lossy().to_string()));
     }

@@ -5,7 +5,7 @@
 //! results. The records are public, resource-free maps.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustscript_agent::runtime::{
     AgentConfig, AgentRunner, RunCancellation, RunDeliveryError, RunEventSink,
@@ -14,8 +14,7 @@ use rustscript_vm::Value;
 use serde_json::{Value as JsonValue, json};
 
 struct CodecFixture {
-    runner: AgentRunner,
-    _sources: CodecSources,
+    runner: &'static AgentRunner,
 }
 
 struct CodecSources(PathBuf);
@@ -26,32 +25,40 @@ impl Drop for CodecSources {
     }
 }
 
+fn codec_runner() -> &'static AgentRunner {
+    static RUNNER: OnceLock<AgentRunner> = OnceLock::new();
+    RUNNER.get_or_init(|| {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let sources = CodecSources(
+            PathBuf::from(std::env::var("RUSTSCRIPT_AGENT_TEST_TMP").expect("assigned temp"))
+                .join(format!("responses-codec-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(sources.0.join("llm")).expect("create codec module root");
+        let entry = sources.0.join("codec.rss");
+        std::fs::copy(
+            repo.join("tests/fixtures/providers/responses_codec.rss"),
+            &entry,
+        )
+        .expect("copy codec entry");
+        for name in [
+            "openai_responses_codec.rss",
+            "types.rss",
+            "tool_descriptor.rss",
+        ] {
+            let module = PathBuf::from("llm").join(name);
+            std::fs::copy(repo.join("rss").join(&module), sources.0.join(&module))
+                .expect("copy current production codec module");
+        }
+        let runner = AgentRunner::from_file(&entry, AgentConfig::default())
+            .expect("compile production codec fixture against the restricted catalog");
+        drop(sources);
+        runner
+    })
+}
+
 fn codec_vm() -> CodecFixture {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let sources = CodecSources(
-        std::env::temp_dir().join(format!("responses-codec-{}", uuid::Uuid::new_v4())),
-    );
-    std::fs::create_dir_all(sources.0.join("llm")).expect("create codec module root");
-    let entry = sources.0.join("codec.rss");
-    std::fs::copy(
-        repo.join("tests/fixtures/providers/responses_codec.rss"),
-        &entry,
-    )
-    .expect("copy codec entry");
-    for name in [
-        "openai_responses_codec.rss",
-        "types.rss",
-        "tool_descriptor.rss",
-    ] {
-        let module = PathBuf::from("llm").join(name);
-        std::fs::copy(repo.join("rss").join(&module), sources.0.join(&module))
-            .expect("copy current production codec module");
-    }
-    let runner = AgentRunner::from_file(entry, AgentConfig::default())
-        .expect("compile production codec fixture against the restricted catalog");
     CodecFixture {
-        runner,
-        _sources: sources,
+        runner: codec_runner(),
     }
 }
 

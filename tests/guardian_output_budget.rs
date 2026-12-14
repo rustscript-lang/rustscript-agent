@@ -133,11 +133,18 @@ fn assigned_tmp() -> PathBuf {
     PathBuf::from(std::env::var_os("RUSTSCRIPT_AGENT_TEST_TMP").expect("assigned fixture temp"))
 }
 
-fn review_runner(
-    home: &FixtureHome,
-    modules: &ReviewModules,
-    transport: Arc<ScriptedHttpsTransport>,
-) -> AgentRunner {
+fn immutable_review_runner() -> &'static AgentRunner {
+    static RUNNER: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    RUNNER.get_or_init(|| {
+        let modules = ReviewModules::new();
+        let runner = AgentRunner::from_file(&modules.entry, AgentConfig::default())
+            .expect("compile production guardian review entry");
+        drop(modules);
+        runner
+    })
+}
+
+fn review_runner(home: &FixtureHome, transport: Arc<ScriptedHttpsTransport>) -> AgentRunner {
     let clock = Arc::new(ScriptedClock::new(1_900_000_000_000));
     let oauth = Arc::new(OAuthHost::new(
         transport,
@@ -155,8 +162,8 @@ fn review_runner(
         auth_host_factory: Some(factory),
         ..AgentHostBridges::default()
     };
-    AgentRunner::from_file(&modules.entry, AgentConfig::default())
-        .expect("compile production guardian review entry")
+    immutable_review_runner()
+        .clone()
         .with_host(bridges)
         .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)))
 }
@@ -247,10 +254,9 @@ fn allow_assessment() -> JsonValue {
 #[test]
 fn production_guardian_review_wires_output_budget_1024() {
     let home = FixtureHome::new();
-    let modules = ReviewModules::new();
     let transport = Arc::new(ScriptedHttpsTransport::new());
     transport.push_json(200, allow_assessment());
-    let runner = review_runner(&home, &modules, Arc::clone(&transport));
+    let runner = review_runner(&home, Arc::clone(&transport));
     let outcome = vm_value_to_json(
         &runner
             .run_with_context(review_context())
@@ -346,12 +352,11 @@ fn run_scripted(
     Vec<rustscript_agent::auth::oauth::PreparedHttpsRequest>,
 ) {
     let home = FixtureHome::new();
-    let modules = ReviewModules::new();
     let transport = Arc::new(ScriptedHttpsTransport::new());
     for response in responses {
         transport.push_json(200, response);
     }
-    let runner = review_runner(&home, &modules, Arc::clone(&transport));
+    let runner = review_runner(&home, Arc::clone(&transport));
     let outcome = vm_value_to_json(
         &runner
             .run_with_context(context)

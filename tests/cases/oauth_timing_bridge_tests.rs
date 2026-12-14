@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustscript_agent::auth::host::{AuthHost, auth_host_catalog};
@@ -10,8 +10,8 @@ use rustscript_agent::auth::oauth::{
 };
 use rustscript_agent::runtime::{AuthCommandInput, AuthEntryRunner, RunCancellation};
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, HostParamPassing, HostTypeSchema,
-    ResourceTypeKey, SourceFlavor, Value, Vm, VmError, VmStatus,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, HostParamPassing,
+    HostTypeSchema, Program, ResourceTypeKey, SourceFlavor, Value, Vm, VmError, VmStatus,
     compile_source_at_path_with_flavor_and_options,
 };
 
@@ -62,17 +62,30 @@ impl Drop for TempHome {
     }
 }
 
+fn timing_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn timing_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/timing_contract.rss");
+        let catalog = Arc::clone(timing_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            TIMING_SOURCE,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile real timing RSS against its runtime catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn timing_vm() -> Vm {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/timing_contract.rss");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        TIMING_SOURCE,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .expect("compile real timing RSS against its runtime catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(timing_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(timing_program()));
     let mut registry = HostFunctionRegistry::restricted();
     let registration_home = TempHome::new("registration");
     AuthHost::new(
