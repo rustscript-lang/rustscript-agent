@@ -455,6 +455,12 @@ fn pre_oauth_rejections_leave_fresh_home_without_auth_store_or_lock() {
         let result = run_value(&runner, home, transport.clone(), None, input)
             .expect("pre-OAuth login rejection result");
         assert_failure(&result, code);
+        if code == "provider_not_found" {
+            assert!(
+                !text(field(&result, "status")).contains("untrusted-provider-marker"),
+                "unknown provider input must not be echoed in status: {result:?}"
+            );
+        }
         assert_eq!(result_map_generation(&result), generation);
         assert!(transport.take_sent().is_empty(), "OAuth transport was used");
         assert_fresh_home_unchanged(home, &config_before, &entries_before);
@@ -475,24 +481,6 @@ fn guest_login_baseline_reports_unsupported_operation() {
     )
     .expect("run the production login command's unsupported-operation branch");
     assert_failure(&result, "unsupported_operation");
-    assert!(transport.take_sent().is_empty());
-    assert!(!home.auth_exists());
-}
-
-#[test]
-fn login_requires_explicit_provider() {
-    let home = FixtureHome::new(None, "codex-device");
-    let transport = Arc::new(ScriptedHttpsTransport::new());
-    let result = run_value(
-        &login_runner(),
-        &home,
-        transport.clone(),
-        None,
-        command("auth.login", None),
-    )
-    .expect("login result");
-    assert_failure(&result, "provider_required");
-    assert_eq!(result_map_generation(&result), 0);
     assert!(transport.take_sent().is_empty());
     assert!(!home.auth_exists());
 }
@@ -802,50 +790,6 @@ fn configured_device_flow_treats_403_and_404_as_pending_before_exchange() {
 }
 
 #[test]
-fn unavailable_and_closed_instruction_queues_stop_after_start_without_saving() {
-    let home = FixtureHome::new(None, "codex-device");
-    let transport = Arc::new(ScriptedHttpsTransport::new());
-    transport.push_raw(
-        200,
-        &format!(
-            r#"{{"device_auth_id":"{DEVICE_SECRET}","user_code":"{USER_CODE}","expires_in":900,"interval":"0"}}"#
-        ),
-    );
-    let unavailable = run_value(
-        &login_runner(),
-        &home,
-        transport.clone(),
-        None,
-        command("auth.login", Some("openai-codex")),
-    )
-    .expect("unavailable UI result");
-    assert_failure(&unavailable, "ui_unavailable");
-    assert_eq!(transport.take_sent().len(), 1);
-    assert!(!home.auth_exists());
-
-    transport.push_raw(
-        200,
-        &format!(
-            r#"{{"device_auth_id":"{DEVICE_SECRET}","user_code":"{USER_CODE}","expires_in":900,"interval":"0"}}"#
-        ),
-    );
-    let (sender, receiver) = device_instruction_channel();
-    drop(receiver);
-    let closed = run_value(
-        &login_runner(),
-        &home,
-        transport.clone(),
-        Some(sender),
-        command("auth.login", Some("openai-codex")),
-    )
-    .expect("closed UI result");
-    assert_failure(&closed, "ui_sink_closed");
-    assert_eq!(transport.take_sent().len(), 1);
-    assert!(!home.auth_exists());
-    assert_no_secret(&format!("{unavailable:?}{closed:?}"));
-}
-
-#[test]
 fn fresh_ui_unavailable_failure_does_not_create_auth_or_lock() {
     let home = FixtureHome::new(None, "codex-device");
     let config_before = home.config_bytes();
@@ -861,8 +805,9 @@ fn fresh_ui_unavailable_failure_does_not_create_auth_or_lock() {
             r#"{{"device_auth_id":"{DEVICE_SECRET}","user_code":"{USER_CODE}","expires_in":900,"interval":"0"}}"#
         ),
     );
+    let runner = login_runner();
     let result = run_value(
-        &login_runner(),
+        &runner,
         &home,
         transport.clone(),
         None,
@@ -873,7 +818,27 @@ fn fresh_ui_unavailable_failure_does_not_create_auth_or_lock() {
     assert_failure(&result, "ui_unavailable");
     assert_eq!(transport.take_sent().len(), 1, "start only");
     assert_fresh_home_unchanged(&home, &config_before, &entries_before);
-    assert_no_secret(&format!("{result:?}"));
+
+    transport.push_raw(
+        200,
+        &format!(
+            r#"{{"device_auth_id":"{DEVICE_SECRET}","user_code":"{USER_CODE}","expires_in":900,"interval":"0"}}"#
+        ),
+    );
+    let (sender, receiver) = device_instruction_channel();
+    drop(receiver);
+    let closed = run_value(
+        &runner,
+        &home,
+        transport.clone(),
+        Some(sender),
+        command("auth.login", Some("openai-codex")),
+    )
+    .expect("closed UI result on fresh home");
+    assert_failure(&closed, "ui_sink_closed");
+    assert_eq!(transport.take_sent().len(), 1, "start only");
+    assert_fresh_home_unchanged(&home, &config_before, &entries_before);
+    assert_no_secret(&format!("{result:?}{closed:?}"));
 }
 
 #[test]
@@ -973,46 +938,4 @@ fn full_public_instruction_channel_stops_at_start_without_store_mutation() {
         receiver.try_recv().is_err(),
         "the failed fifth run queued nothing"
     );
-}
-
-#[test]
-fn credential_override_unknown_provider_and_non_device_flow_fail_before_oauth() {
-    let home = FixtureHome::new(None, "codex-device");
-    let transport = Arc::new(ScriptedHttpsTransport::new());
-    let invalid = run_value(
-        &login_runner(),
-        &home,
-        transport.clone(),
-        None,
-        command_with_credential("auth.login", Some("openai-codex"), Some("untrusted-id")),
-    )
-    .expect("invalid command result");
-    assert_failure(&invalid, "invalid_command");
-    assert!(transport.take_sent().is_empty());
-
-    let unknown = run_value(
-        &login_runner(),
-        &home,
-        transport.clone(),
-        None,
-        command("auth.login", Some("untrusted-provider-marker")),
-    )
-    .expect("unknown provider result");
-    assert_failure(&unknown, "provider_not_found");
-    assert!(!text(field(&unknown, "status")).contains("untrusted-provider-marker"));
-    assert!(transport.take_sent().is_empty());
-
-    let browser_home = FixtureHome::new(None, "browser");
-    let unsupported = run_value(
-        &login_runner(),
-        &browser_home,
-        transport.clone(),
-        None,
-        command("auth.login", Some("openai-codex")),
-    )
-    .expect("unsupported flow result");
-    assert_failure(&unsupported, "login_flow_unsupported");
-    assert!(transport.take_sent().is_empty());
-    assert!(!home.auth_exists());
-    assert!(!browser_home.auth_exists());
 }

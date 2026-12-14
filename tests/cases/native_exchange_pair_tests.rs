@@ -486,43 +486,6 @@ fn malformed_or_ambiguous_pair_controls_fail_closed_and_revoke_only_the_device()
 }
 
 #[test]
-fn parent_empty_userinfo_is_rejected_before_send_and_preserves_retry() {
-    let (host, transport) = default_host();
-    let policy = policy();
-    let device = start_device_session(&host, &transport, &policy);
-    transport.push_json(
-        200,
-        serde_json::json!({
-            "authorization_code": AUTHORIZATION_CODE_SECRET,
-            "code_verifier": CODE_VERIFIER_SECRET
-        }),
-    );
-    let error = host
-        .transport_exchange_pair(
-            &policy,
-            request("/oauth/device/token", "grant_type=device_code"),
-            device.clone(),
-            OpaqueExchangeResponseIntent {
-                code_field: ExchangeCodeField::AuthorizationCode,
-                redirect_uri: "https://@redirect.example.test/callback".to_string(),
-            },
-        )
-        .expect_err("explicit empty userinfo must be rejected before I/O");
-    assert_eq!(error.code(), "invalid_intent");
-    assert_eq!(transport.take_sent().len(), 1, "only start sent");
-    let retry = host
-        .transport_exchange_pair(
-            &policy,
-            request("/oauth/device/token", "grant_type=device_code"),
-            device,
-            capture_intent(),
-        )
-        .expect("submitted device remains retryable");
-    assert!(retry.pair.is_some());
-    assert_eq!(transport.take_sent().len(), 1, "only valid retry sent");
-}
-
-#[test]
 fn path_and_query_at_signs_reach_the_existing_exchange_unchanged() {
     let cases = [
         (

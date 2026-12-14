@@ -1485,101 +1485,6 @@ fn short_deadline_service_config(timeout: Duration) -> AgentGatewayConfig {
     }
 }
 
-async fn service_with_workspace_and_deadline(
-    root: &std::path::Path,
-    timeout: Duration,
-) -> (AgentGatewayState, Arc<AgentService>) {
-    let state =
-        AgentGatewayState::with_agent_source(short_deadline_service_config(timeout), test_source())
-            .expect("agent source should compile");
-    let service = state.service();
-    service
-        .set_run_limits(RunLimits::new(8, 16, 4096, root).expect("limits"))
-        .expect("run limits should apply");
-    service.set_date_source(Arc::new(FixedDateSource::new("2026-04-05")));
-    (state, service)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn expired_deadline_while_paused_rejects_before_commit_without_orphans() {
-    let fixture = Fixture::new();
-    fixture.write("AGENTS.md", "deadline-guidance\n");
-    let (_state, service) =
-        service_with_workspace_and_deadline(&fixture.root, Duration::from_millis(200)).await;
-    let seed = service
-        .admit(admit_request())
-        .await
-        .expect("seed admission");
-    let session_id = seed.session_id.clone();
-    let messages_before = service.session_messages(&session_id).len();
-    let handles_before = service.handle_count();
-    let capacity_before = service.available_capacity();
-    let invalid_before = service
-        .metrics()
-        .snapshot()
-        .admissions_rejected_by(rustscript_agent::metrics::AdmitRejectReason::Invalid);
-
-    let (entered, mut hold) = pause_first_prompt_read(&service);
-    let runtime = tokio::runtime::Handle::current();
-    let blocked_service = service.clone();
-    let blocked_runtime = runtime.clone();
-    let blocked_session = session_id.clone();
-    let blocked = thread::spawn(move || {
-        blocked_runtime
-            .block_on(blocked_service.admit(admit_request_with_session(&blocked_session)))
-    });
-    wait_for_prompt_entry(&entered, &blocked);
-
-    thread::sleep(Duration::from_millis(500));
-    hold.release();
-    let outcome = blocked.join().expect("owned blocked worker joined");
-    assert!(
-        matches!(
-            &outcome,
-            Err(AdmitError::Invalid(message))
-                if message == "admission cancelled before commit"
-        ),
-        "expiry during prepare must reject before any durable write: {outcome:?}"
-    );
-    assert_eq!(
-        service.session_messages(&session_id).len(),
-        messages_before,
-        "an expired admission must leave no orphan message"
-    );
-    assert_eq!(
-        service.handle_count(),
-        handles_before,
-        "an expired admission must publish no run handle"
-    );
-    assert_eq!(
-        service.available_capacity(),
-        capacity_before,
-        "an expired admission must release its capacity permit"
-    );
-    assert_eq!(
-        service
-            .metrics()
-            .snapshot()
-            .admissions_rejected_by(rustscript_agent::metrics::AdmitRejectReason::Invalid),
-        invalid_before + 1,
-        "expiry must count exactly one generic invalid rejection"
-    );
-
-    let follow_up = tokio::time::timeout(
-        Duration::from_secs(2),
-        service.admit(admit_request_with_session(&session_id)),
-    )
-    .await
-    .expect("capacity must be usable after an expiry rejection")
-    .expect("follow-up admit");
-    assert_eq!(
-        service.session_messages(&session_id).len(),
-        messages_before + 1,
-        "only the follow-up admission may append after the rejection"
-    );
-    let _ = follow_up;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn expired_deadline_while_paused_rejects_before_durable_commit() {
     let fixture = Fixture::new();
@@ -1679,6 +1584,34 @@ async fn expired_deadline_while_paused_rejects_before_durable_commit() {
         capacity_before,
         "an expired admission must release its capacity permit"
     );
+
+    let follow_up = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.admit(admit_request_with_session(&session_id)),
+    )
+    .await
+    .expect("follow-up admission stays within the original capacity window")
+    .expect("a rejected timed attempt must leave the session available");
+    assert_eq!(follow_up.session_id, session_id);
+    assert_eq!(
+        service.session_messages(&session_id).len(),
+        messages_before + 1,
+        "successful follow-up admission adds exactly one durable message"
+    );
+    assert_eq!(
+        service
+            .metrics()
+            .snapshot()
+            .storage_op_successes(rustscript_agent::metrics::StorageOp::AdmissionCreate),
+        creates_ok_before + 1
+    );
+    assert_eq!(
+        service
+            .metrics()
+            .snapshot()
+            .storage_op_failures(rustscript_agent::metrics::StorageOp::AdmissionCreate),
+        creates_err_before
+    );
     drop(state);
 
     let reopened = AgentGatewayState::with_agent_source_and_sqlite(
@@ -1690,8 +1623,8 @@ async fn expired_deadline_while_paused_rejects_before_durable_commit() {
     let reopened_service = reopened.service();
     assert_eq!(
         reopened_service.session_messages(&session_id).len(),
-        messages_before,
-        "reopening the native store must show no orphaned durable row"
+        messages_before + 1,
+        "reopening the native store must preserve only the successful follow-up row"
     );
 }
 

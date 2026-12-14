@@ -2952,10 +2952,7 @@ mod tests {
                     .is_err()
             );
         }
-    }
 
-    #[test]
-    fn transport_clean_close_returns_live_response_slot() {
         let oauth = scripted_oauth();
         let access = OpaqueSecretSlot::from_host_secret_until(
             SecretSlotKind::Access,
@@ -2990,18 +2987,6 @@ mod tests {
     }
 
     #[test]
-    fn owner_cancelled_transport_keeps_policy_inactive_error() {
-        let failure = finalize_transport_response(
-            &scripted_oauth(),
-            true,
-            Err(crate::auth::oauth::OAuthError::Cancelled),
-            Ok(()),
-        )
-        .expect_err("inactive owner cancellation");
-        assert!(matches!(&failure, VmError::HostError(code) if code == "policy_inactive"));
-    }
-
-    #[test]
     fn transport_failure_precedes_close_failure() {
         let failure = finalize_transport_response(
             &scripted_oauth(),
@@ -3012,6 +2997,14 @@ mod tests {
         .expect_err("transport failure");
         assert!(failure.to_string().contains("cancelled"));
         assert!(!failure.to_string().contains("resource_invalid"));
+        let owner_cancelled = finalize_transport_response(
+            &scripted_oauth(),
+            true,
+            Err(crate::auth::oauth::OAuthError::Cancelled),
+            Ok(()),
+        )
+        .expect_err("inactive owner cancellation");
+        assert!(matches!(&owner_cancelled, VmError::HostError(code) if code == "policy_inactive"));
     }
 }
 

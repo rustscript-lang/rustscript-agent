@@ -167,13 +167,17 @@ fn management_refusal_snapshot(
     })
 }
 
-async fn json_refusal_at_both_routes(case: JsonRefusal, expected_status: u16) {
-    let (state, mut source, mut restore) = race_source(2).await;
-    let service = state.service();
+async fn json_refusal_at_both_routes(
+    state: AgentGatewayState,
+    mut source: ManagedCheckpointCreateRequest,
+    mut restore: ManagedRestoreAndAdmitRequest,
+    case: JsonRefusal,
+    expected_status: u16,
+) -> Result<(), tokio::task::JoinError> {
     const PRIVATE_MARKER: &str = "PRIVATE_JSON_REFUSAL_161";
     source.request_id = format!("{PRIVATE_MARKER}-{}", uuid::Uuid::new_v4());
     restore.request_id = format!("{PRIVATE_MARKER}-{}", uuid::Uuid::new_v4());
-    let outcome = tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut statuses = Vec::new();
         for (path, mut body) in action_cases(&source, &restore, &source.workspace_id) {
             let before = management_refusal_snapshot(&state, &source, &restore);
@@ -215,40 +219,39 @@ async fn json_refusal_at_both_routes(case: JsonRefusal, expected_status: u16) {
             statuses.push(*status);
         }
         assert_eq!(statuses, vec![expected_status; 2], "{case:?}: each existing route preserves extractor status");
-    }).await;
-    service.shutdown().await.unwrap();
-    if let Err(error) = outcome {
-        std::panic::resume_unwind(error.into_panic());
-    }
+    }).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn management_json_rejection_syntax_400() {
-    json_refusal_at_both_routes(JsonRefusal::Syntax, 400).await;
-}
-#[tokio::test(flavor = "multi_thread")]
-async fn management_json_rejection_missing_content_type_415() {
-    json_refusal_at_both_routes(JsonRefusal::MissingContentType, 415).await;
-}
-#[tokio::test(flavor = "multi_thread")]
-async fn management_json_rejection_non_json_content_type_415() {
-    json_refusal_at_both_routes(JsonRefusal::NonJsonContentType, 415).await;
-}
-#[tokio::test(flavor = "multi_thread")]
-async fn management_json_rejection_unknown_field_422() {
-    json_refusal_at_both_routes(JsonRefusal::UnknownField, 422).await;
-}
-#[tokio::test(flavor = "multi_thread")]
-async fn management_json_rejection_wrong_type_422() {
-    json_refusal_at_both_routes(JsonRefusal::WrongType, 422).await;
-}
-#[tokio::test(flavor = "multi_thread")]
-async fn management_json_rejection_configured_body_limit_413() {
-    json_refusal_at_both_routes(JsonRefusal::OverLimit, 413).await;
-}
-#[tokio::test(flavor = "multi_thread")]
-async fn management_configured_bearer_missing_authorization_401() {
-    json_refusal_at_both_routes(JsonRefusal::MissingAuthorization, 401).await;
+    let (state, source, restore) = race_source(2).await;
+    let cases = [
+        (JsonRefusal::Syntax, 400),
+        (JsonRefusal::MissingContentType, 415),
+        (JsonRefusal::NonJsonContentType, 415),
+        (JsonRefusal::UnknownField, 422),
+        (JsonRefusal::WrongType, 422),
+        (JsonRefusal::OverLimit, 413),
+        (JsonRefusal::MissingAuthorization, 401),
+    ];
+    let mut outcome: Result<(), tokio::task::JoinError> = Ok(());
+    for (case, expected_status) in cases {
+        outcome = json_refusal_at_both_routes(
+            state.clone(),
+            source.clone(),
+            restore.clone(),
+            case,
+            expected_status,
+        )
+        .await;
+        if outcome.is_err() {
+            break;
+        }
+    }
+    state.service().shutdown().await.unwrap();
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

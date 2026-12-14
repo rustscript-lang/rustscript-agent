@@ -1978,17 +1978,11 @@ fn phase_a_forged_lock_entry_without_catalog_is_rejected_as_shape() {
         .prepare(&forged)
         .expect_err("forged edge/leaf closure entry must be rejected");
     phase_a_assert_contract_incompatible(&error, "no-catalog entry forgery");
-}
 
-#[test]
-fn phase_a_forged_lock_direct_origin_without_catalog_is_rejected_as_shape() {
-    let root = temp_dir("phase-a-forged-lock-origin-no-catalog");
-    let (store, lock) = phase_a_install_linked_pair(&root, false);
-    phase_a_assert_unmodified_lock_prepares(&store, &lock);
-    let mut forged = lock.clone();
-    phase_a_forge_direct_callee_version(&mut forged);
+    let mut forged_origin = lock.clone();
+    phase_a_forge_direct_callee_version(&mut forged_origin);
     let error = store
-        .prepare(&forged)
+        .prepare(&forged_origin)
         .expect_err("forged direct origin callee_version must be rejected");
     phase_a_assert_contract_incompatible(&error, "no-catalog origin forgery");
 }
@@ -2264,17 +2258,11 @@ fn phase_a_forged_lock_entry_with_catalog_is_rejected_as_shape() {
             .any(|item| item.contains("managed captured catalog")),
         "with-catalog entry forgery must be rejected by the full lock rebuild: {error:?}"
     );
-}
 
-#[test]
-fn phase_a_forged_lock_direct_origin_with_catalog_is_rejected_as_shape() {
-    let root = temp_dir("phase-a-forged-lock-origin-with-catalog");
-    let (store, lock) = phase_a_install_linked_pair(&root, true);
-    phase_a_assert_unmodified_lock_prepares(&store, &lock);
-    let mut forged = lock.clone();
-    phase_a_forge_direct_callee_version(&mut forged);
+    let mut forged_origin = lock.clone();
+    phase_a_forge_direct_callee_version(&mut forged_origin);
     let error = store
-        .prepare(&forged)
+        .prepare(&forged_origin)
         .expect_err("forged direct origin callee_version must be rejected");
     phase_a_assert_contract_incompatible(&error, "with-catalog origin forgery");
     assert!(

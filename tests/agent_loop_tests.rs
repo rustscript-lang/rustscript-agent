@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -91,6 +92,39 @@ fn assert_temp_path_is_lease_safe(path: &std::path::Path) {
 fn loop_runner() -> AgentRunner {
     AgentRunner::from_file(agent_root().join("main.rss"), AgentConfig::default())
         .expect("production loop policy should compile")
+}
+
+fn shared_count_matrix_loop_runner() -> AgentRunner {
+    static RUNNER: OnceLock<AgentRunner> = OnceLock::new();
+    RUNNER
+        .get_or_init(|| {
+            AgentRunner::from_file(agent_root().join("main.rss"), AgentConfig::default())
+                .expect("production loop policy should compile")
+        })
+        .clone()
+}
+
+fn configure_shared_count_matrix_runner(
+    runner: AgentRunner,
+    provider: ScriptedProvider,
+    host: Option<AgentHostBridges>,
+) -> AgentRunner {
+    match host {
+        Some(mut host) => {
+            host.provider = Some(Arc::new(provider));
+            host.skip_sleep = true;
+            host.sleeps = AgentHostBridges::default().sleeps;
+            runner.with_host(host)
+        }
+        None => {
+            let host = AgentHostBridges {
+                provider: Some(Arc::new(provider)),
+                skip_sleep: true,
+                ..AgentHostBridges::default()
+            };
+            runner.with_host(host)
+        }
+    }
 }
 
 fn configure_loop_runner(
@@ -943,13 +977,14 @@ fn loop_multiple_serial_calls_in_order_exactly_once() {
         "calling",
         json!([
             {"id": "c1", "name": "read_file", "arguments": {"path": "a.txt"}},
-            {"id": "c2", "name": "read_file", "arguments": {"path": "b.txt"}}
+            {"id": "c2", "name": "read_file", "arguments": {"path": "b.txt"}},
+            {"id": "c3", "name": "read_file", "arguments": {"path": "b.txt"}}
         ]),
     ));
     provider.push_ok(text_response("both done"));
-    let runner = loop_runner();
+    let runner = shared_count_matrix_loop_runner();
     let (dispatcher, executor, root) = capability_hoster(8);
-    let runner = configure_loop_runner(runner, provider.clone(), Some(dispatcher));
+    let runner = configure_shared_count_matrix_runner(runner, provider.clone(), Some(dispatcher));
     let decision = decide(
         &runner,
         run_context(4, 8, loop_config(false, false), echo_tool()),
@@ -957,10 +992,14 @@ fn loop_multiple_serial_calls_in_order_exactly_once() {
     let _ = fs::remove_dir_all(root);
     assert_eq!(decision["kind"], json!("run.completed"));
     assert_eq!(provider.call_count(), 2);
-    assert_eq!(executor.count.load(Ordering::SeqCst), 2);
+    assert_eq!(executor.count.load(Ordering::SeqCst), 3);
     assert_eq!(
         *executor.names.lock(),
-        vec!["read_file".to_string(), "read_file".to_string()]
+        vec![
+            "read_file".to_string(),
+            "read_file".to_string(),
+            "read_file".to_string()
+        ]
     );
     let follow = &provider.requests()[1];
     let messages = follow["messages"].as_array().expect("messages");
@@ -976,6 +1015,11 @@ fn loop_multiple_serial_calls_in_order_exactly_once() {
         messages[1]["content"][2]["arguments_json"],
         canonical_arguments_json(&json!({"path": "b.txt"}))
     );
+    assert_eq!(messages[1]["content"][3]["type"], json!("tool_call"));
+    assert_eq!(
+        messages[1]["content"][3]["arguments_json"],
+        canonical_arguments_json(&json!({"path": "b.txt"}))
+    );
     assert_eq!(messages[2]["role"], json!("user"));
     assert_eq!(messages[2]["content"][0]["type"], json!("tool_result"));
     assert_eq!(messages[2]["content"][0]["tool_call_id"], json!("c1"));
@@ -984,6 +1028,10 @@ fn loop_multiple_serial_calls_in_order_exactly_once() {
     assert_eq!(messages[3]["content"][0]["type"], json!("tool_result"));
     assert_eq!(messages[3]["content"][0]["tool_call_id"], json!("c2"));
     assert_eq!(messages[3]["content"][0]["name"], json!("read_file"));
+    assert_eq!(messages[4]["role"], json!("user"));
+    assert_eq!(messages[4]["content"][0]["type"], json!("tool_result"));
+    assert_eq!(messages[4]["content"][0]["tool_call_id"], json!("c3"));
+    assert_eq!(messages[4]["content"][0]["name"], json!("read_file"));
 }
 
 #[test]
@@ -2326,31 +2374,8 @@ fn loop_tool_cycles_consume_turn_budget_and_terminate() {
 }
 
 #[test]
-fn loop_multi_call_response_pins_tool_call_count() {
-    let provider = ScriptedProvider::new();
-    provider.push_ok(tool_response(
-        "two tools",
-        json!([
-            {"id": "call-1", "name": "read_file", "arguments": {"path": "note.txt"}},
-            {"id": "call-2", "name": "read_file", "arguments": {"path": "note.txt"}}
-        ]),
-    ));
-    provider.push_ok(text_response("done"));
-    let runner = loop_runner();
-    let (dispatcher, executor, root) = capability_hoster(8);
-    let runner = configure_loop_runner(runner, provider.clone(), Some(dispatcher));
-    let decision = decide(
-        &runner,
-        run_context(4, 8, loop_config(false, false), echo_tool()),
-    );
-    let _ = fs::remove_dir_all(root);
-    assert_eq!(decision["kind"], json!("run.completed"));
-    assert_eq!(executor.count.load(Ordering::SeqCst), 2);
-    assert_eq!(provider.call_count(), 2);
-}
-
-#[test]
 fn loop_malformed_arguments_json_is_typed_before_optional_tool_effect() {
+    let program = shared_count_matrix_loop_runner();
     let provider = ScriptedProvider::new();
     provider.push_ok(tool_response(
         "",
@@ -2361,9 +2386,9 @@ fn loop_malformed_arguments_json_is_typed_before_optional_tool_effect() {
         }]),
     ));
     provider.push_ok(text_response("should not run"));
-    let runner = loop_runner();
     let (dispatcher, executor, root) = optional_tool_dispatcher();
-    let runner = configure_loop_runner(runner, provider.clone(), Some(dispatcher));
+    let runner =
+        configure_shared_count_matrix_runner(program.clone(), provider.clone(), Some(dispatcher));
     let decision = decide(
         &runner,
         run_context(4, 8, loop_config(false, false), optional_tool()),
@@ -2374,10 +2399,9 @@ fn loop_malformed_arguments_json_is_typed_before_optional_tool_effect() {
     assert_eq!(executor.count.load(Ordering::SeqCst), 0);
     assert_eq!(provider.call_count(), 1);
     assert!(runner.recorded_sleeps().is_empty());
-}
+    drop(runner);
+    drop(executor);
 
-#[test]
-fn loop_non_object_arguments_json_is_typed_before_optional_tool_effect() {
     let provider = ScriptedProvider::new();
     provider.push_ok(tool_response(
         "",
@@ -2387,9 +2411,9 @@ fn loop_non_object_arguments_json_is_typed_before_optional_tool_effect() {
             "arguments_json": "[1,2]"
         }]),
     ));
-    let runner = loop_runner();
+    provider.push_ok(text_response("should not run"));
     let (dispatcher, executor, root) = optional_tool_dispatcher();
-    let runner = configure_loop_runner(runner, provider.clone(), Some(dispatcher));
+    let runner = configure_shared_count_matrix_runner(program, provider.clone(), Some(dispatcher));
     let decision = decide(
         &runner,
         run_context(4, 8, loop_config(false, false), optional_tool()),
@@ -2399,6 +2423,7 @@ fn loop_non_object_arguments_json_is_typed_before_optional_tool_effect() {
     assert_eq!(decision["error"]["code"], json!("malformed_payload"));
     assert_eq!(executor.count.load(Ordering::SeqCst), 0);
     assert_eq!(provider.call_count(), 1);
+    assert!(runner.recorded_sleeps().is_empty());
 }
 
 #[test]
