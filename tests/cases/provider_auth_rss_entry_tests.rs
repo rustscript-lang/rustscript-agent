@@ -6,11 +6,13 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Barrier, Mutex,
+    Arc, Barrier, Mutex, OnceLock,
     atomic::{AtomicUsize, Ordering},
 };
 use std::thread;
 use std::time::Duration;
+
+static AUTH_RSS_SOURCE_TEMPLATE_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
 use rustscript_agent::auth::{
     host::AuthHost,
@@ -122,11 +124,40 @@ fn fixture_runner(
     fixture_runner_with_source(home, transport, calls, source())
 }
 
+fn compile_fixture_runner_template(source_code: &str) -> AgentRunner {
+    AgentRunner::from_source(source_code, AgentConfig::default()).expect("compile RSS runner")
+}
+
+fn fixture_runner_template(source_code: &str) -> AgentRunner {
+    if source_code == source() {
+        static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+        return TEMPLATE
+            .get_or_init(|| {
+                AUTH_RSS_SOURCE_TEMPLATE_BUILDS.fetch_add(1, Ordering::SeqCst);
+                compile_fixture_runner_template(source())
+            })
+            .clone();
+    }
+    if source_code == carrier_source() {
+        static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+        return TEMPLATE
+            .get_or_init(|| compile_fixture_runner_template(&carrier_source()))
+            .clone();
+    }
+    if source_code == foreign_source() {
+        static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+        return TEMPLATE
+            .get_or_init(|| compile_fixture_runner_template(&foreign_source()))
+            .clone();
+    }
+    compile_fixture_runner_template(source_code)
+}
+
 fn fixture_runner_with_source(
     home: &FixtureHome,
     transport: Arc<dyn BoundedHttpsTransport>,
     calls: Arc<AtomicUsize>,
-    source: &str,
+    source_code: &str,
 ) -> AgentRunner {
     let callback = Arc::new(ScriptedCallback::new());
     let browser = Arc::new(ScriptedBrowser::new());
@@ -149,8 +180,7 @@ fn fixture_runner_with_source(
         auth_host_factory: Some(factory),
         ..AgentHostBridges::default()
     };
-    AgentRunner::from_source(source, AgentConfig::default())
-        .expect("compile RSS runner")
+    fixture_runner_template(source_code)
         .with_host(bridges)
         .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)))
 }
@@ -206,6 +236,28 @@ fn runner_binds_native_owner_for_real_rss_snapshot_metadata_access_transport() {
     let rendered = format!("{result:?}");
     assert!(!rendered.contains("SYNTHETIC_ACCESS_TOKEN"));
     assert!(!rendered.contains("SYNTHETIC_REFRESH_TOKEN"));
+
+    let second_home = FixtureHome::new();
+    let second_transport = Arc::new(ScriptedHttpsTransport::new());
+    second_transport.push_json(201, json!({"id":"second-fixture","ok":true}));
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let second_runner = fixture_runner(
+        &second_home,
+        Arc::clone(&second_transport),
+        Arc::clone(&second_calls),
+    );
+    let second_result = second_runner
+        .run_with_context(Value::map(vec![]))
+        .expect("second fixture home and transport use the shared RSS template");
+    assert_ne!(home.0, second_home.0, "each case owns a private auth home");
+    assert_eq!(field(&second_result, "status"), &Value::Int(201));
+    assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(second_transport.take_sent().len(), 1);
+    assert_eq!(
+        AUTH_RSS_SOURCE_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+        1,
+        "fixed source runner template is initialized once across independent hosts"
+    );
 }
 
 #[test]

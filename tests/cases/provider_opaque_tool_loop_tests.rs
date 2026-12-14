@@ -30,6 +30,32 @@ const ID: &str = "synthetic-openai";
 const ACCESS: &str = "SYNTHETIC_TOOL_LOOP_ACCESS";
 const NOTE: &str = "actual filesystem result through authenticated followup";
 const RUN_BUDGET: Duration = Duration::from_secs(30);
+static TOOL_LOOP_MAIN_TEMPLATE_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static TOOL_LOOP_DISPATCH_TEMPLATE_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn tool_loop_main_runner_template() -> &'static AgentRunner {
+    static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        TOOL_LOOP_MAIN_TEMPLATE_BUILDS.fetch_add(1, Ordering::SeqCst);
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/main.rss");
+        AgentRunner::from_file(&entry, AgentConfig::default()).expect("compile real main")
+    })
+}
+
+fn tool_loop_dispatch_runner_template() -> &'static AgentRunner {
+    static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        TOOL_LOOP_DISPATCH_TEMPLATE_BUILDS.fetch_add(1, Ordering::SeqCst);
+        AgentRunner::from_bundled_named(
+            "rss/llm/provider_dispatch.rss",
+            "dispatch",
+            AgentConfig::default(),
+        )
+        .expect("compile real provider dispatcher")
+    })
+}
 
 fn prepare_stateless_tools(entry: &std::path::Path) {
     static PREPARED: OnceLock<()> = OnceLock::new();
@@ -210,13 +236,8 @@ fn run_tool_followup_with_content(retry: bool, stateless: bool, omit_content: bo
         }}]}),
     );
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/main.rss");
-    let runner = AgentRunner::from_file(&entry, AgentConfig::default()).expect("compile real main");
-    AgentRunner::from_bundled_named(
-        "rss/llm/provider_dispatch.rss",
-        "dispatch",
-        AgentConfig::default(),
-    )
-    .expect("compile real provider dispatcher");
+    let runner = tool_loop_main_runner_template().clone();
+    let _dispatcher = tool_loop_dispatch_runner_template();
     if stateless {
         prepare_stateless_tools(&entry);
     }
@@ -259,6 +280,16 @@ fn run_tool_followup_with_content(retry: bool, stateless: bool, omit_content: bo
         assert_eq!(
             sent[0].headers.get("authorization"),
             Some(&format!("Bearer {ACCESS}"))
+        );
+        assert_eq!(
+            TOOL_LOOP_MAIN_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+            1,
+            "stateless denial receives a fresh case runner from one fixed main template"
+        );
+        assert_eq!(
+            TOOL_LOOP_DISPATCH_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+            1,
+            "bundled dispatcher preparation is shared"
         );
         return;
     }
@@ -354,6 +385,16 @@ fn run_tool_followup_with_content(retry: bool, stateless: bool, omit_content: bo
             "public decision must be sanitized"
         );
     }
+    assert_eq!(
+        TOOL_LOOP_MAIN_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+        1,
+        "each follow-up case clones the same immutable main runner template"
+    );
+    assert_eq!(
+        TOOL_LOOP_DISPATCH_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+        1,
+        "fixed bundled dispatcher registration is prepared once"
+    );
 }
 #[test]
 fn authenticated_tool_read_reaches_real_provider_followup() {

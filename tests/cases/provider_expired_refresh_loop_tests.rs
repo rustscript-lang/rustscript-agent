@@ -11,13 +11,28 @@ use rustscript_agent::{AgentConfig, AgentHostBridges, AgentRunner, RunCancellati
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 const NOW: i64 = 1_900_000_000_000;
 const ID: &str = "synthetic-openai";
 const OLD_ACCESS: &str = "SYNTHETIC_EXPIRED_ACCESS";
 const NEW_ACCESS: &str = "SYNTHETIC_REFRESHED_ACCESS";
 const NEW_REFRESH: &str = "SYNTHETIC_ROTATED_REFRESH";
+static EXPIRED_MAIN_TEMPLATE_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+fn expired_main_runner_template() -> &'static AgentRunner {
+    static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        EXPIRED_MAIN_TEMPLATE_BUILDS.fetch_add(1, Ordering::SeqCst);
+        AgentRunner::from_file(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/main.rss"),
+            AgentConfig::default(),
+        )
+        .expect("compile main")
+    })
+}
+
 #[test]
 fn expired_default_loop_refreshes_then_uses_persisted_rotated_access() {
     let home = FixtureHome::for_profile(
@@ -40,17 +55,14 @@ fn expired_default_loop_refreshes_then_uses_persisted_rotated_access() {
         "message": {"role": "assistant", "content": "refreshed answer"}}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}}),
     );
-    let runner = AgentRunner::from_file(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/main.rss"),
-        AgentConfig::default(),
-    )
-    .expect("compile actual main")
-    .with_host(AgentHostBridges {
-        auth_host_factory: Some(home.auth_factory(transport.clone())),
-        ..AgentHostBridges::default()
-    })
-    .with_skip_sleep(true)
-    .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)));
+    let runner = expired_main_runner_template()
+        .clone()
+        .with_host(AgentHostBridges {
+            auth_host_factory: Some(home.auth_factory(transport.clone())),
+            ..AgentHostBridges::default()
+        })
+        .with_skip_sleep(true)
+        .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)));
     let decision = vm_value_to_json(
         &runner
             .run_with_context(json_to_vm_value(&json!({
@@ -105,6 +117,11 @@ fn expired_default_loop_refreshes_then_uses_persisted_rotated_access() {
             "public output must not contain credentials"
         );
     }
+    assert_eq!(
+        EXPIRED_MAIN_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+        1,
+        "expired and refresh cases share only the immutable main runner template"
+    );
 }
 
 fn fixture(label: &str) -> FixtureHome {
@@ -117,17 +134,14 @@ fn rotated_tokens() -> serde_json::Value {
     json!({"access_token": NEW_ACCESS, "refresh_token": NEW_REFRESH, "token_type": "Bearer", "expires_in": 3600})
 }
 fn actual_loop(home: &FixtureHome, transport: Arc<ScriptedHttpsTransport>) -> serde_json::Value {
-    let runner = AgentRunner::from_file(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/main.rss"),
-        AgentConfig::default(),
-    )
-    .expect("compile main")
-    .with_host(AgentHostBridges {
-        auth_host_factory: Some(home.auth_factory(transport)),
-        ..AgentHostBridges::default()
-    })
-    .with_skip_sleep(true)
-    .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)));
+    let runner = expired_main_runner_template()
+        .clone()
+        .with_host(AgentHostBridges {
+            auth_host_factory: Some(home.auth_factory(transport)),
+            ..AgentHostBridges::default()
+        })
+        .with_skip_sleep(true)
+        .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)));
     let decision = vm_value_to_json(&runner.run_with_context(json_to_vm_value(&json!({
         "credential_id": ID, "provider": "openai", "model": "request-model", "input": {"message": "test refresh boundary"},
         "config": {"max_retries": 2}, "limits": {"max_turns": 8, "max_tool_calls": 8}

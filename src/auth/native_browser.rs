@@ -387,28 +387,23 @@ mod tests {
             );
             self.compile_program(name, &program)
         }
-
-        fn cached_helper(&self, name: &str) -> PathBuf {
-            let executable = self.path(name);
-            fs::write(&executable, long_helper_image()).expect("copy cached helper image");
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-                .expect("mark case-local helper executable");
-            executable
-        }
     }
 
     const LONG_HELPER_BODY: &str =
         r#"fn main() { std::thread::sleep(std::time::Duration::from_secs(10)); }"#;
 
-    fn long_helper_image() -> &'static [u8] {
-        static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
-        IMAGE
-            .get_or_init(|| {
-                let scratch = Scratch::new();
-                let executable = scratch.compile_program("long-helper-image", LONG_HELPER_BODY);
-                fs::read(executable).expect("read compiled helper image")
-            })
-            .as_slice()
+    fn long_helper_path() -> &'static PathBuf {
+        static HELPER: OnceLock<PathBuf> = OnceLock::new();
+        HELPER.get_or_init(|| {
+            let scratch = Scratch::new();
+            let executable = scratch.compile_program("long-helper", LONG_HELPER_BODY);
+            let executable = fs::canonicalize(executable).expect("resolve compiled helper path");
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o555))
+                .expect("make shared helper read-only");
+            // Keep the shared executable available for any child still running.
+            std::mem::forget(scratch);
+            executable
+        })
     }
 
     impl Drop for Scratch {
@@ -579,8 +574,8 @@ mod tests {
 
     #[test]
     fn unwind_drop_kills_and_reaps_the_owned_launcher() {
-        let scratch = Scratch::new();
-        let executable = scratch.cached_helper("unwind-helper");
+        let _scratch = Scratch::new();
+        let executable = long_helper_path();
         let mut command = Command::new(executable);
         command
             .arg("https://auth.example.test/authorize")
@@ -614,8 +609,8 @@ mod tests {
 
     #[test]
     fn repeated_cleanup_reaps_only_the_unreaped_owned_child() {
-        let scratch = Scratch::new();
-        let executable = scratch.cached_helper("long-helper");
+        let _scratch = Scratch::new();
+        let executable = long_helper_path();
         let mut command = Command::new(executable);
         command
             .arg("https://auth.example.test/authorize")

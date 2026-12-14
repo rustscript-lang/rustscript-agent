@@ -60,6 +60,8 @@ fn fixture_db_path() -> PathBuf {
 const FIXTURE_RUN_BUDGET: Duration = Duration::from_secs(60);
 const OWNER_DEADLINE_RUN_BUDGET: Duration = Duration::from_secs(40);
 const CRITICAL_RUN_BUDGET: Duration = Duration::from_secs(30);
+static DURABLE_DISPATCH_TEMPLATE_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 fn service_config() -> AgentGatewayConfig {
     AgentGatewayConfig {
@@ -118,15 +120,28 @@ fn open_sqlite_service_with_config(
     .expect("bundled production agent should compile against SQLite fixture")
 }
 
+fn durable_dispatch_runner_template() -> &'static AgentRunner {
+    static TEMPLATE: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        DURABLE_DISPATCH_TEMPLATE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        AgentRunner::from_bundled_named(
+            "rss/llm/provider_dispatch.rss",
+            "dispatch",
+            AgentConfig::default(),
+        )
+        .expect("prepare the bundled default provider dispatcher")
+    })
+}
+
 // Prepare the exact program and workspace/tool code this service will use.
 // No transport calls or run authority are created before real admission.
 fn prepare_durable_worker(service: &rustscript_agent::AgentService) {
-    AgentRunner::from_bundled_named(
-        "rss/llm/provider_dispatch.rss",
-        "dispatch",
-        AgentConfig::default(),
-    )
-    .expect("prepare the bundled default provider dispatcher");
+    let _dispatcher = durable_dispatch_runner_template();
+    assert_eq!(
+        DURABLE_DISPATCH_TEMPLATE_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "fixed dispatcher template is reused while each service materializes its own worker"
+    );
     service
         .materialize_cached_runner()
         .expect("prepare the durable worker before admission");

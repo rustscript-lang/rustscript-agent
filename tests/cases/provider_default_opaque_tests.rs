@@ -9,6 +9,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicUsize;
 use std::thread;
 use std::time::Duration;
 
@@ -25,6 +27,8 @@ use rustscript_agent::{
 };
 use rustscript_vm::Value;
 use serde_json::{Value as JsonValue, json};
+
+static OUTER_RUNNER_TEMPLATE_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
 /// Outer RSS entry: forward the public request through the production bridge.
 /// The default provider (not an injected one) handles dispatch.
@@ -99,6 +103,19 @@ fn fixture_factory(
     })
 }
 
+fn outer_runner_template() -> &'static AgentRunner {
+    static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        OUTER_RUNNER_TEMPLATE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        AgentRunner::from_source(OUTER_SOURCE, AgentConfig::default())
+            .expect("compile outer provider bridge source")
+    })
+}
+
+fn outer_runner_with_bridges(bridges: AgentHostBridges) -> AgentRunner {
+    outer_runner_template().clone().with_host(bridges)
+}
+
 /// Outer runner with a native auth host factory and no injected provider.
 fn outer_runner(home: &FixtureHome, transport: Arc<dyn BoundedHttpsTransport>) -> AgentRunner {
     // Arm the invocation clock only once the dispatcher is prepared.
@@ -113,9 +130,7 @@ fn prepare_outer_runner(
         auth_host_factory: Some(fixture_factory(home, transport)),
         ..AgentHostBridges::default()
     };
-    AgentRunner::from_source(OUTER_SOURCE, AgentConfig::default())
-        .expect("compile outer provider bridge source")
-        .with_host(bridges)
+    outer_runner_with_bridges(bridges)
 }
 
 fn vm_value_to_json(value: &Value) -> JsonValue {
@@ -285,6 +300,11 @@ fn default_provider_dispatches_opaque_openai_through_injected_native_auth() {
             "public canonical result leaked {secret}"
         );
     }
+    assert_eq!(
+        OUTER_RUNNER_TEMPLATE_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "all default-provider cases share only the immutable outer RSS source"
+    );
 }
 
 #[test]
@@ -303,10 +323,7 @@ fn default_provider_redacts_child_auth_setup_failure() {
         })),
         ..AgentHostBridges::default()
     };
-    let runner = AgentRunner::from_source(OUTER_SOURCE, AgentConfig::default())
-        .expect("compile outer source")
-        .with_host(bridges)
-        .with_cancellation(finite());
+    let runner = outer_runner_with_bridges(bridges).with_cancellation(finite());
     let result = provider_envelope(
         &runner
             .run_with_context(context(public_request()))
