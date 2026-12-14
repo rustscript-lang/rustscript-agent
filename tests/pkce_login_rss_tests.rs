@@ -539,9 +539,12 @@ impl BrowserOpener for FailingBrowser {
     }
 }
 
-fn production_runner() -> AuthEntryRunner {
-    AuthEntryRunner::from_bundle(AUTH_ENTRY_PATH, AUTH_SOURCES)
-        .expect("compile the exact production command bundle")
+fn production_runner() -> &'static AuthEntryRunner {
+    static RUNNER: std::sync::OnceLock<AuthEntryRunner> = std::sync::OnceLock::new();
+    RUNNER.get_or_init(|| {
+        AuthEntryRunner::from_bundle(AUTH_ENTRY_PATH, AUTH_SOURCES)
+            .expect("compile the exact production command bundle")
+    })
 }
 
 const VALID_TOKEN_RESPONSE: &str = r#"{"access_token":"SYNTHETIC_ACCESS_SECRET","refresh_token":"SYNTHETIC_REFRESH_SECRET","token_type":"Bearer","expires_in":3600}"#;
@@ -584,7 +587,7 @@ fn run_entry_persisting(token_response: &str) -> serde_yaml::Value {
     });
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(30));
     let outcome = run_production_entry(
-        &runner,
+        runner,
         &home,
         &cancellation,
         transport.clone(),
@@ -679,7 +682,7 @@ fn production_entry_falls_back_to_native_manual_fd_after_browser_failure() {
     });
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(30));
     let outcome = run_production_entry(
-        &runner,
+        runner,
         &home,
         &cancellation,
         transport.clone(),
@@ -728,7 +731,7 @@ fn production_entry_rejects_wrong_state_before_exchange_or_save() {
     let (sender, _receiver) = authorization_instruction_channel();
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(30));
     let outcome = run_production_entry(
-        &runner,
+        runner,
         &home,
         &cancellation,
         transport.clone(),
@@ -826,7 +829,7 @@ fn production_entry_preserves_newer_store_generation_during_token_exchange() {
     let (sender, _receiver) = authorization_instruction_channel();
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(30));
     let outcome = run_production_entry(
-        &runner,
+        runner,
         &home,
         &cancellation,
         transport.clone(),
@@ -900,7 +903,7 @@ fn production_entry_child_cancellation_closes_pending_manual_callback_resources(
         instruction.redirect_uri
     });
     let outcome = run_production_entry(
-        &runner,
+        runner,
         &home,
         &cancellation,
         transport.clone(),
@@ -951,7 +954,7 @@ fn production_entry_callback_timeout_closes_pending_manual_callback_resources() 
         instruction.redirect_uri
     });
     let outcome = run_production_entry(
-        &runner,
+        runner,
         &home,
         &cancellation,
         transport.clone(),
@@ -990,7 +993,7 @@ fn production_entry_malformed_token_metadata_never_saves_credentials() {
     let (sender, _receiver) = authorization_instruction_channel();
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(30));
     let outcome = run_production_entry(
-        &runner,
+        runner,
         &home,
         &cancellation,
         transport.clone(),

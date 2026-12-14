@@ -285,15 +285,18 @@ impl CancellationFlag for FlagCancel {
     }
 }
 
-fn rss_path(name: &str) -> PathBuf {
-    let name = match name {
+fn canonical_rss_name(name: &str) -> &str {
+    match name {
         "terminal.rss" => "terminal_entry.rss",
         "process.rss" => "process_entry.rss",
         other => other,
-    };
+    }
+}
+
+fn rss_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("rss/tools")
-        .join(name)
+        .join(canonical_rss_name(name))
 }
 
 fn compile_rss(name: &str) -> AgentRunner {
@@ -301,6 +304,39 @@ fn compile_rss(name: &str) -> AgentRunner {
 }
 
 fn compile_rss_with_fuel(name: &str, fuel: Option<u64>) -> AgentRunner {
+    static TERMINAL_DEFAULT: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    static PROCESS_DEFAULT: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    static TERMINAL_UNLIMITED: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    static PROCESS_UNLIMITED: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+
+    let name = canonical_rss_name(name);
+    let default_fuel = AgentConfig::default().fuel;
+    if fuel == default_fuel {
+        return match name {
+            "terminal_entry.rss" => TERMINAL_DEFAULT
+                .get_or_init(|| compile_rss_uncached(name, fuel))
+                .clone(),
+            "process_entry.rss" => PROCESS_DEFAULT
+                .get_or_init(|| compile_rss_uncached(name, fuel))
+                .clone(),
+            _ => compile_rss_uncached(name, fuel),
+        };
+    }
+    if fuel.is_none() {
+        return match name {
+            "terminal_entry.rss" => TERMINAL_UNLIMITED
+                .get_or_init(|| compile_rss_uncached(name, fuel))
+                .clone(),
+            "process_entry.rss" => PROCESS_UNLIMITED
+                .get_or_init(|| compile_rss_uncached(name, fuel))
+                .clone(),
+            _ => compile_rss_uncached(name, fuel),
+        };
+    }
+    compile_rss_uncached(name, fuel)
+}
+
+fn compile_rss_uncached(name: &str, fuel: Option<u64>) -> AgentRunner {
     AgentRunner::from_file(
         rss_path(name),
         AgentConfig {

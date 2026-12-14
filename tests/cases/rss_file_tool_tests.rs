@@ -225,6 +225,19 @@ fn rss_path(name: &str) -> PathBuf {
 }
 
 fn compile_rss(name: &str) -> AgentRunner {
+    static READ_FILE: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    static SEARCH_FILES: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+
+    match name {
+        "read_file_entry.rss" => READ_FILE.get_or_init(|| compile_rss_uncached(name)).clone(),
+        "search_files_entry.rss" => SEARCH_FILES
+            .get_or_init(|| compile_rss_uncached(name))
+            .clone(),
+        _ => compile_rss_uncached(name),
+    }
+}
+
+fn compile_rss_uncached(name: &str) -> AgentRunner {
     AgentRunner::from_file(rss_path(name), AgentConfig::default()).unwrap_or_else(|error| {
         panic!("compile {name}: {error}");
     })

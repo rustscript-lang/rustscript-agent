@@ -15,29 +15,35 @@ fn assert_rejected(source: &str) -> String {
 }
 
 fn assert_resource_api_available() {
-    AgentRunner::from_source(
-        r#"use http;
+    static RUNNER: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    let _runner = RUNNER.get_or_init(|| {
+        AgentRunner::from_source(
+            r#"use http;
         pub fn run(input: map) -> int {
             let request = http::request::new("GET", "https://example.com/");
             let response = http::client::request(request);
             http::response::status(&response);
         }"#,
-        AgentConfig::default(),
-    )
-    .expect("core resource API and restricted registry must be available");
+            AgentConfig::default(),
+        )
+        .expect("core resource API and restricted registry must be available")
+    });
 }
 
 fn assert_sse_api_available() {
-    AgentRunner::from_source(
-        r#"use http;
+    static RUNNER: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    let _runner = RUNNER.get_or_init(|| {
+        AgentRunner::from_source(
+            r#"use http;
         pub fn run(input: map) -> string {
             let request = http::request::new("GET", "https://example.com/");
             let summary = http::client::sse(request, |event, data, id, retry_ms| true);
             http::sse_summary::outcome(&summary);
         }"#,
-        AgentConfig::default(),
-    )
-    .expect("core SSE callback and summary API must be available");
+            AgentConfig::default(),
+        )
+        .expect("core SSE callback and summary API must be available")
+    });
 }
 
 #[test]
