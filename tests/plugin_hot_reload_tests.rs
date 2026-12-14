@@ -1530,7 +1530,7 @@ mod solo_signed_tool_revocation {
     async fn solo_signed_tool_read_revoke_blocks_pinned_begin_and_survives_reopen() {
         let cycle = Cycle::open(&format!("solo-revoke-{}", uuid::Uuid::new_v4().simple()));
         let http = Http::bind(cycle.state.clone()).await;
-        install_pair(&http, &cycle.token, &cycle.source).await;
+        install_pair(&http, &cycle.token).await;
         let (graph_a, generation) = activate(
             &http,
             &cycle.token,

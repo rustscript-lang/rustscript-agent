@@ -39,6 +39,96 @@ async fn projected_run(http: &Http, token: &str, session_id: &str, run_id: &str)
         .collect()
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct PluginInstallProbeSnapshot {
+    installed: Vec<(String, String, String, String)>,
+    locks: serde_json::Value,
+    activation: rustscript_agent::plugins::ActivationPointer,
+    deployment_space: Option<String>,
+    history: Vec<rustscript_agent::plugins::ActivationHistoryEntry>,
+}
+
+fn plugin_install_probe_snapshot(cycle: &Cycle) -> PluginInstallProbeSnapshot {
+    let persistence = cycle.state.persistence().expect("cycle persistence");
+    let control = rustscript_agent::plugins::PluginControlStore::new(&persistence);
+    let store = plugin_effect_api_cycle::bound_store(&cycle.db, &cycle.auth);
+    let mut packages = store.load_installed().expect("installed package snapshot");
+    packages.sort_by(|left, right| left.artifact_id.cmp(&right.artifact_id));
+    let installed = packages
+        .into_iter()
+        .map(|package| {
+            (
+                package.artifact_id,
+                package.manifest.id,
+                package.manifest.version,
+                format!("{:?}", package.trust),
+            )
+        })
+        .collect();
+    let mut locks = control.list_locks().expect("plugin lock snapshot");
+    locks.sort();
+    PluginInstallProbeSnapshot {
+        installed,
+        locks: serde_json::to_value(locks).expect("serialize immutable graph locks"),
+        activation: control.activation().expect("activation snapshot"),
+        deployment_space: control
+            .deployment_space()
+            .expect("deployment-space snapshot"),
+        history: control
+            .activation_history_for_space("owner-space")
+            .expect("activation-history snapshot"),
+    }
+}
+
+async fn assert_install_preflight_probes_preserve_state(cycle: &Cycle, http: &Http) {
+    let before = plugin_install_probe_snapshot(cycle);
+
+    let (status, body) = http
+        .request(
+            "POST",
+            "/v1/plugins/install",
+            json!({
+                "admin": true,
+                "package": "package-a",
+                "deployment_space": "owner-space",
+                "path": cycle.source.display().to_string()
+            }),
+            Some(&cycle.token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 422, "{}", explain(status, &body));
+    assert_eq!(body["error"]["code"], "plugin_request_invalid");
+    assert!(
+        !body
+            .to_string()
+            .contains(&cycle.source.display().to_string()),
+        "invalid install response must not disclose the rejected path"
+    );
+    assert_eq!(
+        plugin_install_probe_snapshot(cycle),
+        before,
+        "invalid path override must not mutate install state"
+    );
+
+    let (status, body) = http
+        .request(
+            "POST",
+            "/v1/plugins/install",
+            json!({"package": "package-a", "deployment_space": "owner-space"}),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, 401, "{}", explain(status, &body));
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(
+        plugin_install_probe_snapshot(cycle),
+        before,
+        "unauthorized install must not mutate install state"
+    );
+}
+
 #[test]
 fn signed_stateless_write_pair_prepares_captured_catalog_without_http() {
     let root = std::path::PathBuf::from(std::env::var("RUSTSCRIPT_AGENT_TEST_TMP").unwrap())
@@ -53,7 +143,7 @@ async fn hot_cut_checkpoint_restore_and_rollback_keep_pinned_receipts() {
     let cycle = Cycle::open(&format!("t16-hot-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (graph_a, generation_a) = activate(
         &http,
         &cycle.token,
@@ -870,7 +960,8 @@ fn current_head(cycle: &Cycle, session_id: &str, run_id: &str, call_id: &str) ->
 async fn cross_workspace_and_duplicate_run_do_not_commit() {
     let cycle = Cycle::open(&format!("t16-neg-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    assert_install_preflight_probes_preserve_state(&cycle, &http).await;
+    install_pair(&http, &cycle.token).await;
     let (graph_a, _) = activate(
         &http,
         &cycle.token,
@@ -1568,7 +1659,7 @@ async fn cancel_and_deadline_reject_late_approval_without_execution() {
         Some("user"),
     );
     let http = Http::bind(cycle.state.clone()).await;
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (graph, _) = activate(
         &http,
         &cycle.token,
@@ -1624,7 +1715,7 @@ async fn cancel_and_deadline_reject_late_approval_without_execution() {
         Some("user"),
     );
     let http = Http::bind(deadline.state.clone()).await;
-    install_pair(&http, &deadline.token, &deadline.source).await;
+    install_pair(&http, &deadline.token).await;
     let (graph, _) = activate(
         &http,
         &deadline.token,
@@ -1753,7 +1844,7 @@ async fn embedding_revoke_conflicts_on_the_next_http_admission() {
 async fn checkpoint_branch_pins_origin_graph_not_the_later_active_graph() {
     let cycle = Cycle::open(&format!("t16-branch-pin-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (graph_a, generation_a) = activate(
         &http,
         &cycle.token,
@@ -2075,7 +2166,7 @@ async fn fault_cut_does_not_publish_and_active_writer_blocks_checkpoint() {
     use rustscript_agent::effects::ManagedEffectFault;
     let cycle = Cycle::open(&format!("t16-fault-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -8637,7 +8728,7 @@ async fn required_publication_commits_before_typed_run_completed() {
     let cycle = Cycle::open_required(&format!("t16-required-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -8851,7 +8942,7 @@ async fn forged_run_request_fields_cannot_select_publication_or_native_permit() 
     ));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -9037,7 +9128,7 @@ pub fn run(context: map) -> map {
     );
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -9134,7 +9225,7 @@ pub fn run(context: map) -> map {
     );
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -9225,7 +9316,7 @@ async fn staged_policy_completes_with_staged_branch_and_pointer_unchanged() {
     let cycle = Cycle::open(&format!("t16-staged-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -9312,7 +9403,7 @@ async fn publication_absence_keeps_owner_until_bookkeeping_terminal() {
     let cycle = Cycle::open_required(&format!("t16-absence-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -9455,7 +9546,7 @@ async fn required_completion_zero_row_rolls_back_entire_transaction() {
     let cycle = Cycle::open_required(&format!("t16-zero-row-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -9571,7 +9662,7 @@ async fn required_completion_pause_is_visible_and_outside_commit_gate() {
     let cycle = Cycle::open_required(&format!("t16-pause-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -9704,7 +9795,7 @@ async fn second_branch_publication_while_first_completion_paused_conflicts() {
         Cycle::open_required_with_publish(&format!("t16-cas-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -10757,7 +10848,7 @@ async fn workspace_authority_revoke_between_quiescence_and_mint_refuses_publicat
     ));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -11091,7 +11182,7 @@ async fn explicit_registration_branch_is_authorized_and_unknown_branch_stays_ref
     ));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -11203,7 +11294,7 @@ async fn lost_finalize_ack_settles_exact_receipt_without_resend() {
     let cycle = Cycle::open_required(&format!("t16-ack-loss-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -11305,7 +11396,7 @@ async fn deferred_settlement_reply_times_out_with_owner_retained_and_worker_free
     ));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -11411,7 +11502,7 @@ async fn required_completion_refuses_branch_with_real_indeterminate_intent() {
     let cycle = Cycle::open_required(&format!("t16-pending-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -11681,7 +11772,7 @@ async fn required_completion_with_live_sibling_run_conflicts_without_pointer() {
     let http = Http::bind(cycle.state.clone()).await;
     let hidden = [cycle.workspace.as_path(), cycle.source.as_path()];
     std::fs::write(cycle.workspace.join("note.txt"), b"live-reader-note").unwrap();
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -13326,7 +13417,7 @@ async fn required_publication_replays_exactly_after_supported_shutdown() {
     let http = Http::bind(cycle.state.clone()).await;
     let workspace = cycle.workspace.clone();
     let source = cycle.source.clone();
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,
@@ -13654,7 +13745,7 @@ async fn admit_required_run_to_pause(
 ) -> (PausedRequiredRun, PauseControl) {
     let cycle = Cycle::open_required(&format!("t16-{label}-{}", uuid::Uuid::new_v4().simple()));
     let http = Http::bind(cycle.state.clone()).await;
-    install_pair(&http, &cycle.token, &cycle.source).await;
+    install_pair(&http, &cycle.token).await;
     let (_graph, _generation) = activate(
         &http,
         &cycle.token,

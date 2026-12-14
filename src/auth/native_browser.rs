@@ -328,6 +328,7 @@ mod tests {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::Arc;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -358,14 +359,9 @@ mod tests {
             self.0.join(name)
         }
 
-        fn helper(&self, name: &str, body: &str) -> PathBuf {
+        fn compile_program(&self, name: &str, program: &str) -> PathBuf {
             let source = self.path(&format!("{name}.rs"));
             let executable = self.path(name);
-            let program = format!(
-                "const REPORT: &str = {:?};\n{}",
-                self.path("report").to_string_lossy(),
-                body
-            );
             fs::write(&source, program).expect("write helper source");
             let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
             let output = Command::new(rustc)
@@ -382,6 +378,37 @@ mod tests {
             );
             executable
         }
+
+        fn helper(&self, name: &str, body: &str) -> PathBuf {
+            let program = format!(
+                "const REPORT: &str = {:?};\n{}",
+                self.path("report").to_string_lossy(),
+                body
+            );
+            self.compile_program(name, &program)
+        }
+
+        fn cached_helper(&self, name: &str) -> PathBuf {
+            let executable = self.path(name);
+            fs::write(&executable, long_helper_image()).expect("copy cached helper image");
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+                .expect("mark case-local helper executable");
+            executable
+        }
+    }
+
+    const LONG_HELPER_BODY: &str =
+        r#"fn main() { std::thread::sleep(std::time::Duration::from_secs(10)); }"#;
+
+    fn long_helper_image() -> &'static [u8] {
+        static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
+        IMAGE
+            .get_or_init(|| {
+                let scratch = Scratch::new();
+                let executable = scratch.compile_program("long-helper-image", LONG_HELPER_BODY);
+                fs::read(executable).expect("read compiled helper image")
+            })
+            .as_slice()
     }
 
     impl Drop for Scratch {
@@ -553,10 +580,7 @@ mod tests {
     #[test]
     fn unwind_drop_kills_and_reaps_the_owned_launcher() {
         let scratch = Scratch::new();
-        let executable = scratch.helper(
-            "unwind-helper",
-            r#"fn main() { std::thread::sleep(std::time::Duration::from_secs(10)); }"#,
-        );
+        let executable = scratch.cached_helper("unwind-helper");
         let mut command = Command::new(executable);
         command
             .arg("https://auth.example.test/authorize")
@@ -591,10 +615,7 @@ mod tests {
     #[test]
     fn repeated_cleanup_reaps_only_the_unreaped_owned_child() {
         let scratch = Scratch::new();
-        let executable = scratch.helper(
-            "long-helper",
-            r#"fn main() { std::thread::sleep(std::time::Duration::from_secs(10)); }"#,
-        );
+        let executable = scratch.cached_helper("long-helper");
         let mut command = Command::new(executable);
         command
             .arg("https://auth.example.test/authorize")

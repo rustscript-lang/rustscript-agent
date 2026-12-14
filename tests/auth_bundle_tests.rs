@@ -15,7 +15,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -214,6 +214,14 @@ fn cleanup_home(home: &Path) {
     let _ = fs::remove_dir_all(home);
 }
 
+fn shared_bundle_runner() -> &'static AuthEntryRunner {
+    static BUNDLE: OnceLock<AuthEntryRunner> = OnceLock::new();
+    BUNDLE.get_or_init(|| {
+        AuthEntryRunner::from_bundle(ENTRY_PATH, SOURCES)
+            .expect("closed virtual module bundle compiles without checkout files")
+    })
+}
+
 fn make_bundle(path: &str, source: &str) -> AuthEntryRunner {
     AuthEntryRunner::from_bundle(path, &[(path, source)]).expect("compile in-memory bundle")
 }
@@ -227,8 +235,7 @@ fn bundle_error(result: Result<AuthEntryRunner, AuthEntryError>, reason: &str) -
 
 #[test]
 fn in_memory_bundle_resolves_nested_imports_and_executes_typed_auth_business_calls() {
-    let runner = AuthEntryRunner::from_bundle(ENTRY_PATH, SOURCES)
-        .expect("closed virtual module bundle compiles without checkout files");
+    let runner = shared_bundle_runner();
     let home = FixtureHome::new("metadata", false);
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let value = runner
@@ -342,7 +349,7 @@ pub fn load(home: resource<auth.host_home>) -> ConfigSnapshotEnvelope {
 
 #[test]
 fn enrollment_factory_runs_bundle_against_generation_zero_without_provider_selection() {
-    let runner = AuthEntryRunner::from_bundle(ENTRY_PATH, SOURCES).expect("compile command bundle");
+    let runner = shared_bundle_runner();
     let home = FixtureHome::new("enrollment", true);
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let value = runner
@@ -643,8 +650,7 @@ fn bundle_bounds_file_count_total_bytes_and_canonical_paths_before_compile() {
 
 #[test]
 fn source_bytes_are_taken_from_the_closed_bundle_not_checkout_neighbors() {
-    let runner = AuthEntryRunner::from_bundle(ENTRY_PATH, SOURCES)
-        .expect("same relative path as checked-in RSS is still an in-memory override");
+    let runner = shared_bundle_runner();
     let home = FixtureHome::new("virtual-path", false);
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let value = runner
@@ -667,7 +673,7 @@ fn source_bytes_are_taken_from_the_closed_bundle_not_checkout_neighbors() {
 
 #[test]
 fn factory_validation_redacts_failures_and_disarms_cancellation() {
-    let runner = AuthEntryRunner::from_bundle(ENTRY_PATH, SOURCES).expect("compile bundle");
+    let runner = shared_bundle_runner();
     let invalid = RunCancellation::with_timeout(Duration::from_secs(10));
     let called = Arc::new(Mutex::new(false));
     let error = runner

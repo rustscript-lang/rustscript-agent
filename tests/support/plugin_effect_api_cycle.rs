@@ -705,29 +705,7 @@ pub fn assert_closed(body: &Value, token: &str, hidden: &[&Path]) {
     }
 }
 
-pub async fn install_pair(http: &Http, token: &str, source: &Path) {
-    let (status, body) = http
-        .request(
-            "POST",
-            "/v1/plugins/install",
-            json!({"admin": true, "package": "package-a", "deployment_space": "owner-space", "path": source.display().to_string()}),
-            Some(token),
-            None,
-        )
-        .await;
-    assert_eq!(status, 422, "{}", explain(status, &body));
-    assert_eq!(body["error"]["code"], "plugin_request_invalid");
-    let (status, body) = http
-        .request(
-            "POST",
-            "/v1/plugins/install",
-            json!({"package": "package-a", "deployment_space": "owner-space"}),
-            None,
-            None,
-        )
-        .await;
-    assert_eq!(status, 401, "{}", explain(status, &body));
-    assert_eq!(body["error"]["code"], "unauthorized");
+pub async fn install_pair(http: &Http, token: &str) {
     for package in ["package-a", "package-b"] {
         install_package(http, token, package).await;
     }
