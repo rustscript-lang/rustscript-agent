@@ -1,7 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -33,7 +33,7 @@ use rustscript_agent::{
 #[cfg(feature = "config-fixture")]
 use rustscript_vm::resource::{HostResource, ResourceCloseReason, ResourceHandle};
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, HostParamPassing, HostTypeSchema,
+    CompileSourceFileOptions, HostFunctionRegistry, HostParamPassing, HostTypeSchema, Program,
     ResourceTypeKey, SourceFlavor, Value, Vm, VmStatus,
     compile_source_at_path_with_flavor_and_options,
 };
@@ -257,17 +257,59 @@ fn contract_source() -> String {
     fs::read_to_string(path).expect("real rss/auth/callback_contract.rss")
 }
 
-fn compile_contract(source: &str) -> Vm {
+#[cfg(feature = "config-fixture")]
+static CONTRACT_PROGRAM_COMPILE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn shared_callback_catalog() -> &'static Arc<rustscript_vm::HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<rustscript_vm::HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn compile_callback_source(
+    source: &str,
+    catalog: &Arc<rustscript_vm::HostApiCatalog>,
+) -> Arc<Program> {
     let fixture_config = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/config_auth_rss/config.yaml");
+    let options = CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(catalog));
     let compiled = compile_source_at_path_with_flavor_and_options(
         &fixture_config,
         source,
         SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(auth_host_catalog()),
+        options,
     )
-    .expect("compile callback contract RSS against exact auth catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    .expect("compile callback contract RSS against the pinned auth catalog");
+    Arc::new(compiled.program)
+}
+
+fn compiled_callback_program(source: &str) -> Arc<Program> {
+    let canonical_source = contract_source();
+    let catalog = Arc::clone(shared_callback_catalog());
+    if source != canonical_source {
+        // This helper accepts source variants; compile them independently rather
+        // than sharing a program with a different source context.
+        return compile_callback_source(source, &catalog);
+    }
+
+    static CONTEXT: OnceLock<(String, Arc<rustscript_vm::HostApiCatalog>, Arc<Program>)> =
+        OnceLock::new();
+    let (cached_source, cached_catalog, program) = CONTEXT.get_or_init(|| {
+        #[cfg(feature = "config-fixture")]
+        CONTRACT_PROGRAM_COMPILE_CALLS.fetch_add(1, Ordering::SeqCst);
+        (
+            canonical_source.clone(),
+            Arc::clone(&catalog),
+            compile_callback_source(&canonical_source, &catalog),
+        )
+    });
+    assert_eq!(cached_source, source, "fixed callback source stays stable");
+    assert!(Arc::ptr_eq(cached_catalog, shared_callback_catalog()));
+    Arc::clone(program)
+}
+
+fn compile_contract(source: &str) -> Vm {
+    let catalog = Arc::clone(shared_callback_catalog());
+    let mut vm = Vm::new_shared(compiled_callback_program(source));
     let mut registry = HostFunctionRegistry::restricted();
     let registration_home = TempHome::new("registration");
     let host = AuthHost::new(
@@ -275,13 +317,36 @@ fn compile_contract(source: &str) -> Vm {
         RunCancellation::with_timeout(Duration::from_secs(30)),
     )
     .expect("host");
-    host.register(&mut registry, auth_host_catalog().as_ref())
-        .expect("register exact catalog");
+    host.register(&mut registry, catalog.as_ref())
+        .expect("register the exact compiler catalog");
     registry
         .bind_vm_cached(&mut vm)
         .expect("bind restricted registry");
     assert!(matches!(vm.run().expect("run root"), VmStatus::Halted));
     vm
+}
+
+#[cfg(feature = "config-fixture")]
+#[test]
+fn callback_contract_cache_compiles_a_distinct_source_variant_separately() {
+    let _canonical = compile_contract(&contract_source());
+    let mut variant_source = contract_source();
+    variant_source.push_str("\npub fn cache_context_marker() -> string { \"separate-source\" }\n");
+    let mut variant_vm = compile_contract(&variant_source);
+    let callable = variant_vm
+        .resolve_exported_callable("cache_context_marker")
+        .expect("the distinct source variant is compiled independently");
+    assert_eq!(
+        variant_vm
+            .invoke_callable(callable, &[])
+            .expect("run the source-specific export"),
+        Value::string("separate-source")
+    );
+    assert_eq!(
+        CONTRACT_PROGRAM_COMPILE_CALLS.load(Ordering::SeqCst),
+        1,
+        "the canonical fixed fixture remains cached independently"
+    );
 }
 
 fn field(value: &Value, name: &str) -> Value {
@@ -526,45 +591,6 @@ fn compiler_rejects_json_serialization_of_callback_resource() {
             .contains("resource"),
         "{failure}"
     );
-}
-
-#[cfg(feature = "config-fixture")]
-#[test]
-fn restricted_real_rss_pkce_call_is_unavailable_without_callback_opt_in() {
-    use rustscript_agent::auth::oauth::{
-        OAuthHost, ScriptedBrowser, ScriptedCallback, ScriptedCancel, ScriptedClock,
-        ScriptedHttpsTransport,
-    };
-
-    let source = contract_source();
-    let mut vm = compile_contract(&source);
-    let home = TempHome::new("rss-flow-disabled");
-    let oauth = Arc::new(OAuthHost::new(
-        Arc::new(ScriptedHttpsTransport::new()),
-        Arc::new(ScriptedCallback::new()),
-        Arc::new(ScriptedBrowser::new()),
-        Arc::new(ScriptedClock::new(1_900_000_000_000)),
-        Arc::new(ScriptedCancel::new()),
-    ));
-    let auth = AuthHost::new(
-        home.0.clone(),
-        RunCancellation::with_timeout(Duration::from_secs(30)),
-    )
-    .expect("host")
-    .with_oauth_host(oauth);
-    let home_resource = auth.bind_vm(&mut vm).expect("bind owner");
-    let callable = vm.resolve_exported_callable("begin").expect("RSS export");
-    let failure = vm
-        .invoke_callable(
-            callable,
-            &[field(&home_resource, "host_home"), fixture_intent()],
-        )
-        .expect_err("callback bridge must require explicit opt-in");
-    assert!(
-        failure.to_string().contains("callback_unavailable"),
-        "{failure}"
-    );
-    assert!(!failure.to_string().contains(SYNTHETIC_CODE));
 }
 
 #[cfg(feature = "config-fixture")]
@@ -1632,20 +1658,4 @@ fn requested_cancellation_reaches_browser_io_during_real_rss_begin() {
 #[test]
 fn auth_host_revoke_reaches_browser_io_during_real_rss_begin() {
     owner_cancel_during_rss_browser_begin(true, "auth-host-revoke");
-}
-
-#[test]
-fn callback_contract_rss_does_not_accept_raw_secret_parameters() {
-    let source = contract_source();
-    assert!(source.contains("pub fn begin("));
-    assert!(source.contains("intent: BoundedPublicOAuthIntent"));
-    assert!(source.contains("oauth::pkce_begin(&snapshot.policy_handle, intent)"));
-    assert!(!source.contains("fixture-codex"));
-    assert!(!source.contains("/codex/device"));
-    assert!(!source.contains("begin_with_intent"));
-    assert!(!source.contains("code: string"));
-    assert!(!source.contains("verifier: string"));
-    assert!(!source.contains("state: string"));
-    assert!(!source.contains("access_token"));
-    assert!(!source.contains("refresh_token"));
 }

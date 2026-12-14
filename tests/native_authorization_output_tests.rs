@@ -12,7 +12,13 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Barrier, mpsc::Receiver, mpsc::SyncSender, mpsc::sync_channel},
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+        mpsc::SyncSender,
+        mpsc::sync_channel,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -887,6 +893,59 @@ fn isolated_sigpipe_unblocked_child() {
     restore_sigpipe_state(&previous_action, &previous_mask);
 }
 
+fn drain_nonblocking_pipe_until_eof(
+    read_fd: RawFd,
+    deadline: Instant,
+    writer_closed: &AtomicBool,
+    would_block_after_close: &std::sync::mpsc::Sender<()>,
+) -> std::io::Result<Vec<u8>> {
+    let mut collected = Vec::new();
+    while Instant::now() < deadline {
+        let mut buffer = [0u8; 8192];
+        // SAFETY: buffer is a valid writable buffer of its own length.
+        let count = unsafe { libc::read(read_fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        match count.cmp(&0) {
+            std::cmp::Ordering::Greater => collected.extend_from_slice(&buffer[..count as usize]),
+            std::cmp::Ordering::Equal => return Ok(collected),
+            std::cmp::Ordering::Less => {
+                let error = std::io::Error::last_os_error();
+                match error.kind() {
+                    std::io::ErrorKind::Interrupted => continue,
+                    std::io::ErrorKind::WouldBlock => {
+                        if writer_closed.load(Ordering::Acquire) {
+                            let _ = would_block_after_close.send(());
+                        }
+                    }
+                    _ => return Err(error),
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "timed out while draining nonblocking pipe before EOF",
+    ))
+}
+
+#[test]
+fn nonblocking_pipe_drainer_reports_a_bounded_timeout_while_writer_is_open() {
+    let (read_fd, _write_fd) = pipe(true);
+    let writer_closed = AtomicBool::new(false);
+    let (would_block_after_close_tx, _would_block_after_close_rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    let result = drain_nonblocking_pipe_until_eof(
+        read_fd.as_raw_fd(),
+        started + Duration::from_millis(30),
+        &writer_closed,
+        &would_block_after_close_tx,
+    );
+
+    let error = result.expect_err("an open writer prevents EOF until the deadline");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
 #[test]
 fn concurrent_callers_serialize_records_and_keep_shared_flags() {
     let (read_fd, write_fd) = pipe(true);
@@ -900,8 +959,12 @@ fn concurrent_callers_serialize_records_and_keep_shared_flags() {
         NativeAuthorizationInstructionOutput::from_fd(write_fd).expect("admitted pipe descriptor"),
     );
     // Drain concurrently so writers are never permanently blocked.
+    let writer_closed = Arc::new(AtomicBool::new(false));
+    let (would_block_after_close_tx, would_block_after_close_rx) = std::sync::mpsc::channel();
     let drainer = {
         let read_raw = read_fd.as_raw_fd();
+        let writer_closed = Arc::clone(&writer_closed);
+        let deadline = Instant::now() + Duration::from_secs(5);
         // SAFETY: switching the read side to nonblocking for draining.
         let flags = status_flags(read_raw);
         assert_eq!(
@@ -909,19 +972,12 @@ fn concurrent_callers_serialize_records_and_keep_shared_flags() {
             0
         );
         thread::spawn(move || {
-            let mut collected = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                let mut buffer = [0u8; 8192];
-                // SAFETY: buffer is a valid writable buffer of its own length.
-                let count =
-                    unsafe { libc::read(read_raw, buffer.as_mut_ptr().cast(), buffer.len()) };
-                if count > 0 {
-                    collected.extend_from_slice(&buffer[..count as usize]);
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            collected
+            drain_nonblocking_pipe_until_eof(
+                read_raw,
+                deadline,
+                &writer_closed,
+                &would_block_after_close_tx,
+            )
         })
     };
 
@@ -948,9 +1004,25 @@ fn concurrent_callers_serialize_records_and_keep_shared_flags() {
     // The shared original description kept its flags under concurrency.
     assert_eq!(status_flags(duplicate.as_raw_fd()), shared_flags);
     drop(output);
-    drop(duplicate);
+    writer_closed.store(true, Ordering::Release);
+    would_block_after_close_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("drainer reaches WouldBlock while the duplicate writer remains open");
+    assert!(
+        !drainer.is_finished(),
+        "an open duplicate writer must prevent EOF"
+    );
 
-    let bytes = drainer.join().expect("drainer joined");
+    let eof_wait_started = Instant::now();
+    drop(duplicate);
+    let bytes = drainer
+        .join()
+        .expect("drainer joined")
+        .expect("drainer reached EOF");
+    assert!(
+        eof_wait_started.elapsed() < Duration::from_secs(1),
+        "drainer should finish promptly after every writer alias closes"
+    );
     let text = String::from_utf8_lossy(&bytes);
     // Each record is intact and never interleaved with another.
     assert_eq!(text.matches("Open https://").count(), callers);

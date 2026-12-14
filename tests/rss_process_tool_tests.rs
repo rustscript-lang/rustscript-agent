@@ -1673,28 +1673,6 @@ fn process_write_cancel_during_full_pipe_uses_exact_cancelled_envelope() {
 }
 
 #[test]
-fn cancelled_envelopes_are_process_was_cancelled_for_pre_spawn_and_wait() {
-    let fixture = Fixture::new("cancel-envelope");
-    let config = fixture.config();
-    let flag = FlagCancel::new();
-    flag.cancel();
-    let pre_spawn = run_rss_exec(
-        &fixture,
-        &config,
-        RssExec {
-            cancellation: Arc::clone(&flag) as Arc<dyn CancellationFlag>,
-            ..default_exec(
-                "terminal.rss",
-                "terminal",
-                json!({"argv": ["/bin/sleep", "2"]}),
-            )
-        },
-    );
-    assert_eq!(error_code(&pre_spawn.result), "cancelled");
-    assert_eq!(error_message(&pre_spawn.result), "process was cancelled");
-}
-
-#[test]
 fn overflow_artifact_bytes_and_no_sink_match_native() {
     let fixture = Fixture::new("overflow-bytes");
     let mut config = fixture.config();

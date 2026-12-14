@@ -13,11 +13,16 @@ use rustscript_vm::{
     compile_source_at_path_with_flavor_and_options, compile_source_with_flavor_and_options,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 const CANCEL: Duration = Duration::from_secs(30);
 const MIB: usize = 1024 * 1024;
+static PROBE_PROGRAM_COMPILE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static MAIN_LOOP_PROGRAM_COMPILE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 const PROBE: &str = r#"
 use agent;
@@ -124,12 +129,37 @@ pub fn run() -> map {
 }
 "#;
 
+fn shared_agent_catalog() -> &'static Arc<rustscript_vm::HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<rustscript_vm::HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(agent_host_catalog)
+}
+
+fn cached_probe_program() -> (
+    Arc<rustscript_vm::HostApiCatalog>,
+    Arc<rustscript_vm::Program>,
+) {
+    // PROBE, SourceFlavor and default compile options form one fixed context.
+    static CONTEXT: OnceLock<(
+        Arc<rustscript_vm::HostApiCatalog>,
+        Arc<rustscript_vm::Program>,
+    )> = OnceLock::new();
+    let (catalog, program) = CONTEXT.get_or_init(|| {
+        let catalog = Arc::clone(shared_agent_catalog());
+        let options =
+            CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
+        PROBE_PROGRAM_COMPILE_CALLS.fetch_add(1, Ordering::SeqCst);
+        let compiled =
+            compile_source_with_flavor_and_options(PROBE, SourceFlavor::RustScript, options)
+                .expect("compile the text-carrier probe against the published catalog");
+        (catalog, Arc::new(compiled.program))
+    });
+    assert!(Arc::ptr_eq(catalog, shared_agent_catalog()));
+    (Arc::clone(catalog), Arc::clone(program))
+}
+
 fn probe_vm(provider: Arc<dyn AgentProviderHost>) -> Vm {
-    let catalog = agent_host_catalog();
-    let options = CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone());
-    let compiled = compile_source_with_flavor_and_options(PROBE, SourceFlavor::RustScript, options)
-        .expect("compile the text-carrier probe against the published catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let (catalog, program) = cached_probe_program();
+    let mut vm = Vm::new_shared(program);
     let mut registry = HostFunctionRegistry::restricted();
     register_agent_host_functions(&mut registry, catalog.as_ref())
         .expect("register the published agent descriptors");
@@ -265,6 +295,30 @@ fn provider_call_carries_the_request_text_and_returns_body_text() {
     assert_eq!(
         field(&response, "first_arguments"),
         Value::string(r#"{"path":"note.txt"}"#)
+    );
+
+    let second_provider = provider_with(json!({
+        "ok": true,
+        "response": {"text": "second VM response"}
+    }));
+    let mut second_vm = probe_vm(second_provider.clone());
+    let second_envelope = invoke(&mut second_vm, "call", &[Value::string(request)]);
+    assert_eq!(field(&second_envelope, "ok"), Value::Bool(true));
+    let second_response = invoke(
+        &mut second_vm,
+        "response_body",
+        &[Value::string(text_field(&second_envelope, "response"))],
+    );
+    assert_eq!(
+        field(&second_response, "text"),
+        Value::string("second VM response")
+    );
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(second_provider.requests().len(), 1);
+    assert_eq!(
+        PROBE_PROGRAM_COMPILE_CALLS.load(Ordering::SeqCst),
+        1,
+        "independent provider VMs share only the immutable probe program"
     );
 }
 
@@ -488,24 +542,43 @@ fn approval_storage_reports_rows_affected_and_refuses_malformed_text() {
     assert_eq!(field(&refused, "code"), Value::string("payload_too_large"));
 }
 
+fn cached_main_loop_program() -> (
+    Arc<rustscript_vm::HostApiCatalog>,
+    Arc<rustscript_vm::Program>,
+) {
+    // rss/agent/main.rss uses this fixed path, source flavor and default options.
+    static CONTEXT: OnceLock<(
+        Arc<rustscript_vm::HostApiCatalog>,
+        Arc<rustscript_vm::Program>,
+    )> = OnceLock::new();
+    let (catalog, program) = CONTEXT.get_or_init(|| {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/main.rss");
+        let source = std::fs::read_to_string(&path).expect("read the real agent main");
+        let catalog = Arc::clone(shared_agent_catalog());
+        let options =
+            CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
+        MAIN_LOOP_PROGRAM_COMPILE_CALLS.fetch_add(1, Ordering::SeqCst);
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            options,
+        )
+        .expect("compile the real agent main against the published catalog");
+        (catalog, Arc::new(compiled.program))
+    });
+    assert!(Arc::ptr_eq(catalog, shared_agent_catalog()));
+    (Arc::clone(catalog), Arc::clone(program))
+}
+
 /// The real agent loop, compiled from `rss/agent/main.rss` against the
 /// published catalog and driven through the real host state: a text provider
 /// round trip must complete, and a provider tool call must reach the tool
 /// boundary (its arguments crossed as text, so parsing them cannot crash the
 /// loop).
 fn main_loop_vm(provider: Arc<dyn AgentProviderHost>) -> Vm {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/main.rss");
-    let source = std::fs::read_to_string(&path).expect("read the real agent main");
-    let catalog = agent_host_catalog();
-    let options = CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone());
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        options,
-    )
-    .expect("compile the real agent main against the published catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let (catalog, program) = cached_main_loop_program();
+    let mut vm = Vm::new_shared(program);
     let mut registry = HostFunctionRegistry::restricted();
     for builtin in crate::runtime::host_compose::RESTRICTED_STANDARD_BUILTINS {
         registry.allow_builtin(builtin).expect("admit builtin");
@@ -587,6 +660,28 @@ fn main_loop_completes_a_text_carried_provider_turn() {
             .iter()
             .any(|message| message["role"] == json!("user")),
         "the seeded user message is on the wire: {request}"
+    );
+
+    let second_provider = provider_with(json!({
+        "ok": true,
+        "response": {"text": "hello from an independent provider"}
+    }));
+    let mut second_vm = main_loop_vm(second_provider.clone());
+    let second_decision = invoke(&mut second_vm, "run", &[loop_context()]);
+    assert_eq!(
+        field(&second_decision, "kind"),
+        Value::string("run.completed")
+    );
+    assert_eq!(
+        field(&second_decision, "answer"),
+        Value::string("hello from an independent provider")
+    );
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(second_provider.requests().len(), 1);
+    assert_eq!(
+        MAIN_LOOP_PROGRAM_COMPILE_CALLS.load(Ordering::SeqCst),
+        1,
+        "independent agent-loop VMs share only the immutable main program"
     );
 }
 

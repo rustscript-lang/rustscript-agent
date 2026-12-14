@@ -523,6 +523,10 @@ fn openai_chat_non_stream_text_usage_and_reasoning() {
         Some("Bearer SYNTHETIC_OPENAI_ACCESS")
     );
     assert_eq!(
+        sent[0].headers.get("accept").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
         sent[0].headers.get("content-type").map(String::as_str),
         Some("application/json")
     );
@@ -1773,91 +1777,4 @@ fn default_dispatch_unknown_provider_stays_unavailable_without_send() {
     assert_eq!(result["ok"], json!(false));
     assert_eq!(result["error"]["code"], json!("adapter_unavailable"));
     assert!(transport.take_sent().is_empty());
-}
-
-// ---------------------------------------------------------------------------
-// C0: harness openai_chat migrates to native auth (RED before migration)
-// ---------------------------------------------------------------------------
-//
-// The production harness must route `openai_chat` through the shared admitted
-// profile dispatch into the opaque native-auth Chat entry. The legacy raw
-// ambient-HTTP transport is denied by the default agent config, so this
-// positive test fails until the migration lands, then proves the canonical
-// text/usage contract through actual injected native auth.
-
-#[test]
-fn harness_openai_chat_migrates_to_native_auth_with_canonical_text_usage() {
-    let home = FixtureHome::for_profile(
-        "harness-red",
-        "openai",
-        "https://fixture.example.test/v1",
-        "synthetic-openai",
-        "SYNTHETIC_OPENAI_ACCESS",
-    );
-    let transport = Arc::new(ScriptedHttpsTransport::new());
-    let body: JsonValue = serde_json::from_str(&read_provider_fixture("openai_chat/response.json"))
-        .expect("chat response fixture should be JSON");
-    transport.push_json(200, body);
-    let runner = harness_runner(&home, Arc::clone(&transport));
-    let profile = json!({
-        "provider": "openai",
-        "base_url": "https://fixture.example.test/v1",
-        "model": "fixture-model",
-    });
-    let result = run_harness(
-        &runner,
-        "openai_chat",
-        canonical_request(false),
-        profile,
-        "synthetic-openai",
-    );
-
-    assert_eq!(
-        result["ok"],
-        json!(true),
-        "migrated harness must admit the native request: {result}"
-    );
-    assert_eq!(
-        result["response"]["text"],
-        json!("The RustScript agent framework keeps provider policy in RSS.")
-    );
-    assert_eq!(
-        result["response"]["reasoning"],
-        json!("User asked about the framework; summarize the ownership boundary.")
-    );
-    assert_eq!(result["response"]["stop_reason"], json!("stop"));
-    assert_eq!(result["response"]["usage"]["input_tokens"], json!(12));
-    assert_eq!(result["response"]["usage"]["output_tokens"], json!(15));
-    assert_eq!(result["response"]["usage"]["total_tokens"], json!(27));
-    assert_eq!(result["response"]["tool_calls"], json!([]));
-
-    let sent = transport.take_sent();
-    assert_eq!(sent.len(), 1, "exactly one native buffered request");
-    assert_eq!(sent[0].method, "POST");
-    assert_eq!(
-        sent[0].url, "https://fixture.example.test/v1/chat/completions",
-        "native trusted authority owns the request URL"
-    );
-    assert_eq!(
-        sent[0].headers.get("authorization").map(String::as_str),
-        Some("Bearer SYNTHETIC_OPENAI_ACCESS")
-    );
-    assert_eq!(
-        sent[0].headers.get("accept").map(String::as_str),
-        Some("application/json")
-    );
-    assert_eq!(
-        sent[0].headers.get("content-type").map(String::as_str),
-        Some("application/json")
-    );
-    let wire: JsonValue = serde_json::from_str(&sent[0].body).expect("public OpenAI wire JSON");
-    assert_eq!(wire["model"], json!("test-model"));
-    assert_eq!(wire["stream"], json!(false));
-    assert_eq!(wire["max_tokens"], json!(128));
-    assert_eq!(wire["temperature"], json!(0.7));
-    assert_eq!(wire["messages"][0]["role"], json!("user"));
-    assert_eq!(wire["messages"][0]["content"][0]["text"], json!("hello"));
-    assert_eq!(wire["messages"][1]["role"], json!("tool"));
-    assert_eq!(wire["messages"][2]["role"], json!("assistant"));
-    assert!(!result.to_string().contains("SYNTHETIC_OPENAI_ACCESS"));
 }

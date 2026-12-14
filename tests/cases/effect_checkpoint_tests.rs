@@ -472,27 +472,12 @@ fn assert_scanner_rejects_duplicate(yaml: &str) {
 }
 
 #[test]
-fn duplicate_owner_id_rejected_before_conversion() {
-    let yaml = duplicate_mapping_line(&complete_checkpoint_yaml(), "owner_id");
-    assert_scanner_rejects_duplicate(&yaml);
-}
-
-#[test]
-fn duplicate_immutable_root_rejected_before_conversion() {
-    let yaml = duplicate_mapping_line(&complete_checkpoint_yaml(), "immutable_root");
-    assert_scanner_rejects_duplicate(&yaml);
-}
-
-#[test]
-fn duplicate_epoch_rejected_before_conversion() {
-    let yaml = duplicate_mapping_line(&complete_checkpoint_yaml(), "epoch");
-    assert_scanner_rejects_duplicate(&yaml);
-}
-
-#[test]
-fn duplicate_nested_availability_rejected_before_conversion() {
-    let yaml = duplicate_mapping_line(&complete_checkpoint_yaml(), "availability");
-    assert_scanner_rejects_duplicate(&yaml);
+fn duplicate_checkpoint_keys_rejected_before_conversion() {
+    let base = complete_checkpoint_yaml();
+    for key in ["owner_id", "immutable_root", "epoch", "availability"] {
+        let yaml = duplicate_mapping_line(&base, key);
+        assert_scanner_rejects_duplicate(&yaml);
+    }
 }
 
 const LINEAGE_BOUND: usize = 64;

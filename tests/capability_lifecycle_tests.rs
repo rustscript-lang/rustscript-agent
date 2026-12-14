@@ -651,6 +651,7 @@ fn prepare_rejects_cancellation() {
         .expect_err("cancelled run must not start");
     assert_eq!(error, LifecycleError::Cancelled);
     assert!(log.snapshot().is_empty());
+    assert!(durable.started_records().is_empty());
 }
 
 #[test]
@@ -956,6 +957,7 @@ fn host_prepare_and_commit_treat_tool_names_as_opaque() {
     assert_eq!(kind, &VmValue::string("committed"));
     assert_eq!(log.snapshot(), ["started", "token", "result"]);
     assert_eq!(durable.started_records()[0].tool_name, "fixture_only_tool");
+    assert!(durable.interrupted().is_empty());
 }
 
 #[test]
@@ -985,31 +987,6 @@ fn host_prepare_without_commit_interrupts_on_drop() {
     assert_eq!(kind, &VmValue::string("execute"));
     assert_eq!(durable.interrupted(), ["call-1"]);
     assert_eq!(log.snapshot(), ["started", "token", "interrupted"]);
-}
-
-#[test]
-fn host_commit_disarms_lease_so_drop_does_not_interrupt() {
-    let log = SequenceLog::new();
-    let durable = MemoryDurable::new(Arc::clone(&log));
-    let lifecycle = engine(Arc::clone(&log), Arc::clone(&durable));
-    let host = AgentHostBridges {
-        lifecycle: Some(Arc::new(lifecycle)),
-        capability_owner: Some(owner()),
-        ..AgentHostBridges::default()
-    };
-    let source = r#"
-        pub fn run(input: map) -> map {
-            let prepared: AgentToolEnvelope = agent_runtime::tool_prepare("{\"run_id\":\"run-a\",\"call_id\":\"call-1\",\"name\":\"fixture_only_tool\",\"argument_digest\":\"digest-a\",\"registry_identity\":\"registry-a\",\"risk_class\":\"read\",\"summary\":\"read fixture\"}");
-            agent_runtime::tool_commit(prepared.execution_token, "{\"ok\":true,\"content\":\"from-rss\"}")
-        }
-    "#;
-    AgentRunner::from_source(source, AgentConfig::default())
-        .expect("compile")
-        .with_host(host)
-        .run_with_context(VmValue::map(vec![]))
-        .expect("run");
-    assert!(durable.interrupted().is_empty());
-    assert_eq!(log.snapshot(), ["started", "token", "result"]);
 }
 
 #[test]
@@ -1367,42 +1344,6 @@ fn default_commit_pair_is_sequential_non_atomic_fallback() {
         vec!["tool.requested".to_string(), "tool.started".to_string()],
         "default must preserve requested-before-started order without atomicity promise"
     );
-}
-
-/// Cancelled prepare persists nothing and issues no token (pair path included).
-#[test]
-fn prepare_pair_cancelled_no_persist_no_token() {
-    let log = SequenceLog::new();
-    let durable = MemoryDurable::new(Arc::clone(&log));
-    let cancel = FlagCancel::new();
-    cancel.cancel();
-    let lifecycle = CapabilityLifecycle::builder()
-        .owner(owner())
-        .registry_identity("registry-a")
-        .workspace("/tmp/workspace-a")
-        .limits(LifecycleLimits {
-            max_tool_calls: 8,
-            max_output_bytes: 4096,
-            max_summary_bytes: 256,
-        })
-        .deadline_ms(10_000)
-        .clock(Arc::clone(&ScriptedClock::new(1_000)) as Arc<dyn LifecycleClock>)
-        .tokens(LoggingIssuer::new(Arc::clone(&log)) as Arc<dyn TokenIssuer>)
-        .durable(durable.clone() as Arc<dyn DurableToolLifecycle>)
-        .approval(Arc::new(AllowAll) as Arc<dyn ApprovalGate>)
-        .cancellation(Arc::clone(&cancel) as Arc<dyn CancellationFlag>)
-        .generation(1)
-        .build()
-        .expect("lifecycle");
-    let error = lifecycle
-        .prepare(&owner(), metadata("call-cancel-pair", "fixture_only_tool"))
-        .expect_err("cancelled prepare must not start");
-    assert_eq!(error, LifecycleError::Cancelled);
-    assert!(
-        log.snapshot().is_empty(),
-        "no commit and no token on cancel"
-    );
-    assert!(durable.started_records().is_empty());
 }
 
 /// Blocks the durable interrupt after the recovery claim is taken, so the test

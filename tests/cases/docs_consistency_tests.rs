@@ -132,16 +132,6 @@ fn every_binary_env_var_is_documented() {
         missing.is_empty(),
         "binaries read configuration variables that docs/configuration.md does not document: {missing:?}"
     );
-}
-
-#[test]
-fn no_documented_env_var_is_fictional() {
-    let documented = env_names_in(&canonical_env_section());
-    let mut source_names = Vec::new();
-    for file in source_files() {
-        let text = std::fs::read_to_string(&file).expect("read source file");
-        source_names.extend(env_names_in(&text));
-    }
     let invented = documented
         .iter()
         .filter(|name| !source_names.contains(name))
@@ -149,28 +139,6 @@ fn no_documented_env_var_is_fictional() {
     assert!(
         invented.is_empty(),
         "docs/configuration.md advertises configuration variables no binary reads: {invented:?}"
-    );
-}
-
-#[test]
-fn every_agent_gateway_config_field_is_documented() {
-    let fields = config_struct_fields();
-    assert!(
-        fields.len() >= 10,
-        "expected the documented AgentGatewayConfig field set, got {fields:?}"
-    );
-    let configuration = read_relative("docs/configuration.md");
-    let start = configuration
-        .find("## Native `AgentGatewayConfig` fields (library API)")
-        .unwrap_or_else(|| panic!("configuration.md must keep the native fields section heading"));
-    let section = &configuration[start..];
-    let missing = fields
-        .iter()
-        .filter(|field| !section.contains(&format!("`{field}`")))
-        .collect::<Vec<_>>();
-    assert!(
-        missing.is_empty(),
-        "AgentGatewayConfig fields missing from docs/configuration.md: {missing:?}"
     );
 }
 

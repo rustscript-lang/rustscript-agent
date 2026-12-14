@@ -10,24 +10,6 @@ use rustscript_agent::{
 use serde_json::{Map, Value, json};
 
 #[test]
-fn builtin_registry_exposes_the_canonical_tool_order() {
-    let registry = bundled_tool_registry().expect("RSS registry");
-    let snapshot = registry.snapshot();
-
-    assert_eq!(
-        snapshot.names(),
-        [
-            "read_file",
-            "search_files",
-            "write_file",
-            "patch",
-            "terminal",
-            "process",
-        ]
-    );
-}
-
-#[test]
 fn descriptor_constructor_accepts_typed_policy_labels() {
     let descriptor = ToolDescriptor::new(
         "read_file",
@@ -94,6 +76,18 @@ fn builtin_registry_descriptors_freeze_toolsets_risks_schemas_and_executors() {
             "Inspect one owned background process",
         ),
     ];
+    let expected_names = expected
+        .iter()
+        .map(|(name, _, _, _)| *name)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        snapshot
+            .names()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        expected_names
+    );
 
     for ((descriptor, entry), (name, toolset, risk_class, description)) in snapshot
         .descriptors()

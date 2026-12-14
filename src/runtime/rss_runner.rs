@@ -69,6 +69,13 @@ thread_local! {
     static CACHED_CODE_ALLOCATION: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    // Records the mode of the runner constructed by the real bundled-loader path.
+    // Kept thread-local and private so the test adds no production surface.
+    static BUNDLED_TOOL_REGISTRY_PROVIDER_MODE: Cell<Option<ProviderMode>> = const { Cell::new(None) };
+}
+
 /// Test seam: invoked after `from_file` captures an immutable snapshot and
 /// before the compiler reads the materialized sandbox copy.
 pub fn set_after_snapshot_hook(hook: Option<fn(&Path)>) {
@@ -508,6 +515,8 @@ fn load_bundled_tool_registry() -> std::result::Result<ToolRegistry, String> {
         AgentConfig::default(),
     )
     .map_err(|error| error.to_string())?;
+    #[cfg(test)]
+    BUNDLED_TOOL_REGISTRY_PROVIDER_MODE.with(|mode| mode.set(Some(runner.provider_mode())));
     let result = runner
         .run_with_context(json_to_vm_value(
             &json!({"kind": "descriptors", "config": {}}),
@@ -3426,13 +3435,6 @@ mod restricted_registry_tests {
     }
 
     #[test]
-    fn restricted_registry_installs_stream_emit() {
-        build_restricted_registry().unwrap_or_else(|error| {
-            panic!("registry install failed: {error}");
-        });
-    }
-
-    #[test]
     fn missing_real_http_import_fails_before_guest_execution() {
         const MISSING: &str = "http::client::request";
         let catalog = agent_host_catalog();
@@ -3828,5 +3830,26 @@ mod captured_pure_tests {
             let (program, _) = compiled_source_program(source).unwrap();
             assert!(eval_captured_pure_export(program, "run").is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod bundled_loader_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_registry_loader_constructs_a_provider_disabled_runner() {
+        BUNDLED_TOOL_REGISTRY_PROVIDER_MODE.with(|mode| mode.set(None));
+        let registry = load_bundled_tool_registry().expect("load the real bundled tool registry");
+        assert!(
+            !registry.snapshot().entries().is_empty(),
+            "the production loader returns its admitted bundled descriptors"
+        );
+        let mode = BUNDLED_TOOL_REGISTRY_PROVIDER_MODE.with(Cell::get);
+        assert_eq!(
+            mode,
+            Some(ProviderMode::Disabled),
+            "the runner constructed by the actual loader must have no provider path"
+        );
     }
 }

@@ -816,6 +816,10 @@ mod gateway_registration_tests {
         );
         assert_eq!(recorder.startup_calls.get(), 1, "actual events: {events:?}");
         assert_eq!(recorder.server_polls.get(), 1, "actual events: {events:?}");
+        assert!(
+            events.iter().any(|event| event == "server-poll#1"),
+            "normal server completion must be polled; actual events: {events:?}"
+        );
         assert_eq!(
             recorder.acks.get(),
             0,
@@ -915,23 +919,6 @@ mod gateway_registration_tests {
         assert_eq!(error.to_string(), "serve failed");
         assert_eq!(recorder.startup_calls.get(), 1, "actual events: {events:?}");
         assert_eq!(recorder.acks.get(), 0, "actual events: {events:?}");
-    }
-
-    #[tokio::test]
-    async fn server_normal_completion_returns_false_without_ack() {
-        let recorder = Recorder::new();
-        let signal = ScriptedSignal::new(SignalStep::Pending, recorder.clone());
-        let server = ScriptedServer::new(ServerStep::OkNow, recorder.clone());
-        let result =
-            serve_after_signal_registration(signal, lazy_startup(recorder.clone(), server)).await;
-        let events = recorder.events();
-        assert_eq!(result.ok(), Some(false), "actual events: {events:?}");
-        assert_eq!(recorder.startup_calls.get(), 1);
-        assert_eq!(recorder.acks.get(), 0, "actual events: {events:?}");
-        assert!(
-            events.iter().any(|event| event == "server-poll#1"),
-            "actual events: {events:?}"
-        );
     }
 }
 

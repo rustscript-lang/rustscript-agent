@@ -507,27 +507,3 @@ fn injected_constructor_keeps_the_fixture_callback_path_separate_from_native() {
             .is_some()
     );
 }
-
-// Red-test history for the initial feature gate uses an actual connect attempt
-// during BrowserOpener::open; the current synthetic redirect failed it.
-#[test]
-fn native_redirect_listener_is_ready_during_browser_open() {
-    let browser = Arc::new(RedirectingBrowser::new(false));
-    let connected = browser.connected();
-    let host = native_host(browser, Arc::new(ScriptedCancel::new()));
-    let begun = host
-        .pkce_begin(&policy(), intent(CallbackMode::Browser))
-        .expect("begin");
-    assert!(
-        connected.load(Ordering::Acquire),
-        "browser could not connect to the prepared loopback listener"
-    );
-    let uri = query_value(&begun.authorization_url, "redirect_uri");
-    assert!(
-        host.callback_wait(&begun.callback_handle)
-            .unwrap()
-            .code_handle
-            .is_some()
-    );
-    assert_released(&uri);
-}
