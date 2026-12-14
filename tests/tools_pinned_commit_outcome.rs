@@ -309,12 +309,13 @@ impl Fixture {
             skip_sleep: true,
             ..Default::default()
         };
-        let harness=AgentRunner::from_source(r#"
+        static HARNESS: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+        let harness = HARNESS.get_or_init(|| AgentRunner::from_source(r#"
 pub fn run(context: map) -> map {
     let request: PinnedToolInvokeRequest = {tool_name:"read_file",call_id:"call-1",canonical_arguments:"{\"path\":\"note.txt\"}",canonical_input:"",run_id:"run-outcome",registry_identity:"outcome-registry",argument_digest:"{\"path\":\"note.txt\"}",risk_class:"read",summary:"read note",untrusted_graph_id:""};
     agent_runtime::invoke_pinned_tool(request)
 }
-"#,AgentConfig::default()).unwrap();
+"#,AgentConfig::default()).unwrap()).clone();
         Self {
             root,
             host,

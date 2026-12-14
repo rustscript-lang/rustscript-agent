@@ -10,8 +10,13 @@ fn registry_path() -> PathBuf {
 }
 
 fn registry_runner() -> AgentRunner {
-    AgentRunner::from_file(registry_path(), AgentConfig::default())
-        .expect("RSS tool registry entry should compile")
+    static RUNNER: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    RUNNER
+        .get_or_init(|| {
+            AgentRunner::from_file(registry_path(), AgentConfig::default())
+                .expect("RSS tool registry entry should compile")
+        })
+        .clone()
 }
 
 fn json_to_vm_value(value: &JsonValue) -> Value {

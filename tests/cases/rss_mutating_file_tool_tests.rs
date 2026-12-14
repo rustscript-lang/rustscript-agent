@@ -264,6 +264,38 @@ fn compile_rss(name: &str) -> AgentRunner {
 }
 
 fn compile_rss_with_fuel(name: &str, fuel: Option<u64>) -> AgentRunner {
+    static WRITE_DEFAULT: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    static PATCH_DEFAULT: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    static WRITE_UNLIMITED: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+    static PATCH_UNLIMITED: std::sync::OnceLock<AgentRunner> = std::sync::OnceLock::new();
+
+    let default_fuel = AgentConfig::default().fuel;
+    if fuel == default_fuel {
+        return match name {
+            "write_file_entry.rss" => WRITE_DEFAULT
+                .get_or_init(|| compile_rss_uncached(name, fuel))
+                .clone(),
+            "patch_entry.rss" => PATCH_DEFAULT
+                .get_or_init(|| compile_rss_uncached(name, fuel))
+                .clone(),
+            _ => compile_rss_uncached(name, fuel),
+        };
+    }
+    if fuel.is_none() {
+        return match name {
+            "write_file_entry.rss" => WRITE_UNLIMITED
+                .get_or_init(|| compile_rss_uncached(name, fuel))
+                .clone(),
+            "patch_entry.rss" => PATCH_UNLIMITED
+                .get_or_init(|| compile_rss_uncached(name, fuel))
+                .clone(),
+            _ => compile_rss_uncached(name, fuel),
+        };
+    }
+    compile_rss_uncached(name, fuel)
+}
+
+fn compile_rss_uncached(name: &str, fuel: Option<u64>) -> AgentRunner {
     AgentRunner::from_file(
         rss_path(name),
         AgentConfig {
