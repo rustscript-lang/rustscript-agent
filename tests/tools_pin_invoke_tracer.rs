@@ -2182,11 +2182,6 @@ fn phase_a_native_begin_denies_revoked_graph_and_keeps_shared_leaf() {
         durable: Arc::clone(&durable),
     }
     .invoke();
-    assert_eq!(
-        positive["text"], "libA:hello",
-        "positive control: {positive}"
-    );
-    assert_eq!(durable.commits(), 1);
 
     control
         .revoke_graph(&store, &lock_a.graph_id)
@@ -2206,16 +2201,6 @@ fn phase_a_native_begin_denies_revoked_graph_and_keeps_shared_leaf() {
         durable: Arc::clone(&durable),
     }
     .invoke();
-    assert_eq!(
-        revoked["ok"], false,
-        "an already pinned run must be denied at Native begin after revocation: {revoked}"
-    );
-    assert_eq!(revoked["code"], "plugin_graph_revoked", "{revoked}");
-    assert_eq!(
-        durable.commits(),
-        1,
-        "revocation must not add a successful commit"
-    );
 
     control
         .activate_for_space(&lock_c.graph_id, 1, &lib_refs(&lock_c), "test-space")
@@ -2252,6 +2237,24 @@ fn phase_a_native_begin_denies_revoked_graph_and_keeps_shared_leaf() {
         "shared leaf C must keep a positive Native read: {shared}"
     );
     assert_eq!(durable_c.commits(), 1);
+
+    // Run graph C's shared-leaf control before checking the earlier A results,
+    // so an A assertion failure does not hide the migrated C path.
+    assert_eq!(
+        positive["text"], "libA:hello",
+        "positive control: {positive}"
+    );
+    assert_eq!(durable.commits(), 1);
+    assert_eq!(
+        revoked["ok"], false,
+        "an already pinned run must be denied at Native begin after revocation: {revoked}"
+    );
+    assert_eq!(revoked["code"], "plugin_graph_revoked", "{revoked}");
+    assert_eq!(
+        durable.commits(),
+        1,
+        "revocation must not add a successful commit"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -2308,68 +2311,6 @@ fn phase_a_native_replay_denies_revoked_graph_without_new_effect() {
         1,
         "revocation must not allow a second successful commit"
     );
-    let _ = fs::remove_dir_all(&root);
-}
-
-/// Independent shared-leaf control: after tool graph A is revoked, graph C
-/// sharing the same leaf still admits and executes. This stands on its own
-/// fixture and never runs after an earlier assertion that can fail.
-#[test]
-fn phase_a_native_shared_leaf_c_succeeds_after_a_revoke() {
-    let root = temp_root("f4-shared-leaf");
-    let (store, signer, lock_a) = install_phase_a_pair(&root, phase_a_leaf_body());
-    install_lib_tool(
-        &store,
-        &signer,
-        &root.join("pkg-c"),
-        TOOL_LIB_C_ID,
-        LIB_A_ID,
-    );
-    let lock_c = resolve_tool_only(&store, TOOL_LIB_C_ID);
-    store.prepare(&lock_c).unwrap();
-    let (persistence, workspace, _pinned_a) = phase_a_open(&root, &store, &lock_a);
-    let control = PluginControlStore::new(&persistence);
-    control
-        .store_lock(&lock_c)
-        .expect("shared-leaf graph C lock must be stored before activation");
-    control
-        .revoke_graph(&store, &lock_a.graph_id)
-        .expect("tool graph A revokes");
-    control
-        .activate_for_space(&lock_c.graph_id, 1, &lib_refs(&lock_c), "test-space")
-        .unwrap();
-    let pinned_c = rustscript_agent::plugins::admit_pinned_tool_run(
-        &persistence,
-        &store,
-        &caller_json("run-pin-c", "", ""),
-        &rustscript_agent::plugins::PinnedAdmitContext {
-            original_cancellation: None,
-            registry_identity: "pin-tracer-registry".to_string(),
-            workspace: workspace.clone(),
-        },
-    )
-    .expect("shared-leaf graph C still admits after A is revoked");
-    let durable_c = NativeDurable::new("run-pin-c", json!({"path": "note.txt"}));
-    let shared = NativeCase {
-        workspace,
-        pinned: pinned_c,
-        run_id: "run-pin-c".to_string(),
-        call_id: "call-read-3".to_string(),
-        tool_name: "read_file".to_string(),
-        arguments: "{\"path\":\"note.txt\"}".to_string(),
-        risk: "read",
-        deadline_ms: 9_000_000_000_000,
-        max_output_bytes: 4096,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        approval: Arc::new(AllowRead),
-        durable: Arc::clone(&durable_c),
-    }
-    .invoke();
-    assert_eq!(
-        shared["text"], "libA:hello",
-        "shared leaf C must keep a positive Native read: {shared}"
-    );
-    assert_eq!(durable_c.commits(), 1);
     let _ = fs::remove_dir_all(&root);
 }
 

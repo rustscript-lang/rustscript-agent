@@ -833,13 +833,19 @@ fn commands_constructor_rejects_invalid_config_credential_ids() {
 
 #[test]
 fn commands_snapshot_treats_absent_auth_as_empty_without_creating_auth_file() {
-    let home = FixtureHome::with_missing_references(&MISSING);
-    fs::remove_file(home.0.join("auth.yaml")).expect("remove synthetic auth fixture");
-    let config_before = fs::read(home.0.join("config.yaml")).expect("config bytes");
-    let strict = AuthHost::new(home.0.clone(), cancellation())
+    let strict_home = FixtureHome::with_missing_references(&MISSING);
+    fs::remove_file(strict_home.0.join("auth.yaml")).expect("remove strict-mode auth fixture");
+    let strict = AuthHost::new(strict_home.0.clone(), cancellation())
         .err()
         .expect("strict mode still rejects missing refs with absent auth file");
     assert_eq!(strict, "credential_reference_invalid");
+
+    let home = FixtureHome::with_missing_references(&MISSING);
+    fs::remove_file(home.0.join("auth.yaml")).expect("remove synthetic auth fixture");
+    let config_before = fs::read(home.0.join("config.yaml")).expect("config bytes");
+    let entries_before = directory_entries(&home.0);
+    assert_eq!(entries_before, vec!["config.yaml".to_string()]);
+    assert!(!home.0.join("auth.yaml.lock").exists());
     let auth = AuthHost::new_for_commands(home.0.clone(), cancellation())
         .expect("commands mode reads absent auth as empty");
     let mut vm = compile_vm(&auth, SNAPSHOT_RSS);
@@ -852,12 +858,13 @@ fn commands_snapshot_treats_absent_auth_as_empty_without_creating_auth_file() {
     assert!(!home.0.join("auth.yaml").exists());
     assert_eq!(auth.reload().expect("reload absent auth"), 2);
     assert!(!home.0.join("auth.yaml").exists());
+    assert!(!home.0.join("auth.yaml.lock").exists());
+    assert_eq!(directory_entries(&home.0), entries_before);
     assert_eq!(
         fs::read(home.0.join("config.yaml")).expect("config unchanged"),
         config_before
     );
 }
-
 #[test]
 fn command_result_rejects_a_real_wrong_type_resource_without_deleting() {
     let home = FixtureHome::with_missing_references(&MISSING);
@@ -998,16 +1005,15 @@ fn cancelled_and_deadline_command_owners_cannot_delete_credentials() {
 fn metadata_backend_failure_uses_static_code_without_path_or_file_text() {
     const BACKEND_TEXT: &str = "BACKEND_FAILURE_PRIVATE_yaml_fragment";
     let home = FixtureHome::with_missing_references(&MISSING);
+    let entries_before = directory_entries(&home.0);
     let auth = AuthHost::new_for_commands(home.0.clone(), cancellation()).expect("commands host");
     let mut vm = compile_vm(&auth, METADATA_RSS);
     let bound = auth.bind_vm(&mut vm).expect("bind command home");
     let snapshot = invoke(&mut vm, "snapshot", &[field(&bound, "host_home")]);
     let policy = field(&snapshot, "policy_handle");
-    fs::write(
-        home.0.join("auth.yaml"),
-        format!("version: 1\ncredentials: [malformed\n{BACKEND_TEXT}"),
-    )
-    .expect("corrupt only the synthetic auth fixture");
+    let corrupt_bytes = format!("version: 1\ncredentials: [malformed\n{BACKEND_TEXT}");
+    fs::write(home.0.join("auth.yaml"), &corrupt_bytes)
+        .expect("corrupt only the synthetic auth fixture");
 
     let failed = invoke(
         &mut vm,
@@ -1025,6 +1031,11 @@ fn metadata_backend_failure_uses_static_code_without_path_or_file_text() {
     assert!(!visible.contains(home.0.to_string_lossy().as_ref()));
     assert!(!visible.contains("credentials: [malformed"));
     assert_eq!(vm.host_context().resource_count(), 2);
+    assert_eq!(
+        fs::read(home.0.join("auth.yaml")).expect("corrupt bytes preserved"),
+        corrupt_bytes.as_bytes()
+    );
+    assert_eq!(directory_entries(&home.0), entries_before);
 }
 
 #[test]
@@ -1146,32 +1157,6 @@ fn commands_constructor_does_not_create_missing_home_or_parent_directories() {
     );
 }
 
-#[test]
-fn command_snapshot_and_reload_keep_absent_auth_and_lock_absent() {
-    let home = FixtureHome::with_missing_references(&MISSING);
-    fs::remove_file(home.0.join("auth.yaml")).expect("remove auth fixture");
-    let entries_before = directory_entries(&home.0);
-    let config_before = fs::read(home.0.join("config.yaml")).expect("config bytes");
-    let auth = AuthHost::new_for_commands(home.0.clone(), cancellation()).expect("commands host");
-    let mut vm = compile_vm(&auth, SNAPSHOT_RSS);
-    let bound = auth
-        .bind_vm(&mut vm)
-        .expect("bind native host-home resource");
-    let snapshot = invoke(&mut vm, "snapshot", &[field(&bound, "host_home")]);
-    assert_eq!(
-        field(&snapshot, "credential_refs"),
-        Value::array(MISSING.iter().copied().map(Value::string).collect())
-    );
-    assert_eq!(auth.reload().expect("reload empty auth"), 2);
-    assert_eq!(directory_entries(&home.0), entries_before);
-    assert_eq!(
-        fs::read(home.0.join("config.yaml")).expect("config unchanged"),
-        config_before
-    );
-    assert!(!home.0.join("auth.yaml").exists());
-    assert!(!home.0.join("auth.yaml.lock").exists());
-}
-
 #[cfg(unix)]
 #[test]
 fn command_reads_use_a_present_secure_lock_and_reject_bad_lock_paths() {
@@ -1240,37 +1225,4 @@ fn command_reads_use_a_present_secure_lock_and_reject_bad_lock_paths() {
     symlink(&actual_home.0, &alias).expect("symlink home");
     assert!(AuthHost::new_for_commands(alias.clone(), cancellation()).is_err());
     fs::remove_file(alias).expect("remove symlink home");
-}
-
-#[cfg(unix)]
-#[test]
-fn command_corrupt_read_does_not_create_backup_and_preserves_directory_bytes() {
-    let home = FixtureHome::with_missing_references(&MISSING);
-    let entries_before = directory_entries(&home.0);
-    let auth = AuthHost::new_for_commands(home.0.clone(), cancellation()).expect("commands host");
-    let mut vm = compile_vm(&auth, METADATA_RSS);
-    let bound = auth
-        .bind_vm(&mut vm)
-        .expect("bind native host-home resource");
-    let snapshot = invoke(&mut vm, "snapshot", &[field(&bound, "host_home")]);
-    let policy = field(&snapshot, "policy_handle");
-    let corrupt_bytes = b"version: 1\ncredentials: [malformed\n";
-    fs::write(home.0.join("auth.yaml"), corrupt_bytes).expect("corrupt auth after owner bind");
-
-    let failed = invoke(
-        &mut vm,
-        "metadata_result",
-        &[policy, Value::string("fixture-codex")],
-    );
-    assert_eq!(field(&failed, "ok"), Value::Bool(false));
-    assert_eq!(
-        field(&field(&failed, "error"), "code"),
-        Value::string("corrupt_file")
-    );
-    assert_eq!(
-        fs::read(home.0.join("auth.yaml")).expect("corrupt bytes unchanged"),
-        corrupt_bytes
-    );
-    assert_eq!(directory_entries(&home.0), entries_before);
-    assert_eq!(vm.host_context().resource_count(), 2);
 }

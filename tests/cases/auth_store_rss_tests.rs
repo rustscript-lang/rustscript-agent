@@ -212,6 +212,8 @@ fn rss_rejects_forged_serialized_and_replayed_handles() {
     assert_eq!(serialized["ok"], true);
     assert_eq!(serialized["reconstructed_ok"], false);
     assert_eq!(serialized["reconstructed_code"], "handle_invalid");
+    assert_complete_safe(&forged);
+    assert_complete_safe(&serialized);
     let replay = host.run_json("access_replay").expect("replayed handle");
     assert_eq!(replay["first"]["ok"], true);
     assert_eq!(replay["second"]["ok"], false);
@@ -411,21 +413,6 @@ fn rss_duplicate_save_and_handle_replay_fail_closed() {
     assert_eq!(refresh_replay["first"]["ok"], true);
     assert_eq!(refresh_replay["second"]["ok"], false);
     assert_complete_safe(&refresh_replay);
-}
-
-#[test]
-fn rss_forged_and_serialized_handles_are_rejected() {
-    let (_root, host) = fixture("forged-serialized");
-    host.run_json("save").expect("save");
-    let forged = host.run_json("access_forged").expect("forged");
-    assert_eq!(forged["ok"], false);
-    assert_eq!(forged["error"]["code"], "handle_invalid");
-    let serialized = host.run_json("access_serialized").expect("serialized");
-    assert_eq!(serialized["ok"], true);
-    assert_eq!(serialized["reconstructed_ok"], false);
-    assert_eq!(serialized["reconstructed_code"], "handle_invalid");
-    assert_complete_safe(&forged);
-    assert_complete_safe(&serialized);
 }
 
 #[test]

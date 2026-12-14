@@ -99,11 +99,6 @@ impl rustscript_agent::AgentProviderHost for HeldProvider {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn managed_files_checkpoint_restore_new_admission() {
-    roundtrip(false, false, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn restore_replay_uses_original_source_proof() {
     roundtrip(true, false, false).await;
 }

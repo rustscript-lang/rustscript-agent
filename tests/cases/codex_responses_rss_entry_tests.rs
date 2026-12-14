@@ -156,21 +156,14 @@ fn admitted_responses_buffered_message_returns_canonical_text() {
     assert_eq!(wire["input"][0]["role"], json!("user"));
     assert_no_guest_secret(&result.to_string(), "buffered decision");
     assert_no_guest_secret(&sent[0].body, "buffered wire body");
-}
 
-#[test]
-fn admitted_responses_uses_profile_model_only_when_request_model_is_empty() {
-    let home = codex_home();
-    let transport = Arc::new(ScriptedHttpsTransport::new());
     transport.push_json(200, message_body("profile fallback"));
-    let runner = harness_runner(&home, Arc::clone(&transport));
-    let mut request = canonical_request(false);
-    request["model"] = json!("");
-
+    let mut fallback_request = canonical_request(false);
+    fallback_request["model"] = json!("");
     let result = run_harness(
         &runner,
         "openai_responses",
-        request,
+        fallback_request,
         codex_profile(),
         CREDENTIAL,
     );
@@ -180,6 +173,8 @@ fn admitted_responses_uses_profile_model_only_when_request_model_is_empty() {
     assert_eq!(sent.len(), 1);
     let wire: JsonValue = serde_json::from_str(&sent[0].body).expect("responses wire JSON");
     assert_eq!(wire["model"], json!("gpt-6.1-sol"));
+    assert_no_guest_secret(&result.to_string(), "profile fallback decision");
+    assert_no_guest_secret(&sent[0].body, "profile fallback wire body");
 }
 
 #[test]

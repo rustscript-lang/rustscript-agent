@@ -398,30 +398,6 @@ async fn tools_list_matches_the_admitted_registry_catalog_exactly() {
 }
 
 #[tokio::test]
-async fn read_only_profile_lists_only_its_read_risk_tools() {
-    let fixture = Fixture::new("read-only-list");
-    let server =
-        RustScriptToolServer::from_executor(read_only_executor(&fixture.root)).expect("server");
-    let mut running = serve_pair(server).await;
-    running.client.initialize().await;
-
-    let response = running.client.request("tools/list", json!({})).await;
-    let names: Vec<String> = success_message(&response)["tools"]
-        .as_array()
-        .expect("tools array")
-        .iter()
-        .map(|tool| tool["name"].as_str().expect("tool name").to_string())
-        .collect();
-    assert_eq!(
-        names,
-        vec!["read_file".to_string(), "search_files".to_string()]
-    );
-
-    drop(running.client);
-    let _ = tokio::time::timeout(Duration::from_secs(10), running.task).await;
-}
-
-#[tokio::test]
 async fn tools_call_read_file_round_trips_the_canonical_result() {
     let fixture = Fixture::new("read-call");
     fs::write(fixture.root.join("hello.txt"), "hello\n").expect("write fixture file");
@@ -573,6 +549,28 @@ async fn read_only_profile_rejects_write_and_execute_before_any_effect() {
     let server = RustScriptToolServer::from_executor(Arc::clone(&executor)).expect("server");
     let mut running = serve_pair(server).await;
     running.client.initialize().await;
+
+    let response = running.client.request("tools/list", json!({})).await;
+    let names: Vec<String> = success_message(&response)["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name").to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["read_file".to_string(), "search_files".to_string()]
+    );
+    assert_eq!(
+        executor.admitted_call_count(),
+        0,
+        "tools/list must not admit a tool call"
+    );
+    assert_eq!(
+        executor.process_table_len(),
+        0,
+        "tools/list must not create a process"
+    );
 
     let write = running
         .client

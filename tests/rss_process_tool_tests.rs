@@ -1069,22 +1069,6 @@ fn host_environment_secrets_are_not_inherited() {
 }
 
 #[test]
-fn foreground_stdin_is_written_and_closed() {
-    let fixture = Fixture::new("stdin");
-    assert_terminal_eq(
-        &fixture,
-        json!({"argv": ["/bin/cat"], "stdin": "from-stdin\n"}),
-        true,
-        "from-stdin\n",
-        "",
-        Some(0),
-        false,
-        None,
-        1,
-    );
-}
-
-#[test]
 fn foreground_timeout_kills_child_and_grandchild() {
     let fixture = Fixture::new("timeout");
     let marker = fixture.root.join("timeout.pid");
@@ -1952,6 +1936,17 @@ fn foreground_stdin_empty_multibyte_large_and_child_exit_match_native() {
         json!({"argv": ["/bin/cat"], "stdin": ""}),
         true,
         "",
+        "",
+        Some(0),
+        false,
+        None,
+        1,
+    );
+    assert_terminal_eq(
+        &fixture,
+        json!({"argv": ["/bin/cat"], "stdin": "from-stdin\n"}),
+        true,
+        "from-stdin\n",
         "",
         Some(0),
         false,

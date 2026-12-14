@@ -241,25 +241,15 @@ fn chat_public_body_matches_literal_pre_acp_golden_and_preserves_opaque_schema()
         json!(CHAT_ERROR_FEEDBACK),
         "embedded Chat error feedback must be byte-exact"
     );
-}
 
-#[test]
-fn chat_stream_body_matches_literal_pre_acp_golden() {
-    let modules = ["openai_chat.rss", "types.rss", "tool_descriptor.rss"];
-    let fixture = fixture("chat_body.rss", &modules);
-    let body = invoke_text(&fixture, "stream_body", &[request_value(chat_request())]);
+    let stream_body = invoke_text(&first, "stream_body", &[request_value(chat_request())]);
     assert_eq!(
-        body, CHAT_STREAM_PRE_ACP_BODY,
+        stream_body, CHAT_STREAM_PRE_ACP_BODY,
         "streaming Chat body must equal the literal pre-ACP bytes"
     );
-}
 
-#[test]
-fn native_descriptor_schema_matches_literal_pre_acp_canonical_bytes() {
-    let modules = ["openai_chat.rss", "types.rss", "tool_descriptor.rss"];
-    let fixture = fixture("chat_body.rss", &modules);
-    let mut request = chat_request();
-    request["tools"] = json!([{
+    let mut native_request = chat_request();
+    native_request["tools"] = json!([{
         "name": "read_file",
         "description": "native schema",
         "schema": {
@@ -268,52 +258,37 @@ fn native_descriptor_schema_matches_literal_pre_acp_canonical_bytes() {
             "required": ["path"]
         }
     }]);
-
-    let body = invoke_text(
-        &fixture,
+    let native_body = invoke_text(
+        &first,
         "native_descriptor_body",
-        &[request_value(request)],
+        &[request_value(native_request)],
     );
     assert_eq!(
-        body, CHAT_NATIVE_SCHEMA_PRE_ACP_BODY,
+        native_body, CHAT_NATIVE_SCHEMA_PRE_ACP_BODY,
         "native schema objects must retain the pre-ACP sorted bytes"
     );
-}
 
-#[test]
-fn chat_preserves_opaque_schema_escaping_verbatim() {
-    let modules = ["openai_chat.rss", "types.rss", "tool_descriptor.rss"];
-    let fixture = fixture("chat_body.rss", &modules);
-    // `\u00e9` is authored as an escape. Re-encoding the schema would emit the
-    // UTF-8 scalar, so this pins exact opaque bytes rather than just key order.
     let raw = "{\"description\":\"caf\\u00e9\",\"properties\":{\"path\":{\"type\":\"string\"}},\"type\":\"object\"}";
-    let mut request = chat_request();
-    request["tools"][0]["schema_json"] = json!(raw);
-
-    let body = invoke_text(&fixture, "request_body", &[request_value(request)]);
+    let mut opaque_request = chat_request();
+    opaque_request["tools"][0]["schema_json"] = json!(raw);
+    let opaque_body = invoke_text(&first, "request_body", &[request_value(opaque_request)]);
     assert!(
-        body.contains(&format!("\"parameters\":{raw}")),
-        "opaque schema escaping must be spliced verbatim: {body}"
+        opaque_body.contains(&format!("\"parameters\":{raw}")),
+        "opaque schema escaping must be spliced verbatim: {opaque_body}"
     );
-    let parsed: JsonValue = serde_json::from_str(&body).expect("chat body json");
+    let parsed: JsonValue = serde_json::from_str(&opaque_body).expect("chat body json");
     assert_eq!(
         parsed["tools"][0]["function"]["parameters"]["description"],
         json!("caf\u{00e9}")
     );
-}
 
-#[test]
-fn json_text_matches_literal_pre_acp_mcp_argument_bytes() {
-    let modules = ["openai_chat.rss", "types.rss", "tool_descriptor.rss"];
-    let fixture = fixture("chat_body.rss", &modules);
     let value = request_value(json!({
         "z": 1,
         "a": {"y": 2, "b": 3},
         "items": [{"q": 4, "p": 5}],
         "order": [3, 1, 2]
     }));
-
-    let text = invoke_text(&fixture, "json_text", &[value]);
+    let text = invoke_text(&first, "json_text", &[value]);
     assert_eq!(
         text, r#"{"a":{"b":3,"y":2},"items":[{"p":5,"q":4}],"order":[3,1,2],"z":1}"#,
         "agent::json_text must reproduce the pre-ACP sorted bytes"
