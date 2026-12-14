@@ -93,20 +93,39 @@ struct Fixture {
     state: AgentGatewayState,
 }
 
+#[derive(Clone, Copy)]
+enum RunStateFixturePackage {
+    Schema2,
+    SameSchemaRevision,
+}
+
+const SCHEMA2_FIXTURE_PACKAGE: &[RunStateFixturePackage] = &[RunStateFixturePackage::Schema2];
+const SAME_SCHEMA_REVISION_FIXTURE_PACKAGE: &[RunStateFixturePackage] =
+    &[RunStateFixturePackage::SameSchemaRevision];
+
 fn open_managed_run_state_fixture(label: &str) -> Fixture {
-    build_run_state_fixture(label, true)
+    open_managed_run_state_fixture_with_packages(label, &[])
 }
 
-fn build_run_state_fixture(label: &str, managed: bool) -> Fixture {
-    build_run_state_fixture_with_timeout(label, managed, std::time::Duration::from_secs(900))
+fn open_managed_run_state_fixture_with_packages(
+    label: &str,
+    packages: &[RunStateFixturePackage],
+) -> Fixture {
+    build_run_state_fixture_with_packages(
+        label,
+        true,
+        std::time::Duration::from_secs(900),
+        packages,
+    )
 }
 
-fn build_run_state_fixture_with_timeout(
+fn build_run_state_fixture_with_packages(
     label: &str,
     managed: bool,
     run_timeout: std::time::Duration,
+    packages: &[RunStateFixturePackage],
 ) -> Fixture {
-    stage_run_state_fixture(label, managed, run_timeout).open_state()
+    stage_run_state_fixture_with_packages(label, managed, run_timeout, packages).open_state()
 }
 
 /// Durable run-state fixture files without an in-process gateway. Isolated
@@ -163,10 +182,11 @@ impl FixtureFiles {
     }
 }
 
-fn stage_run_state_fixture(
+fn stage_run_state_fixture_with_packages(
     label: &str,
     managed: bool,
     run_timeout: std::time::Duration,
+    extra_packages: &[RunStateFixturePackage],
 ) -> FixtureFiles {
     let root = private_root(label);
     let source = root.join("controlled-source");
@@ -189,71 +209,60 @@ fn stage_run_state_fixture(
         include_bytes!("../rss/tools/types.rss"),
     )
     .unwrap();
-    let directory2 = source.join("package-staterun2");
-    std::fs::create_dir_all(&directory2).unwrap();
-    std::fs::write(
-        directory2.join("manifest.yaml"),
-        state_manifest("org.rustscript.test.staterun", 2, Some("migrate"), "[]")
-            .replace("version: 1.0.0", "version: 2.0.0"),
-    )
-    .unwrap();
-    std::fs::write(
-        directory2.join("run.rss"),
-        state_run_source(RUN_STATE_SOURCE),
-    )
-    .unwrap();
-    std::fs::write(directory2.join("migrate.rss"), MIGRATION_SOURCE).unwrap();
-    std::fs::write(
-        directory2.join("catalog.rss"),
-        include_bytes!("../rss/tools/types.rss"),
-    )
-    .unwrap();
     let signer = PackageStore::open(root.join(".sign")).unwrap();
     let signature = pair.sign(&signer.signature_payload(&directory).unwrap());
     std::fs::write(directory.join("signature.ed25519"), signature.as_ref()).unwrap();
-    let signature2 = pair.sign(&signer.signature_payload(&directory2).unwrap());
-    std::fs::write(directory2.join("signature.ed25519"), signature2.as_ref()).unwrap();
-    let directory3 = source.join("package-staterun3");
-    std::fs::create_dir_all(&directory3).unwrap();
-    std::fs::write(
-        directory3.join("manifest.yaml"),
-        state_manifest("org.rustscript.test.staterun", 3, None, "")
-            .replace("version: 1.0.0", "version: 3.0.0"),
-    )
-    .unwrap();
-    std::fs::write(
-        directory3.join("run.rss"),
-        state_run_source(RUN_STATE_SOURCE),
-    )
-    .unwrap();
-    std::fs::write(
-        directory3.join("catalog.rss"),
-        include_bytes!("../rss/tools/types.rss"),
-    )
-    .unwrap();
-    let signature3 = pair.sign(&signer.signature_payload(&directory3).unwrap());
-    std::fs::write(directory3.join("signature.ed25519"), signature3.as_ref()).unwrap();
-    // Same package id and same session schema, different artifact revision.
-    let directory1b = source.join("package-staterun1b");
-    std::fs::create_dir_all(&directory1b).unwrap();
-    std::fs::write(
-        directory1b.join("manifest.yaml"),
-        state_manifest("org.rustscript.test.staterun", 1, None, "")
-            .replace("version: 1.0.0", "version: 1.1.0"),
-    )
-    .unwrap();
-    std::fs::write(
-        directory1b.join("run.rss"),
-        state_run_source(RUN_STATE_SOURCE),
-    )
-    .unwrap();
-    std::fs::write(
-        directory1b.join("catalog.rss"),
-        include_bytes!("../rss/tools/types.rss"),
-    )
-    .unwrap();
-    let signature1b = pair.sign(&signer.signature_payload(&directory1b).unwrap());
-    std::fs::write(directory1b.join("signature.ed25519"), signature1b.as_ref()).unwrap();
+    for package in extra_packages {
+        match *package {
+            RunStateFixturePackage::Schema2 => {
+                let directory2 = source.join("package-staterun2");
+                std::fs::create_dir_all(&directory2).unwrap();
+                std::fs::write(
+                    directory2.join("manifest.yaml"),
+                    state_manifest("org.rustscript.test.staterun", 2, Some("migrate"), "[]")
+                        .replace("version: 1.0.0", "version: 2.0.0"),
+                )
+                .unwrap();
+                std::fs::write(
+                    directory2.join("run.rss"),
+                    state_run_source(RUN_STATE_SOURCE),
+                )
+                .unwrap();
+                std::fs::write(directory2.join("migrate.rss"), MIGRATION_SOURCE).unwrap();
+                std::fs::write(
+                    directory2.join("catalog.rss"),
+                    include_bytes!("../rss/tools/types.rss"),
+                )
+                .unwrap();
+                let signature2 = pair.sign(&signer.signature_payload(&directory2).unwrap());
+                std::fs::write(directory2.join("signature.ed25519"), signature2.as_ref()).unwrap();
+            }
+            RunStateFixturePackage::SameSchemaRevision => {
+                // Same package id and session schema, different artifact revision.
+                let directory1b = source.join("package-staterun1b");
+                std::fs::create_dir_all(&directory1b).unwrap();
+                std::fs::write(
+                    directory1b.join("manifest.yaml"),
+                    state_manifest("org.rustscript.test.staterun", 1, None, "")
+                        .replace("version: 1.0.0", "version: 1.1.0"),
+                )
+                .unwrap();
+                std::fs::write(
+                    directory1b.join("run.rss"),
+                    state_run_source(RUN_STATE_SOURCE),
+                )
+                .unwrap();
+                std::fs::write(
+                    directory1b.join("catalog.rss"),
+                    include_bytes!("../rss/tools/types.rss"),
+                )
+                .unwrap();
+                let signature1b = pair.sign(&signer.signature_payload(&directory1b).unwrap());
+                std::fs::write(directory1b.join("signature.ed25519"), signature1b.as_ref())
+                    .unwrap();
+            }
+        }
+    }
     let (home, workspace) = workspace_home(&root);
     let db = root.join("gateway.sqlite");
     let token = uuid::Uuid::new_v4().to_string();
@@ -1681,10 +1690,11 @@ async fn create_session(http: &Http, token: &str) -> String {
 /// release the lease, and succeed on retry.
 #[tokio::test(flavor = "multi_thread")]
 async fn same_schema_admission_does_not_wait_for_nonterminal_run() {
-    let fixture = build_run_state_fixture_with_timeout(
+    let fixture = build_run_state_fixture_with_packages(
         "t12-same-schema-nonblocking",
         true,
         std::time::Duration::from_secs(10),
+        SCHEMA2_FIXTURE_PACKAGE,
     );
     let http = Http::bind(fixture.state.clone()).await;
     run_state_plugin(&http, &fixture.token).await;
@@ -1855,7 +1865,10 @@ async fn same_schema_admission_does_not_wait_for_nonterminal_run() {
 /// preparation and commit fails closed (separate assertion below).
 #[tokio::test(flavor = "multi_thread")]
 async fn same_schema_new_artifact_reuses_live_root_and_fails_closed_on_schema_switch() {
-    let fixture = open_managed_run_state_fixture("t12-same-schema-artifact-upgrade");
+    let fixture = open_managed_run_state_fixture_with_packages(
+        "t12-same-schema-artifact-upgrade",
+        SAME_SCHEMA_REVISION_FIXTURE_PACKAGE,
+    );
     let http = Http::bind(fixture.state.clone()).await;
     let graph1 = run_state_plugin(&http, &fixture.token).await;
     let session_id = create_session(&http, &fixture.token).await;
@@ -1992,7 +2005,10 @@ async fn same_schema_new_artifact_reuses_live_root_and_fails_closed_on_schema_sw
 #[cfg(feature = "workspace-io-fault")]
 #[tokio::test(flavor = "multi_thread")]
 async fn same_schema_guard_fails_closed_on_real_schema_switch_before_commit() {
-    let fixture = open_managed_run_state_fixture("t12-guard-schema-switch-failclosed");
+    let fixture = open_managed_run_state_fixture_with_packages(
+        "t12-guard-schema-switch-failclosed",
+        SCHEMA2_FIXTURE_PACKAGE,
+    );
     let http = Http::bind(fixture.state.clone()).await;
     let graph1 = run_state_plugin(&http, &fixture.token).await;
     assert!(!graph1.is_empty());
@@ -2452,7 +2468,8 @@ async fn lease_linearization_case(fixture_label: &str, mode: LeaseCaseMode) -> L
         }
     }
 
-    let fixture = open_managed_run_state_fixture(fixture_label);
+    let fixture =
+        open_managed_run_state_fixture_with_packages(fixture_label, SCHEMA2_FIXTURE_PACKAGE);
     let http = Http::bind(fixture.state.clone()).await;
     let _graph1 = run_state_plugin(&http, &fixture.token).await;
     let session_id = create_session(&http, &fixture.token).await;
@@ -3256,7 +3273,10 @@ async fn maintenance_wait_failure_cleanup_terminalizes_after_status_read_error()
 #[cfg(feature = "workspace-io-fault")]
 #[tokio::test(flavor = "multi_thread")]
 async fn abandoned_migration_candidates_are_bounded_and_protected() {
-    let fixture = open_managed_run_state_fixture("t12-candidate-settle");
+    let fixture = open_managed_run_state_fixture_with_packages(
+        "t12-candidate-settle",
+        SCHEMA2_FIXTURE_PACKAGE,
+    );
     let http = Http::bind(fixture.state.clone()).await;
     run_state_plugin(&http, &fixture.token).await;
     let session_id = create_session(&http, &fixture.token).await;
@@ -3448,7 +3468,8 @@ async fn abandoned_migration_candidates_are_bounded_and_protected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn session_schema_switch_waits_under_lease_without_blocking_other_sessions() {
-    let fixture = open_managed_run_state_fixture("t12-session-switch");
+    let fixture =
+        open_managed_run_state_fixture_with_packages("t12-session-switch", SCHEMA2_FIXTURE_PACKAGE);
     let http = Http::bind(fixture.state.clone()).await;
     let graph1 = run_state_plugin(&http, &fixture.token).await;
     assert!(!graph1.is_empty());
@@ -4206,7 +4227,10 @@ async fn checkpoint_waits_for_state_writer_busy_then_succeeds_after_settle() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn admission_migrates_each_real_branch_only_on_its_own_commit() {
-    let fixture = open_managed_run_state_fixture("t12-admission-dual-branch");
+    let fixture = open_managed_run_state_fixture_with_packages(
+        "t12-admission-dual-branch",
+        SCHEMA2_FIXTURE_PACKAGE,
+    );
     let http = Http::bind(fixture.state.clone()).await;
     let graph1 = run_state_plugin(&http, &fixture.token).await;
     let (status, session) = http
@@ -4515,7 +4539,10 @@ async fn managed_commit_guard_failure_rolls_back_state_root_binding_and_receipt(
 #[cfg(feature = "workspace-io-fault")]
 #[tokio::test(flavor = "multi_thread")]
 async fn admission_failure_after_prepare_keeps_root_and_binding_values() {
-    let fixture = open_managed_run_state_fixture("t12-admission-failure-boundary");
+    let fixture = open_managed_run_state_fixture_with_packages(
+        "t12-admission-failure-boundary",
+        SCHEMA2_FIXTURE_PACKAGE,
+    );
     let http = Http::bind(fixture.state.clone()).await;
     run_state_plugin(&http, &fixture.token).await;
     let (status, session) = http
@@ -4662,10 +4689,11 @@ async fn admission_failure_after_prepare_keeps_root_and_binding_values() {
 #[cfg(feature = "workspace-io-fault")]
 #[tokio::test(flavor = "multi_thread")]
 async fn migration_crash_before_commit_keeps_root_and_binding_across_process_reopen() {
-    let files = stage_run_state_fixture(
+    let files = stage_run_state_fixture_with_packages(
         "t12-process-crash-reopen",
         true,
         std::time::Duration::from_secs(900),
+        SCHEMA2_FIXTURE_PACKAGE,
     );
     let _cleanup = T12RelocatedRoot(files.root.clone());
     let evidence_dir =
@@ -5488,7 +5516,10 @@ async fn invocation_state_lives_only_for_its_call_and_never_becomes_durable() {
 async fn stale_collector_snapshot_cannot_delete_prepared_candidate() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let fixture = open_managed_run_state_fixture("t12-r2a-stale-snapshot");
+    let fixture = open_managed_run_state_fixture_with_packages(
+        "t12-r2a-stale-snapshot",
+        SCHEMA2_FIXTURE_PACKAGE,
+    );
     let http = Http::bind(fixture.state.clone()).await;
     let _graph1 = run_state_plugin(&http, &fixture.token).await;
     let session_id = create_session(&http, &fixture.token).await;
@@ -5649,7 +5680,10 @@ async fn stale_collector_snapshot_cannot_delete_prepared_candidate() {
 #[cfg(feature = "workspace-io-fault")]
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_put_reply_is_bounded_by_the_pre_put_candidate_owner() {
-    let fixture = open_managed_run_state_fixture("t12-r2b-unknown-put");
+    let fixture = open_managed_run_state_fixture_with_packages(
+        "t12-r2b-unknown-put",
+        SCHEMA2_FIXTURE_PACKAGE,
+    );
     let http = Http::bind(fixture.state.clone()).await;
     let _graph1 = run_state_plugin(&http, &fixture.token).await;
     let session_id = create_session(&http, &fixture.token).await;
@@ -5758,7 +5792,10 @@ async fn unknown_put_reply_is_bounded_by_the_pre_put_candidate_owner() {
 #[cfg(feature = "workspace-io-fault")]
 #[tokio::test(flavor = "multi_thread")]
 async fn collector_failure_backpressures_new_candidates_and_recovers() {
-    let fixture = open_managed_run_state_fixture("t12-r2b-collector-error");
+    let fixture = open_managed_run_state_fixture_with_packages(
+        "t12-r2b-collector-error",
+        SCHEMA2_FIXTURE_PACKAGE,
+    );
     let http = Http::bind(fixture.state.clone()).await;
     let _graph1 = run_state_plugin(&http, &fixture.token).await;
     let session_id = create_session(&http, &fixture.token).await;
@@ -5900,7 +5937,7 @@ struct R2ABase {
 
 #[cfg(feature = "workspace-io-fault")]
 async fn r2a_base(label: &str) -> R2ABase {
-    let fixture = open_managed_run_state_fixture(label);
+    let fixture = open_managed_run_state_fixture_with_packages(label, SCHEMA2_FIXTURE_PACKAGE);
     let http = Arc::new(Http::bind(fixture.state.clone()).await);
     run_state_plugin(&http, &fixture.token).await;
     let persistence = fixture.state.persistence().unwrap();
@@ -7456,7 +7493,8 @@ async fn f411_quiet_collector_failure_after_newer_success_is_ignored() {
 async fn f412_trusted_switch_abandon_is_bounded_by_dirty_sweep() {
     use std::sync::Mutex as StdMutex;
 
-    let fixture = open_managed_run_state_fixture("f411-f2-switch");
+    let fixture =
+        open_managed_run_state_fixture_with_packages("f411-f2-switch", SCHEMA2_FIXTURE_PACKAGE);
     let http = Http::bind(fixture.state.clone()).await;
     let _graph1 = run_state_plugin(&http, &fixture.token).await;
     let session_id = create_session(&http, &fixture.token).await;

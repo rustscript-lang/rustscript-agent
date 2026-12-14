@@ -24,7 +24,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -225,38 +225,22 @@ pub fn probe_instruction_prepared(start: PkceStartResult) -> PkceSessionResult {
 }
 "#;
 
-fn runner_bundle() -> AuthEntryRunner {
-    use rustscript_vm::{
-        CompileSourceFileOptions, SourceFlavor, compile_source_at_path_with_flavor_and_options,
-    };
-    let catalog = auth_host_catalog();
-    let mut options =
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
-    options.set_module_override_source(
-        "/__rustscript_agent_auth_bundle__/rss/auth/pkce_session.rss",
-        include_str!("../rss/auth/pkce_session.rss"),
-    );
-    options.set_module_override_source(
-        "/__rustscript_agent_auth_bundle__/rss/auth/pkce_instruction_session.rss",
-        include_str!("../rss/auth/pkce_instruction_session.rss"),
-    );
-    compile_source_at_path_with_flavor_and_options(
-        "/__rustscript_agent_auth_bundle__/rss/auth/pkce_instruction_runner.rss",
-        RUNNER_SOURCE,
-        SourceFlavor::RustScript,
-        options,
-    )
-    .expect("compile real closed-runner caller with detailed diagnostic");
-    let sources = [
-        (RUNNER_ENTRY, RUNNER_SOURCE),
-        (SESSION, include_str!("../rss/auth/pkce_session.rss")),
-        (
-            INSTRUCTION,
-            include_str!("../rss/auth/pkce_instruction_session.rss"),
-        ),
-    ];
-    AuthEntryRunner::from_bundle(RUNNER_ENTRY, &sources)
-        .expect("compile actual closed three-source instruction-session bundle")
+/// The closed bundle compile is the authoritative type/catalog witness; its
+/// immutable runner is shared while each invocation keeps fresh runtime state.
+fn runner_bundle() -> &'static AuthEntryRunner {
+    static RUNNER: OnceLock<AuthEntryRunner> = OnceLock::new();
+    RUNNER.get_or_init(|| {
+        let sources = [
+            (RUNNER_ENTRY, RUNNER_SOURCE),
+            (SESSION, include_str!("../rss/auth/pkce_session.rss")),
+            (
+                INSTRUCTION,
+                include_str!("../rss/auth/pkce_instruction_session.rss"),
+            ),
+        ];
+        AuthEntryRunner::from_bundle(RUNNER_ENTRY, &sources)
+            .expect("compile actual closed three-source instruction-session bundle")
+    })
 }
 
 fn inspect_vm() -> Vm {
@@ -264,30 +248,38 @@ fn inspect_vm() -> Vm {
         CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, VmStatus,
         compile_source_at_path_with_flavor_and_options,
     };
-    let catalog = auth_host_catalog();
-    let mut options =
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
-    options.set_module_override_source(
-        "/__rustscript_agent_auth_bundle__/rss/auth/pkce_session.rss",
-        include_str!("../rss/auth/pkce_session.rss"),
-    );
-    let instruction_source = format!(
-        "{}{}",
-        include_str!("../rss/auth/pkce_instruction_session.rss"),
-        INSTRUCTION_PROBE_EXPORTS
-    );
-    options.set_module_override_source(
-        "/__rustscript_agent_auth_bundle__/rss/auth/pkce_instruction_session.rss",
-        instruction_source,
-    );
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        "/__rustscript_agent_auth_bundle__/rss/auth/pkce_instruction_inspect.rss",
-        INSPECT_SOURCE,
-        SourceFlavor::RustScript,
-        options,
-    )
-    .expect("compile actual instruction session with the production catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    static CONTEXT: OnceLock<(
+        Arc<rustscript_vm::HostApiCatalog>,
+        Arc<rustscript_vm::Program>,
+    )> = OnceLock::new();
+    let (catalog, program) = CONTEXT.get_or_init(|| {
+        let catalog = auth_host_catalog();
+        let mut options =
+            CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
+        options.set_module_override_source(
+            "/__rustscript_agent_auth_bundle__/rss/auth/pkce_session.rss",
+            include_str!("../rss/auth/pkce_session.rss"),
+        );
+        let instruction_source = format!(
+            "{}{}",
+            include_str!("../rss/auth/pkce_instruction_session.rss"),
+            INSTRUCTION_PROBE_EXPORTS
+        );
+        options.set_module_override_source(
+            "/__rustscript_agent_auth_bundle__/rss/auth/pkce_instruction_session.rss",
+            instruction_source,
+        );
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            "/__rustscript_agent_auth_bundle__/rss/auth/pkce_instruction_inspect.rss",
+            INSPECT_SOURCE,
+            SourceFlavor::RustScript,
+            options,
+        )
+        .expect("compile actual instruction session with the production catalog");
+        (catalog, Arc::new(compiled.program))
+    });
+    let catalog = Arc::clone(catalog);
+    let mut vm = Vm::new_shared(Arc::clone(program));
     let mut registry = HostFunctionRegistry::restricted();
     let registration_home = TempHome::new("registration");
     let registration_host = AuthHost::new_for_login(
@@ -723,7 +715,7 @@ fn manual_mode_real_runner_enqueues_before_finish_and_closes_family() {
     let server = serve_queue(receiver, Some(writer), 1);
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let result = run_public(
-        &runner,
+        runner,
         &home,
         "manual",
         Arc::new(NoopBrowser),
@@ -769,7 +761,7 @@ fn none_mode_real_runner_enqueues_before_finish_and_closes_family() {
     let server = serve_queue(receiver, Some(writer), 1);
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let result = run_public(
-        &runner,
+        runner,
         &home,
         "none",
         Arc::new(NoopBrowser),
@@ -804,7 +796,7 @@ fn browser_transport_failure_single_manual_fallback_succeeds_and_delivers() {
     let server = serve_queue(receiver, Some(writer), 1);
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let result = run_public(
-        &runner,
+        runner,
         &home,
         "fallback",
         Arc::new(browser),
@@ -1314,7 +1306,7 @@ fn sanitized_public_report_carries_no_raw_material() {
     let server = serve_queue(receiver, Some(writer), 1);
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let result = run_public(
-        &runner,
+        runner,
         &home,
         "manual",
         Arc::new(NoopBrowser),
