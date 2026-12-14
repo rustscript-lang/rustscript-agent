@@ -1,7 +1,10 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -22,6 +25,7 @@ use rustscript_vm::{
 
 const ACCESS_SECRET: &str = "SYNTHETIC_TOKEN_METADATA_ACCESS_DO_NOT_OUTPUT";
 const REFRESH_SECRET: &str = "SYNTHETIC_TOKEN_METADATA_REFRESH_DO_NOT_OUTPUT";
+static TOKEN_METADATA_PROGRAM_COMPILE_CALLS: AtomicUsize = AtomicUsize::new(0);
 const TEST_ADAPTER: &str = r#"
 use config;
 use auth;
@@ -209,23 +213,54 @@ fn token_response_body(
     format!("{{{}}}", fields.join(","))
 }
 
+fn shared_auth_catalog() -> &'static Arc<rustscript_vm::HostApiCatalog> {
+    static CATALOG: std::sync::OnceLock<Arc<rustscript_vm::HostApiCatalog>> =
+        std::sync::OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn cached_token_metadata_program() -> (
+    Arc<rustscript_vm::HostApiCatalog>,
+    Arc<rustscript_vm::Program>,
+) {
+    // This cache has one fixed source adapter, catalog and default compile options.
+    // Homes, transports, cancellation limits and VMs remain per invocation.
+    static CONTEXT: std::sync::OnceLock<(
+        Arc<rustscript_vm::HostApiCatalog>,
+        Arc<rustscript_vm::Program>,
+    )> = std::sync::OnceLock::new();
+    let (catalog, program) = CONTEXT.get_or_init(|| {
+        let module_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/token_metadata.rss");
+        let mut source = fs::read_to_string(&module_path).expect("RSS token metadata source");
+        source.push_str(TEST_ADAPTER);
+        let catalog = Arc::clone(shared_auth_catalog());
+        let options =
+            CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
+        TOKEN_METADATA_PROGRAM_COMPILE_CALLS.fetch_add(1, Ordering::SeqCst);
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &module_path,
+            &source,
+            SourceFlavor::RustScript,
+            options,
+        )
+        .unwrap_or_else(|error| panic!("compile real token metadata RSS: {error}"));
+        (catalog, Arc::new(compiled.program))
+    });
+    assert!(
+        Arc::ptr_eq(catalog, shared_auth_catalog()),
+        "token metadata registration must use the pinned compile catalog"
+    );
+    (Arc::clone(catalog), Arc::clone(program))
+}
+
 fn compile_vm(
     home: &FixtureHome,
     transport: Arc<ScriptedHttpsTransport>,
     clock_ms: u64,
 ) -> (Vm, AuthHost, Value) {
-    let module_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/token_metadata.rss");
-    let mut source = fs::read_to_string(&module_path).expect("RSS token metadata source");
-    source.push_str(TEST_ADAPTER);
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &module_path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .unwrap_or_else(|error| panic!("compile real token metadata RSS: {error}"));
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let (catalog, program) = cached_token_metadata_program();
+    let mut vm = Vm::new_shared(program);
     let oauth = Arc::new(OAuthHost::new(
         transport,
         Arc::new(ScriptedCallback::new()),
@@ -241,7 +276,7 @@ fn compile_vm(
     .with_oauth_host(oauth);
     let mut registry = HostFunctionRegistry::restricted();
     auth.register(&mut registry, catalog.as_ref())
-        .expect("register actual auth host catalog");
+        .expect("register exact cached auth catalog");
     registry
         .bind_vm_cached(&mut vm)
         .expect("bind restricted production registry");
@@ -349,6 +384,11 @@ fn invalid_selected_expiry_and_token_type_fields_fail_closed() {
         let output = run_fixture(200, &body, 1_900_000_000_123, selected_intent(), 2);
         assert_failure(&output, "invalid_token_metadata");
     }
+    assert_eq!(
+        TOKEN_METADATA_PROGRAM_COMPILE_CALLS.load(Ordering::SeqCst),
+        1,
+        "the eleven business cases reuse only the immutable token metadata program"
+    );
 }
 
 #[test]

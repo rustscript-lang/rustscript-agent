@@ -24,7 +24,10 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -33,6 +36,8 @@ const GENERATION: i64 = 4;
 const STREAM_PATH: &str = "/oauth/token";
 const RESPONSE_SECRET: &str = "STREAM_RESPONSE_ACCESS_PRIVATE_7a3f";
 const READ_BODY_SECRET: &str = "STREAM_RAW_BODY_PRIVATE_0c91";
+
+static SANITIZED_STREAM_PROGRAM_COMPILES: AtomicUsize = AtomicUsize::new(0);
 
 enum Injected {
     Chunk(Vec<u8>),
@@ -212,18 +217,33 @@ fn option_field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     }
 }
 
+fn shared_auth_catalog() -> &'static Arc<rustscript_vm::HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<rustscript_vm::HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
 fn fixture_vm(host: &AuthHost, catalog: &rustscript_vm::HostApiCatalog) -> Vm {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/auth_sanitized_stream/main.rss");
-    let source = fs::read_to_string(&path).expect("real sanitized stream RSS fixture");
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::new(catalog.clone())),
-    )
-    .expect("compile real sanitized stream RSS against exact auth catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let shared_catalog = shared_auth_catalog();
+    assert!(
+        std::ptr::eq(catalog, shared_catalog.as_ref()),
+        "sanitized stream program must use the exact cached auth catalog"
+    );
+    static PROGRAM: OnceLock<Arc<rustscript_vm::Program>> = OnceLock::new();
+    let program = Arc::clone(PROGRAM.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/auth_sanitized_stream/main.rss");
+        let source = fs::read_to_string(&path).expect("real sanitized stream RSS fixture");
+        SANITIZED_STREAM_PROGRAM_COMPILES.fetch_add(1, Ordering::SeqCst);
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(shared_catalog)),
+        )
+        .expect("compile real sanitized stream RSS against exact auth catalog");
+        Arc::new(compiled.program)
+    }));
+    let mut vm = Vm::new_shared(program);
     let mut registry = HostFunctionRegistry::restricted();
     host.register(&mut registry, catalog)
         .expect("register exact auth catalog");
@@ -259,7 +279,7 @@ fn native_host_with_clock(
             clock_trait,
             Arc::new(ScriptedCancel::new()),
         )));
-    (host, auth_host_catalog(), clock)
+    (host, Arc::clone(shared_auth_catalog()), clock)
 }
 
 fn native_host(
@@ -269,6 +289,43 @@ fn native_host(
 ) -> (AuthHost, Arc<rustscript_vm::HostApiCatalog>) {
     let (host, catalog, _clock) = native_host_with_clock(home, cancellation, transport);
     (host, catalog)
+}
+
+#[test]
+fn sanitized_stream_program_is_compiled_once_for_fresh_vms() {
+    let first_home = PrivateHome::new();
+    let (first_transport, first_state) = event_stream(200, vec![Injected::Eof]);
+    let first_cancellation = RunCancellation::with_timeout(Duration::from_secs(30));
+    let (first_host, first_catalog) = native_host(&first_home, first_cancellation, first_transport);
+    let mut first_vm = fixture_vm(&first_host, first_catalog.as_ref());
+
+    let second_home = PrivateHome::new();
+    let (second_transport, second_state) = event_stream(200, vec![Injected::Eof]);
+    let second_cancellation = RunCancellation::with_timeout(Duration::from_secs(30));
+    let (second_host, second_catalog) =
+        native_host(&second_home, second_cancellation, second_transport);
+    let mut second_vm = fixture_vm(&second_host, second_catalog.as_ref());
+
+    assert_eq!(
+        SANITIZED_STREAM_PROGRAM_COMPILES.load(Ordering::SeqCst),
+        1,
+        "the immutable RSS program should compile once while both VMs stay fresh"
+    );
+    assert_ne!(
+        first_home.0, second_home.0,
+        "each VM has a private auth home"
+    );
+    assert!(
+        !Arc::ptr_eq(&first_state, &second_state),
+        "each VM keeps an independent streaming transport and counters"
+    );
+    assert_eq!(first_vm.host_context().resource_count(), 0);
+    assert_eq!(second_vm.host_context().resource_count(), 0);
+
+    let _first_policy = bind_policy(&first_host, &mut first_vm);
+    let _second_policy = bind_policy(&second_host, &mut second_vm);
+    assert_eq!(locked(&first_state).starts, 0);
+    assert_eq!(locked(&second_state).starts, 0);
 }
 
 fn bind_policy(host: &AuthHost, vm: &mut Vm) -> Value {

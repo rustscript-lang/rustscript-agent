@@ -1329,14 +1329,6 @@ fn loop_absent_or_empty_coding_prompt_emits_no_system_message() {
     }
 }
 
-#[test]
-fn loop_fixture_context_deserializes() {
-    let context = read_fixture("loop_context.json");
-    assert_eq!(context["model"], json!("test-model"));
-    assert_eq!(context["limits"]["max_turns"], json!(3));
-    assert_eq!(context["config"]["parallel"], json!(false));
-}
-
 #[derive(Default)]
 struct VecSink {
     events: Vec<Value>,
@@ -1401,20 +1393,19 @@ fn msg_tool_result(ordinal: i64, call_id: &str) -> JsonValue {
 #[test]
 fn compact_plan_selects_prefix_and_keeps_tail() {
     let runner = compact_runner();
-    let plan = decide(
-        &runner,
-        compact_context(
-            json!([
-                msg_user(1, "hello"),
-                msg_tool_call(2, "call-1"),
-                msg_tool_result(3, "call-1"),
-                msg_assistant(4, "done"),
-                msg_user(5, "next")
-            ]),
-            4,
-            2,
-        ),
+    let context = read_fixture("compaction_context.json");
+    assert_eq!(context["session_id"], json!("session-1"));
+    assert_eq!(context["generation"], json!(1));
+    assert_eq!(
+        context["messages"]
+            .as_array()
+            .expect("fixture messages")
+            .len(),
+        5
     );
+    assert_eq!(context["config"]["max_context_messages"], json!(4));
+    assert_eq!(context["config"]["retained_tail"], json!(2));
+    let plan = decide(&runner, context);
     assert_eq!(plan["kind"], json!("compact.plan"));
     // 5 messages, window 4, tail 2: the compacted prefix is ordinals 1..3;
     // the retained tail is every message after ordinal 3 (the storage
@@ -1615,28 +1606,6 @@ fn compact_fail_command_builds_typed_payload() {
         json!("commit guard rejected the compaction")
     );
     assert_eq!(payload["completed_at_ms"], json!(1000));
-}
-
-#[test]
-fn compact_fixture_context_deserializes() {
-    let context = read_fixture("compaction_context.json");
-    assert_eq!(context["session_id"], json!("session-1"));
-    assert_eq!(context["generation"], json!(1));
-    assert_eq!(
-        context["messages"]
-            .as_array()
-            .expect("fixture messages")
-            .len(),
-        5
-    );
-    assert_eq!(context["config"]["max_context_messages"], json!(4));
-    assert_eq!(context["config"]["retained_tail"], json!(2));
-    // The fixture is a valid plan input.
-    let runner = compact_runner();
-    let plan = decide(&runner, context);
-    assert_eq!(plan["kind"], json!("compact.plan"));
-    assert_eq!(plan["source_end_ordinal"], json!(3));
-    assert_eq!(plan["retained_tail_ordinal"], json!(3));
 }
 
 // ---------------------------------------------------------------------------

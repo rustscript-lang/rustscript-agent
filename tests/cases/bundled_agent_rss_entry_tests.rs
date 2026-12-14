@@ -3,7 +3,15 @@
 use rustscript_agent::{AgentConfig, AgentRunner};
 use rustscript_vm::Value as VmValue;
 use serde_json::{Value as JsonValue, json};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+static SOURCE_POLICY_RUNNER_COMPILE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 fn json_to_vm(value: &JsonValue) -> VmValue {
     match value {
@@ -56,11 +64,18 @@ fn vm_to_json(value: &VmValue) -> JsonValue {
     }
 }
 
+fn source_policy_runner() -> &'static AgentRunner {
+    static RUNNER: OnceLock<AgentRunner> = OnceLock::new();
+    RUNNER.get_or_init(|| {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/source_policy.rss");
+        SOURCE_POLICY_RUNNER_COMPILE_CALLS.fetch_add(1, Ordering::SeqCst);
+        AgentRunner::from_file(source, AgentConfig::default())
+            .unwrap_or_else(|error| panic!("compile source policy RSS: {error}"))
+    })
+}
+
 fn decide(context: JsonValue) -> JsonValue {
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/source_policy.rss");
-    let runner = AgentRunner::from_file(source, AgentConfig::default())
-        .unwrap_or_else(|error| panic!("compile source policy RSS: {error}"));
-    let result = runner
+    let result = source_policy_runner()
         .run_with_context(json_to_vm(&context))
         .unwrap_or_else(|error| panic!("run source policy RSS: {error:?}"));
     vm_to_json(&result)
@@ -100,6 +115,11 @@ fn absent_and_null_source_select_bundled_coding() {
     assert_eq!(
         decide(json!({"source": null, "legacy_script": null})),
         expected
+    );
+    assert_eq!(
+        SOURCE_POLICY_RUNNER_COMPILE_CALLS.load(Ordering::SeqCst),
+        1,
+        "separate source-policy decisions run through one immutable RSS runner"
     );
 }
 

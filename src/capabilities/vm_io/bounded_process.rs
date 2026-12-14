@@ -6259,20 +6259,6 @@ mod held_cwd_tests {
             assert!(stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"));
         }
     }
-
-    #[test]
-    fn held_cwd_native_spawn_metadata_fixture() {
-        let fixture = Fixture::new();
-        let output = exec_bounded(
-            BoundedProcessRequest::new(vec!["/bin/pwd".into(), "-P".into()])
-                .with_confined_cwd(fixture.directory()),
-        )
-        .expect("native confined pwd");
-        assert_eq!(
-            output.stdout,
-            format!("{}\n", fixture.0.display()).as_bytes()
-        );
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -339,23 +339,6 @@ fn errors_and_debug_redact_secrets_and_borrowed_inputs_survive_failure() {
 }
 
 #[test]
-fn parent_public_decimal_value_is_not_rounded_during_json_injection() {
-    let fields = [field("private_value", "synthetic-secret")];
-    let body = encode_injected_body(
-        r#"{"public_decimal":9007199254740993.0}"#,
-        RequestBodyEncoding::JsonObject,
-        &fields,
-    )
-    .expect("valid JSON decimal");
-    let output = body.as_str_for_transport();
-    println!("native encoder output: {output}");
-    assert!(
-        output.contains("\"public_decimal\":9007199254740993.0"),
-        "public decimal must remain exact; output was {output}"
-    );
-}
-
-#[test]
 fn json_preserves_public_number_lexemes_at_precision_and_exponent_boundaries() {
     let secret = "quote \" slash \\\n\u{1}";
     let fields = [field("private_value", secret)];

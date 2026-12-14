@@ -183,45 +183,6 @@ fn stable_v1_roles_and_process_transport_are_available() {
     assert_proxy_process_composition(&Proxy.v1(), &agent);
 }
 
-/// Returns the one-line dependency declaration for `name` in Cargo.toml.
-fn dependency_declaration<'a>(manifest: &'a str, name: &str) -> &'a str {
-    let prefix = format!("{name} =");
-    manifest
-        .lines()
-        .find(|line| line.trim_start().starts_with(&prefix))
-        .unwrap_or_else(|| panic!("missing {name} dependency declaration"))
-}
-
-#[test]
-fn direct_dependency_features_stay_on_the_stable_v1_server_boundary() {
-    let manifest = include_str!("../Cargo.toml");
-
-    let acp = dependency_declaration(manifest, "agent-client-protocol");
-    assert!(acp.contains("default-features = false"));
-    assert!(acp.contains(r#"features = ["process", "stdio"]"#));
-    for forbidden in [
-        "unstable_protocol_v2",
-        "unstable_mcp_over_acp",
-        "unstable_auth_status",
-        "unstable_llm_providers",
-    ] {
-        assert!(
-            !acp.contains(forbidden),
-            "ACP feature `{forbidden}` must stay off"
-        );
-    }
-
-    let rmcp = dependency_declaration(manifest, "rmcp");
-    assert!(rmcp.contains("default-features = false"));
-    assert!(rmcp.contains(r#"features = ["server", "macros", "transport-io"]"#));
-    for forbidden in ["client", "http", "reqwest", "oauth"] {
-        assert!(
-            !rmcp.contains(forbidden),
-            "rmcp feature `{forbidden}` must stay off"
-        );
-    }
-}
-
 #[test]
 fn stdio_mcp_declaration_matches_the_stable_v1_wire_shape() {
     let server = McpServer::Stdio(

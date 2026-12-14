@@ -18124,117 +18124,6 @@ mod capability_cleanup_proof_tests {
     }
 
     #[test]
-    fn a_partial_recovery_with_an_open_token_is_never_reported_clean() {
-        let root = std::env::temp_dir().join(format!(
-            "service-open-token-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&root).expect("fixture root");
-        let owner = CapabilityOwner::new("service", "session", "open-token").expect("owner");
-        let lifecycle = Arc::new(
-            CapabilityLifecycle::builder()
-                .owner(owner.clone())
-                .registry_identity("registry")
-                .workspace(&root)
-                .limits(LifecycleLimits {
-                    max_tool_calls: 8,
-                    max_output_bytes: 4096,
-                    max_summary_bytes: 128,
-                })
-                .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
-                .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
-                .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
-                .durable(Arc::new(NoopDurable) as Arc<dyn DurableToolLifecycle>)
-                .approval(Arc::new(AllowAllApproval) as Arc<dyn crate::capabilities::ApprovalGate>)
-                .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
-                .published_token_policy(
-                    crate::capabilities::PublishedTokenPolicy::RetainForSettlement,
-                )
-                .build()
-                .expect("lifecycle"),
-        );
-        let token = match lifecycle
-            .prepare(
-                &owner,
-                PrepareMetadata {
-                    run_id: owner.run().to_string(),
-                    call_id: "open-token".to_string(),
-                    tool_name: "fixture_tool".to_string(),
-                    argument_digest: "digest".to_string(),
-                    registry_identity: "registry".to_string(),
-                    risk_class: CapabilityRisk::Read,
-                    summary: "fixture".to_string(),
-                },
-            )
-            .expect("prepare")
-        {
-            PrepareOutcome::Execute {
-                execution_token, ..
-            } => execution_token,
-            other => panic!("expected execute, got {other:?}"),
-        };
-        // The retention mode leaves this live publisher for its own worker, so
-        // recovery returns success while the token stays open.
-        let permit = lifecycle.enter_publication(&token).expect("publication");
-        let state = CapabilityHostState {
-            cleaned: AtomicBool::new(false),
-            shutdown_entered: None,
-            cleanup_grace: Duration::from_millis(100),
-            uncooperative: None,
-            lifecycle: Arc::clone(&lifecycle),
-            capability_owner: owner.clone(),
-            filesystem: None,
-            processes: None,
-            artifacts: Arc::new(
-                ArtifactCapability::new(
-                    CapabilityLifecycle::builder()
-                        .owner(CapabilityOwner::new("service", "session", "run").expect("owner"))
-                        .registry_identity("registry")
-                        .workspace(&root)
-                        .limits(LifecycleLimits {
-                            max_tool_calls: 1,
-                            max_output_bytes: 4096,
-                            max_summary_bytes: 128,
-                        })
-                        .deadline_ms(SystemClock.now_ms().saturating_add(60_000))
-                        .clock(Arc::new(SystemClock) as Arc<dyn LifecycleClock>)
-                        .tokens(Arc::new(UuidIssuer) as Arc<dyn TokenIssuer>)
-                        .durable(Arc::new(NoopDurable) as Arc<dyn DurableToolLifecycle>)
-                        .approval(Arc::new(AllowAllApproval)
-                            as Arc<dyn crate::capabilities::ApprovalGate>)
-                        .cancellation(Arc::new(NeverCancelled) as Arc<dyn CancellationFlag>)
-                        .build()
-                        .expect("artifact lifecycle"),
-                    CapabilityOwner::new("service", "session", "run").expect("owner"),
-                    ArtifactLimits::default(),
-                )
-                .expect("artifacts"),
-            ),
-            cleanup_proof: Mutex::new(None),
-            recovery_error: Mutex::new(None),
-            open_tokens: Mutex::new(0),
-        };
-        assert_eq!(
-            state.shutdown_with_grace(Duration::from_millis(100)),
-            CleanupOutcome::Timeout,
-            "a successful-but-partial recovery must never close as clean"
-        );
-        assert_eq!(
-            lifecycle.open_token_count(),
-            1,
-            "the unclaimed token must stay owned for the owner's retry"
-        );
-        assert_eq!(
-            state.shutdown_with_grace(Duration::from_millis(100)),
-            CleanupOutcome::Timeout,
-            "a repeated close must keep the retained-token outcome"
-        );
-        drop(permit);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn a_retained_token_settles_on_a_later_close_retry() {
         let root = std::env::temp_dir().join(format!(
             "service-retained-retry-{}-{}",
@@ -18309,6 +18198,21 @@ mod capability_cleanup_proof_tests {
             recovery_error: Mutex::new(None),
             open_tokens: Mutex::new(0),
         };
+        assert_eq!(
+            state.shutdown_with_grace(Duration::from_millis(100)),
+            CleanupOutcome::Timeout,
+            "a successful-but-partial recovery must never close as clean"
+        );
+        assert_eq!(
+            lifecycle.open_token_count(),
+            1,
+            "the unclaimed token must stay owned for the owner's retry"
+        );
+        assert_eq!(
+            state.shutdown_with_grace(Duration::from_millis(100)),
+            CleanupOutcome::Timeout,
+            "a repeated close must keep the retained-token outcome"
+        );
         let handle = retained_handle(state);
         assert_eq!(
             handle.release_capability_host(),

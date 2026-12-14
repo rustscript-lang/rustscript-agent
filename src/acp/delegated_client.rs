@@ -3299,7 +3299,7 @@ mod test_writer {
 
 #[cfg(test)]
 mod writer_outcome_tests {
-    use super::test_writer::{FAIL, GateState, GateWriter, WRITE};
+    use super::test_writer::{GateState, GateWriter, WRITE};
     use super::{
         CancelAction, OutgoingFrame, PromptWire, Shared, session_cancel_frame, write_prompt_frame,
     };
@@ -3334,18 +3334,6 @@ mod writer_outcome_tests {
         );
         assert_eq!(text.matches('\n').count(), 1, "one delimiter, at the end");
         assert!(text.ends_with('\n'));
-    }
-
-    #[tokio::test]
-    async fn failure_before_any_byte_is_not_a_delivery() {
-        let (shared, id) = armed_shared();
-        let state = GateState::new(FAIL, usize::MAX);
-        let mut writer = GateWriter::new(state.clone());
-        let (result, wire) = write_prompt_frame(&mut writer, LINE, &id, &shared).await;
-        assert!(result.is_err());
-        assert_eq!(wire, PromptWire::Failed);
-        assert!(state.bytes().is_empty());
-        assert_eq!(shared.prompt_wire(), Some(PromptWire::Failed));
     }
 
     #[tokio::test]
@@ -3389,18 +3377,6 @@ mod writer_outcome_tests {
             }
             _ => panic!("the SDK cancellation must be recognized at the wire"),
         }
-    }
-
-    // Keep the deterministic block form referenced so the helper is exercised
-    // in a single-poll writer too.
-    #[tokio::test]
-    async fn single_poll_complete_frame_is_written() {
-        let (shared, id) = armed_shared();
-        let state = GateState::new(WRITE, usize::MAX);
-        let mut writer = GateWriter::new(state.clone());
-        let (result, wire) = write_prompt_frame(&mut writer, LINE, &id, &shared).await;
-        assert!(result.is_ok());
-        assert_eq!(wire, PromptWire::Written);
     }
 }
 

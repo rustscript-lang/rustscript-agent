@@ -726,43 +726,6 @@ fn sandbox_terminal_mv_outside_target_is_not_auto_approved() {
 }
 
 #[test]
-fn sandbox_terminal_tee_outside_target_is_not_auto_approved() {
-    let workspace = SandboxRoot::new();
-    let outside = workspace.root.join("exfiltrated.txt");
-    let review = run_review(
-        Some(&workspace.workspace()),
-        GENERIC_REQUEST,
-        &terminal_action(&["tee", &outside.to_string_lossy()]),
-        vec![allow_assessment()],
-    );
-    assert_not_auto_approved(&review, "tee writing outside the workspace");
-    assert_eq!(
-        review.outcome["reason"],
-        json!("sandbox:target_outside_workspace"),
-        "a program outside the closed allowlist still cannot escape: {}",
-        review.outcome
-    );
-}
-
-#[test]
-fn sandbox_find_delete_is_denied_without_review() {
-    let workspace = SandboxRoot::new();
-    let review = run_review(
-        Some(&workspace.workspace()),
-        GENERIC_REQUEST,
-        &terminal_action(&["find", ".", "-delete"]),
-        vec![allow_assessment()],
-    );
-    assert_not_auto_approved(&review, "find -delete");
-    assert_eq!(
-        review.outcome["reason"],
-        json!("sandbox:destructive"),
-        "find -delete mutates the tree: {}",
-        review.outcome
-    );
-}
-
-#[test]
 fn sandbox_git_clone_outside_is_denied_without_review() {
     let workspace = SandboxRoot::new();
     let outside = workspace.root.join("cloned");

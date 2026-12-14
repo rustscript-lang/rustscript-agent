@@ -19,9 +19,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
+
+static AUTH_TRANSPORT_PROGRAM_COMPILE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 const SOURCE: &str = "use config; pub fn run(home: resource<auth.host_home>) -> resource<auth.policy> { config::load_snapshot(&home).policy_handle }";
 
@@ -48,24 +53,51 @@ fn fixture_home() -> PathBuf {
     home
 }
 
+fn shared_transport_policy_catalog() -> &'static Arc<rustscript_vm::HostApiCatalog> {
+    static CATALOG: std::sync::OnceLock<Arc<rustscript_vm::HostApiCatalog>> =
+        std::sync::OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn cached_transport_policy_program() -> (
+    Arc<rustscript_vm::HostApiCatalog>,
+    Arc<rustscript_vm::Program>,
+) {
+    // SOURCE, module path, RustScript flavor and default options are fixed here.
+    static CONTEXT: std::sync::OnceLock<(
+        Arc<rustscript_vm::HostApiCatalog>,
+        Arc<rustscript_vm::Program>,
+    )> = std::sync::OnceLock::new();
+    let (catalog, program) = CONTEXT.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/config_auth_rss/config.yaml");
+        let catalog = Arc::clone(shared_transport_policy_catalog());
+        let options =
+            CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
+        AUTH_TRANSPORT_PROGRAM_COMPILE_CALLS.fetch_add(1, Ordering::SeqCst);
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            SOURCE,
+            SourceFlavor::RustScript,
+            options,
+        )
+        .expect("compile real RSS file");
+        (catalog, Arc::new(compiled.program))
+    });
+    assert!(Arc::ptr_eq(catalog, shared_transport_policy_catalog()));
+    (Arc::clone(catalog), Arc::clone(program))
+}
+
 fn vm_for() -> Vm {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/config_auth_rss/config.yaml");
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        SOURCE,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(auth_host_catalog()),
-    )
-    .expect("compile real RSS file");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let (catalog, program) = cached_transport_policy_program();
+    let mut vm = Vm::new_shared(program);
     let mut registry = HostFunctionRegistry::restricted();
     AuthHost::new(
         fixture_home(),
         RunCancellation::with_timeout(Duration::from_secs(30)),
     )
     .expect("registration host")
-    .register(&mut registry, auth_host_catalog().as_ref())
+    .register(&mut registry, catalog.as_ref())
     .expect("register");
     registry.bind_vm_cached(&mut vm).expect("bind registry");
     assert!(matches!(vm.run().expect("root"), VmStatus::Halted));
@@ -123,6 +155,7 @@ fn request(path: &str) -> ProviderRequest {
 #[test]
 fn trailing_slash_base_admits_descendants_only_on_its_authority() {
     let home = fixture_home();
+    let first_home = home.clone();
     let config_path = home.join("config.yaml");
     let original = fs::read_to_string(&config_path).expect("config");
     fs::write(
@@ -163,6 +196,28 @@ fn trailing_slash_base_admits_descendants_only_on_its_authority() {
         Err(OAuthError::PathDenied { .. })
     ));
     assert!(transport.take_sent().is_empty());
+
+    let second_home = fixture_home();
+    let second_auth = AuthHost::new(
+        second_home.clone(),
+        RunCancellation::with_timeout(Duration::from_secs(30)),
+    )
+    .expect("second host");
+    let mut second_vm = vm_for();
+    let second_issued = policy(&mut second_vm, &second_auth);
+    let second_trusted = second_auth
+        .trusted_transport_policy(&mut second_vm, &second_issued, "fixture-codex")
+        .expect("second VM receives an independently bound policy");
+    assert_ne!(first_home, second_home);
+    assert!(second_trusted.endpoints.contains(&TrustedEndpoint {
+        authority: "chatgpt.com".into(),
+        path_prefix: "/backend-api/codex".into(),
+    }));
+    assert_eq!(
+        AUTH_TRANSPORT_PROGRAM_COMPILE_CALLS.load(Ordering::SeqCst),
+        1,
+        "independent policy VMs share only the immutable RSS program"
+    );
 }
 
 #[test]

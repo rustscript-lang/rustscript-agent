@@ -79,15 +79,15 @@ fn run_registry(kind: &str, config: JsonValue) -> JsonValue {
 }
 
 #[test]
-fn rss_registry_exports_the_canonical_tool_order() {
+fn rss_registry_preserves_the_current_public_descriptor_contract() {
     let result = run_registry("descriptors", json!({}));
-    let names: Vec<_> = result["descriptors"]
+    let descriptors = result["descriptors"]
         .as_array()
-        .expect("RSS registry should return descriptors")
+        .expect("RSS registry should return descriptors");
+    let names: Vec<_> = descriptors
         .iter()
         .map(|descriptor| descriptor["name"].as_str().unwrap_or_default())
         .collect();
-
     assert_eq!(
         names,
         [
@@ -97,16 +97,9 @@ fn rss_registry_exports_the_canonical_tool_order() {
             "patch",
             "terminal",
             "process",
-        ]
+        ],
+        "canonical descriptor order"
     );
-}
-
-#[test]
-fn rss_registry_preserves_the_current_public_descriptor_contract() {
-    let result = run_registry("descriptors", json!({}));
-    let descriptors = result["descriptors"]
-        .as_array()
-        .expect("RSS registry should return descriptors");
     let current = bundled_tool_registry()
         .expect("RSS registry")
         .snapshot()

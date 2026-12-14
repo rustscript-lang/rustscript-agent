@@ -17,7 +17,7 @@ use rustscript_agent::{
     },
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
+    CompileSourceFileOptions, HostFunctionRegistry, Program, SourceFlavor, Value, Vm, VmStatus,
     compile_source_at_path_with_flavor_and_options,
 };
 use std::{
@@ -25,11 +25,13 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
+
+static CAPTURE_PROGRAM_COMPILE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 struct FixtureHome(PathBuf);
 
@@ -401,26 +403,104 @@ impl Drop for FixtureHome {
     }
 }
 
+fn shared_capture_catalog() -> &'static Arc<rustscript_vm::HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<rustscript_vm::HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
 fn vm_for(auth: &AuthHost) -> Vm {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/capture_contract.rss");
     let source = fs::read_to_string(&path).expect("real capture contract RSS");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .expect("compile actual capture contract against auth catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    static CONTEXT: OnceLock<(
+        PathBuf,
+        String,
+        Arc<rustscript_vm::HostApiCatalog>,
+        Arc<Program>,
+    )> = OnceLock::new();
+    let (cached_path, cached_source, catalog, program) = CONTEXT.get_or_init(|| {
+        let catalog = Arc::clone(shared_capture_catalog());
+        let options =
+            CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog));
+        CAPTURE_PROGRAM_COMPILE_CALLS.fetch_add(1, Ordering::SeqCst);
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            options,
+        )
+        .expect("compile actual capture contract against pinned auth catalog");
+        (
+            path.clone(),
+            source.clone(),
+            catalog,
+            Arc::new(compiled.program),
+        )
+    });
+    assert_eq!(cached_path, &path, "capture program path must be stable");
+    assert_eq!(
+        cached_source, &source,
+        "capture program source must be stable within the test binary"
+    );
+    assert!(Arc::ptr_eq(catalog, shared_capture_catalog()));
+    let mut vm = Vm::new_shared(Arc::clone(program));
     let mut registry = HostFunctionRegistry::restricted();
     auth.register(&mut registry, catalog.as_ref())
-        .expect("register exact auth catalog");
+        .expect("register the exact auth catalog used during compilation");
     registry
         .bind_vm_cached(&mut vm)
         .expect("bind restricted auth catalog");
     assert!(matches!(vm.run().expect("run RSS root"), VmStatus::Halted));
     vm
+}
+
+#[test]
+fn capture_contract_program_compiles_once_for_fresh_vms() {
+    let first_home = FixtureHome::new();
+    let first_auth = AuthHost::new(
+        first_home.0.clone(),
+        RunCancellation::with_timeout(Duration::from_secs(30)),
+    )
+    .expect("first auth host");
+    let mut first_vm = vm_for(&first_auth);
+    let first_owner = first_auth.bind_vm(&mut first_vm).expect("first VM home");
+    let first_snapshot = call(
+        &mut first_vm,
+        "snapshot",
+        &[field(&first_owner, "host_home")],
+    );
+    let _first_policy = field(&first_snapshot, "policy_handle");
+    assert_eq!(first_vm.host_context().resource_count(), 2);
+    let after_first = CAPTURE_PROGRAM_COMPILE_CALLS.load(Ordering::SeqCst);
+
+    let second_home = FixtureHome::new();
+    let second_auth = AuthHost::new(
+        second_home.0.clone(),
+        RunCancellation::with_timeout(Duration::from_secs(30)),
+    )
+    .expect("second auth host");
+    let mut second_vm = vm_for(&second_auth);
+    let second_owner = second_auth.bind_vm(&mut second_vm).expect("second VM home");
+    let second_snapshot = call(
+        &mut second_vm,
+        "snapshot",
+        &[field(&second_owner, "host_home")],
+    );
+    let _second_policy = field(&second_snapshot, "policy_handle");
+    assert_eq!(second_vm.host_context().resource_count(), 2);
+    let after_second = CAPTURE_PROGRAM_COMPILE_CALLS.load(Ordering::SeqCst);
+
+    assert_ne!(
+        first_home.0, second_home.0,
+        "each VM must keep a private home"
+    );
+    assert_eq!(
+        after_first, 1,
+        "the first fresh VM compiles the program once"
+    );
+    assert_eq!(
+        after_second, 1,
+        "the second fresh VM must reuse the immutable compiled program"
+    );
 }
 
 fn field(value: &Value, name: &str) -> Value {
@@ -486,19 +566,6 @@ fn request(policy: Value, path: &str, public_body: &str) -> Value {
         ),
         ("public_body", Value::string(public_body)),
     ])
-}
-
-#[test]
-fn actual_rss_capture_contract_compiles_against_auth_catalog() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/capture_contract.rss");
-    let source = fs::read_to_string(&path).expect("real capture contract RSS");
-    compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(auth_host_catalog()),
-    )
-    .expect("capture contract compiles against exact auth catalog");
 }
 
 #[test]
