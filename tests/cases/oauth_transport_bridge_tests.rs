@@ -9,12 +9,18 @@ use rustscript_agent::{
     },
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 fn fixture_home() -> PathBuf {
     let root = PathBuf::from(std::env::var("RUSTSCRIPT_AGENT_TEST_TMP").expect("assigned temp"));
@@ -52,18 +58,32 @@ fn field<'a>(value: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {name}"))
 }
 
+fn transport_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn transport_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/transport_contract.rss");
+        let source = fs::read_to_string(&path).expect("real RSS entry");
+        let catalog = Arc::clone(transport_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile real RSS entry");
+        Arc::new(compiled.program)
+    })
+}
+
 fn vm() -> Vm {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/transport_contract.rss");
-    let source = fs::read_to_string(&path).expect("real RSS entry");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .expect("compile real RSS entry");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(transport_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(transport_program()));
     let mut registry = HostFunctionRegistry::restricted();
     AuthHost::new(
         fixture_home(),
@@ -437,21 +457,29 @@ fn refresh_intent(body: &str) -> Value {
     ])
 }
 
+fn refresh_provider_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/providers/refresh.rss");
+        let source = fs::read_to_string(&path).expect("real refresh provider RSS");
+        let catalog = Arc::clone(transport_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile real refresh provider RSS");
+        Arc::new(compiled.program)
+    })
+}
+
 /// Compiles the production `rss/providers/refresh.rss` entry against the real
 /// auth host catalog, so refresh admissions run through
 /// `oauth::transport_result` with `kind: "refresh"` exactly as the agent does.
 fn refresh_provider_bridge() -> (Vm, AuthHost, Arc<ScriptedHttpsTransport>, Value) {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/providers/refresh.rss");
-    let source = fs::read_to_string(&path).expect("real refresh provider RSS");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .expect("compile real refresh provider RSS");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(transport_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(refresh_provider_program()));
     let transport = Arc::new(ScriptedHttpsTransport::new());
     let oauth = Arc::new(OAuthHost::new(
         transport.clone(),

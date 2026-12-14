@@ -1522,6 +1522,10 @@ async fn expired_deadline_while_paused_rejects_before_durable_commit() {
     let messages_before = service.session_messages(&session_id).len();
     let handles_before = service.handle_count();
     let capacity_before = service.available_capacity();
+    let invalid_before = service
+        .metrics()
+        .snapshot()
+        .admissions_rejected_by(rustscript_agent::metrics::AdmitRejectReason::Invalid);
     let creates_ok_before = service
         .metrics()
         .snapshot()
@@ -1552,6 +1556,14 @@ async fn expired_deadline_while_paused_rejects_before_durable_commit() {
                 if message == "admission cancelled before commit"
         ),
         "expiry during prepare must reject before any durable write: {outcome:?}"
+    );
+    assert_eq!(
+        service
+            .metrics()
+            .snapshot()
+            .admissions_rejected_by(rustscript_agent::metrics::AdmitRejectReason::Invalid),
+        invalid_before + 1,
+        "expiry must count exactly one generic invalid rejection"
     );
     assert_eq!(
         service

@@ -712,12 +712,24 @@ mod tests {
 }
 "#;
 
-    fn compile(source: &str) -> Arc<Program> {
+    fn compile_uncached(source: &str) -> Arc<Program> {
         let options = CompileSourceFileOptions::default();
         let compiled =
             compile_source_with_flavor_and_options(source, SourceFlavor::RustScript, options)
                 .expect("compile test extension");
         Arc::new(compiled.program)
+    }
+
+    fn compile(source: &str) -> Arc<Program> {
+        if source == SLOW_SOURCE {
+            static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+            return Arc::clone(PROGRAM.get_or_init(|| compile_uncached(SLOW_SOURCE)));
+        }
+        if source == WORDCOUNT_SOURCE {
+            static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+            return Arc::clone(PROGRAM.get_or_init(|| compile_uncached(WORDCOUNT_SOURCE)));
+        }
+        compile_uncached(source)
     }
 
     fn job(

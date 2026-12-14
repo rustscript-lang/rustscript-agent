@@ -15,10 +15,16 @@ use rustscript_vm::resource::{
     CloseProgress, HostResource, ResourceCloseReason, ResourceHandle, ResourceResult,
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, HostResourceType, ResourceTypeKey,
-    SourceFlavor, Value, Vm, VmError, VmStatus, compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, HostResourceType, Program,
+    ResourceTypeKey, SourceFlavor, Value, Vm, VmError, VmStatus,
+    compile_source_at_path_with_flavor_and_options,
 };
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 struct PrivateHome(PathBuf);
 
@@ -123,17 +129,30 @@ fn assert_unrelated_live(vm: &mut Vm, handle: ResourceHandle) {
         .expect("cleanup leaves unrelated resource live");
 }
 
+fn fallible_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn fallible_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/fallible_contract.rss");
+        let source = fs::read_to_string(&path).expect("real fallible RSS contract");
+        let catalog = Arc::clone(fallible_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile RSS against exact auth catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn vm(host: &AuthHost, catalog: &rustscript_vm::HostApiCatalog) -> Vm {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/fallible_contract.rss");
-    let source = fs::read_to_string(&path).expect("real fallible RSS contract");
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::new(catalog.clone())),
-    )
-    .expect("compile RSS against exact auth catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let mut vm = Vm::new_shared(Arc::clone(fallible_program()));
     let mut registry = HostFunctionRegistry::restricted();
     host.register(&mut registry, catalog)
         .expect("register exact auth catalog");
@@ -319,7 +338,7 @@ fn actual_malformed_transport_is_readable_but_legacy_call_still_traps() {
     let host = AuthHost::new(private_home.0.clone(), cancellation)
         .expect("auth host")
         .with_oauth_host(oauth);
-    let catalog = auth_host_catalog();
+    let catalog = Arc::clone(fallible_catalog());
     let mut vm = vm(&host, catalog.as_ref());
     let context = host.bind_vm(&mut vm).expect("bind native owner");
     let home = field(&context, "host_home").clone();
@@ -388,7 +407,7 @@ fn rss_cleanup_after_failure_closes_only_the_native_owner_access_handle() {
     )
     .expect("auth host")
     .with_oauth_host(oauth);
-    let catalog = auth_host_catalog();
+    let catalog = Arc::clone(fallible_catalog());
     let mut vm = vm(&host, catalog.as_ref());
     let context = host.bind_vm(&mut vm).expect("bind native owner");
     let home = field(&context, "host_home").clone();
@@ -503,7 +522,7 @@ fn cleanup_is_vm_owner_bound_and_closes_pairs_and_unsaved_slots() {
     )
     .expect("shared auth host")
     .with_oauth_host(oauth);
-    let catalog = auth_host_catalog();
+    let catalog = Arc::clone(fallible_catalog());
     let mut vm_a = vm(&host, catalog.as_ref());
     let mut vm_b = vm(&host, catalog.as_ref());
     let context_a = host.bind_vm(&mut vm_a).expect("bind owner A");
@@ -745,7 +764,7 @@ fn cleanup_closes_native_callback_verifier_access_and_refresh_resources() {
         Arc::new(ScriptedCancel::new()),
     )))
     .with_oauth_callback_fixture();
-    let catalog = auth_host_catalog();
+    let catalog = Arc::clone(fallible_catalog());
     let mut vm = vm(&host, catalog.as_ref());
     let context = host.bind_vm(&mut vm).expect("bind native owner");
     let policy = invoke(&mut vm, "snapshot", &[field(&context, "host_home").clone()])
@@ -809,7 +828,7 @@ fn native_send_and_oversized_response_failures_are_guest_readable() {
         Arc::new(ScriptedClock::new(1_900_000_000_000)),
         Arc::new(ScriptedCancel::new()),
     )));
-    let catalog = auth_host_catalog();
+    let catalog = Arc::clone(fallible_catalog());
     let mut send_vm = vm(&host, catalog.as_ref());
     let context = host.bind_vm(&mut send_vm).expect("bind native owner");
     let policy = invoke(
@@ -911,7 +930,7 @@ fn native_publication_failure_rolls_back_after_real_transport_send() {
         Arc::new(ScriptedClock::new(1_900_000_000_000)),
         Arc::new(ScriptedCancel::new()),
     )));
-    let catalog = auth_host_catalog();
+    let catalog = Arc::clone(fallible_catalog());
     let mut vm = vm(&host, catalog.as_ref());
     let context = host.bind_vm(&mut vm).expect("bind native owner");
     let policy = invoke(&mut vm, "snapshot", &[field(&context, "host_home").clone()])
@@ -971,7 +990,7 @@ fn clock_wait_and_public_json_failures_are_guest_readable() {
     )
     .expect("auth host")
     .with_oauth_host(oauth);
-    let catalog = auth_host_catalog();
+    let catalog = Arc::clone(fallible_catalog());
     let mut vm = vm(&host, catalog.as_ref());
     let context = host.bind_vm(&mut vm).expect("bind native owner");
     let home = field(&context, "host_home").clone();
@@ -1091,7 +1110,7 @@ fn native_result_cas_conflict_and_adoption_preserve_winner() {
         Arc::new(ScriptedClock::new(1_900_000_000_000)),
         Arc::new(ScriptedCancel::new()),
     )));
-    let catalog = auth_host_catalog();
+    let catalog = Arc::clone(fallible_catalog());
     let mut vm_a = vm(&host, catalog.as_ref());
     let mut vm_b = vm(&host, catalog.as_ref());
     let mut vm_c = vm(&host, catalog.as_ref());
@@ -1292,7 +1311,7 @@ fn native_capture_exchange_and_save_result_commits_generation_zero_once() {
         )
         .expect("enrollment host")
         .with_oauth_host(oauth);
-        let catalog = auth_host_catalog();
+        let catalog = Arc::clone(fallible_catalog());
         let mut vm = vm(&host, catalog.as_ref());
         let context = host.bind_vm(&mut vm).expect("bind native owner");
         let home = field(&context, "host_home").clone();
@@ -1554,7 +1573,7 @@ fn native_capture_failures_return_null_and_rollback_capabilities() {
             }
         };
         let host = native_enrollment_host(&private_home, transport.clone());
-        let catalog = auth_host_catalog();
+        let catalog = Arc::clone(fallible_catalog());
         let mut vm = vm(&host, catalog.as_ref());
         let context = host.bind_vm(&mut vm).expect("bind native owner");
         let policy = invoke(&mut vm, "snapshot", &[field(&context, "host_home").clone()])
@@ -1689,7 +1708,7 @@ fn native_selected_exchange_malformed_response_returns_null_and_rolls_back_capab
     );
     transport.push_raw(200, &format!("{MALFORMED_MARKER}{{"));
     let host = native_enrollment_host(&private_home, transport.clone());
-    let catalog = auth_host_catalog();
+    let catalog = Arc::clone(fallible_catalog());
     let mut vm = vm(&host, catalog.as_ref());
     let context = host.bind_vm(&mut vm).expect("bind native owner");
     let policy = invoke(&mut vm, "snapshot", &[field(&context, "host_home").clone()])

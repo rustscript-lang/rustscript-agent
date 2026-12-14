@@ -5,7 +5,7 @@
 //! results. The records are public, resource-free maps.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustscript_agent::runtime::{
     AgentConfig, AgentRunner, RunCancellation, RunDeliveryError, RunEventSink,
@@ -21,25 +21,35 @@ impl Drop for CodecSources {
     }
 }
 
-fn codec_vm() -> (AgentRunner, CodecSources) {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let sources =
-        CodecSources(std::env::temp_dir().join(format!("chat-codec-{}", uuid::Uuid::new_v4())));
-    std::fs::create_dir_all(sources.0.join("llm")).expect("create codec module root");
-    let entry = sources.0.join("codec.rss");
-    std::fs::copy(
-        repo.join("tests/fixtures/providers/opaque_stream_codec.rss"),
-        &entry,
-    )
-    .expect("copy codec entry");
-    for name in ["openai_chat.rss", "openai_stream_codec.rss", "types.rss"] {
-        let module = PathBuf::from("llm").join(name);
-        std::fs::copy(repo.join("rss").join(&module), sources.0.join(&module))
-            .expect("copy current production codec module");
-    }
-    let runner = AgentRunner::from_file(entry, AgentConfig::default())
-        .expect("compile production codec fixture against the restricted catalog");
-    (runner, sources)
+fn codec_runner() -> &'static AgentRunner {
+    static RUNNER: OnceLock<AgentRunner> = OnceLock::new();
+    RUNNER.get_or_init(|| {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let sources = CodecSources(
+            PathBuf::from(std::env::var("RUSTSCRIPT_AGENT_TEST_TMP").expect("assigned temp"))
+                .join(format!("chat-codec-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(sources.0.join("llm")).expect("create codec module root");
+        let entry = sources.0.join("codec.rss");
+        std::fs::copy(
+            repo.join("tests/fixtures/providers/opaque_stream_codec.rss"),
+            &entry,
+        )
+        .expect("copy codec entry");
+        for name in ["openai_chat.rss", "openai_stream_codec.rss", "types.rss"] {
+            let module = PathBuf::from("llm").join(name);
+            std::fs::copy(repo.join("rss").join(&module), sources.0.join(&module))
+                .expect("copy current production codec module");
+        }
+        let runner = AgentRunner::from_file(&entry, AgentConfig::default())
+            .expect("compile production codec fixture against the restricted catalog");
+        drop(sources);
+        runner
+    })
+}
+
+fn codec_vm() -> &'static AgentRunner {
+    codec_runner()
 }
 
 struct NoEvents;
@@ -114,13 +124,13 @@ fn value_to_json(value: &Value) -> JsonValue {
 
 #[test]
 fn stream_body_marks_stream_and_include_usage() {
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     let request = json!({
         "model": "gpt-test",
         "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
         "sampling": {"temperature": 0.5}
     });
-    let body = invoke(&vm, "request_body", &request);
+    let body = invoke(vm, "request_body", &request);
     let Value::String(body) = body else {
         panic!("request_body must return a string");
     };
@@ -143,14 +153,14 @@ fn stream_body_marks_stream_and_include_usage() {
 
 #[test]
 fn split_text_usage_and_done_produce_canonical_response() {
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     let chunks = json!([
         {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"}}]},
         {"choices": [{"index": 0, "delta": {"content": "lo "}}]},
         {"choices": [{"index": 0, "delta": {"content": "world"}, "finish_reason": "stop"}]},
         {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}}
     ]);
-    let result = invoke(&vm, "collect", &json!({"chunks": chunks, "done": true}));
+    let result = invoke(vm, "collect", &json!({"chunks": chunks, "done": true}));
     let result = value_to_json(&result);
     assert_eq!(result["ok"], json!(true), "result: {result}");
     let response = &result["response"];
@@ -178,7 +188,7 @@ fn collect(vm: &AgentRunner, chunks: &JsonValue, done: bool) -> JsonValue {
 
 #[test]
 fn stream_body_preserves_user_text_and_splices_tool_schemas() {
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     // The user text deliberately looks like an internal splice marker; it must
     // survive verbatim while the real marker slot is replaced by the parts
     // array. The tool schema is spliced raw into `parameters`.
@@ -188,7 +198,7 @@ fn stream_body_preserves_user_text_and_splices_tool_schemas() {
         "tools": [{"name": "read_file", "description": "reads", "schema_json": "{\"type\":\"object\"}"}],
         "tool_choice": "auto"
     });
-    let body = invoke(&vm, "request_body", &request);
+    let body = invoke(vm, "request_body", &request);
     let Value::String(body) = body else {
         panic!("request_body must return a string");
     };
@@ -212,12 +222,12 @@ fn stream_body_preserves_user_text_and_splices_tool_schemas() {
 
 #[test]
 fn role_only_and_empty_heartbeat_have_no_text() {
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     let chunks = json!([
         {"choices": [{"index": 0, "delta": {"role": "assistant"}}]},
         {"choices": []}
     ]);
-    let result = collect(&vm, &chunks, true);
+    let result = collect(vm, &chunks, true);
     assert_eq!(result["ok"], json!(true), "result: {result}");
     assert_eq!(result["response"]["text"], json!(""));
     assert_eq!(result["response"]["stop_reason"], json!(""));
@@ -226,12 +236,12 @@ fn role_only_and_empty_heartbeat_have_no_text() {
 
 #[test]
 fn usage_on_choices_bearing_chunk_is_processed() {
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     let chunks = json!([
         {"choices": [{"index": 0, "delta": {"content": "x"}}],
          "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
     ]);
-    let result = collect(&vm, &chunks, true);
+    let result = collect(vm, &chunks, true);
     assert_eq!(result["ok"], json!(true), "result: {result}");
     assert_eq!(result["response"]["text"], json!("x"));
     assert_eq!(result["response"]["usage"]["input_tokens"], json!(5));
@@ -241,7 +251,7 @@ fn usage_on_choices_bearing_chunk_is_processed() {
 
 #[test]
 fn split_tool_arguments_merge_across_two_indices() {
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     let chunks = json!([
         {"choices": [{"index": 0, "delta": {"tool_calls": [
             {"index": 0, "id": "call_a", "type": "function", "function": {"name": "read_file", "arguments": "{\"pa"}}
@@ -253,7 +263,7 @@ fn split_tool_arguments_merge_across_two_indices() {
             {"index": 1, "id": "call_b", "function": {"name": "search", "arguments": "{\"q\":1}"}}
         ]}, "finish_reason": "tool_calls"}]}
     ]);
-    let result = collect(&vm, &chunks, true);
+    let result = collect(vm, &chunks, true);
     assert_eq!(result["ok"], json!(true), "result: {result}");
     let calls = &result["response"]["tool_calls"];
     assert_eq!(calls.as_array().map(Vec::len), Some(2), "result: {result}");
@@ -268,11 +278,11 @@ fn split_tool_arguments_merge_across_two_indices() {
 
 #[test]
 fn eof_without_done_fails_and_never_returns_partial_text() {
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     let chunks = json!([
         {"choices": [{"index": 0, "delta": {"content": "partial"}}]}
     ]);
-    let result = collect(&vm, &chunks, false);
+    let result = collect(vm, &chunks, false);
     assert_eq!(result["ok"], json!(false), "result: {result}");
     assert_eq!(result["error"]["code"], json!("stream_eof_without_done"));
     assert_eq!(
@@ -284,11 +294,11 @@ fn eof_without_done_fails_and_never_returns_partial_text() {
 
 #[test]
 fn malformed_delta_fails_statically_and_done_does_not_repair() {
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     // A choice without a delta map is a semantic protocol violation.
     let chunks = json!([{"choices": [{"index": 0, "finish_reason": "stop"}]}]);
     // Even a subsequent DONE must not repair the failed state.
-    let result = collect(&vm, &chunks, true);
+    let result = collect(vm, &chunks, true);
     assert_eq!(result["ok"], json!(false), "result: {result}");
     assert_eq!(result["error"]["code"], json!("malformed_payload"));
     assert_eq!(result["error"]["type"], json!("malformed_payload"));
@@ -301,13 +311,13 @@ fn malformed_delta_fails_statically_and_done_does_not_repair() {
 
 #[test]
 fn negative_tool_index_is_malformed() {
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     let chunks = json!([
         {"choices": [{"index": 0, "delta": {"tool_calls": [
             {"index": -5, "id": "call_x", "function": {"name": "n", "arguments": "{}"}}
         ]}}]}
     ]);
-    let result = collect(&vm, &chunks, true);
+    let result = collect(vm, &chunks, true);
     assert_eq!(result["ok"], json!(false), "result: {result}");
     assert_eq!(result["error"]["code"], json!("malformed_payload"));
     let message = result["error"]["message"].as_str().unwrap_or_default();
@@ -319,7 +329,7 @@ fn negative_tool_index_is_malformed() {
 
 #[test]
 fn records_after_done_are_ignored() {
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     let chunks = json!([
         {"choices": [{"index": 0, "delta": {"content": "ok"}}]}
     ]);
@@ -327,7 +337,7 @@ fn records_after_done_are_ignored() {
         "choices": [{"index": 0, "delta": {"content": "LATE"}}],
         "usage": {"total_tokens": 99}
     });
-    let result = invoke(&vm, "late_record", &json!({"chunks": chunks, "late": late}));
+    let result = invoke(vm, "late_record", &json!({"chunks": chunks, "late": late}));
     let result = value_to_json(&result);
     assert_eq!(result["ok"], json!(true), "result: {result}");
     assert_eq!(
@@ -344,7 +354,7 @@ fn records_after_done_are_ignored() {
 #[test]
 fn stream_body_encodes_durable_background_handle_in_tool_content() {
     const HANDLE: &str = "fedcba9876543210fedcba9876543210";
-    let (vm, _sources) = codec_vm();
+    let vm = codec_vm();
     let request = json!({
         "model": "gpt-test",
         "messages": [
@@ -361,7 +371,7 @@ fn stream_body_encodes_durable_background_handle_in_tool_content() {
             ]}
         ]
     });
-    let body = invoke(&vm, "request_body", &request);
+    let body = invoke(vm, "request_body", &request);
     let Value::String(body) = body else {
         panic!("request_body must return a string");
     };

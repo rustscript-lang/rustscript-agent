@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -25,8 +25,8 @@ use rustscript_agent::{
     },
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 use url::Url;
 
@@ -354,18 +354,31 @@ fn rss_source_with_native_result_callers() -> String {
     source
 }
 
+fn typed_vm_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn typed_vm_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let config_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/config_auth_rss/config.yaml");
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &config_path,
+            &rss_source_with_native_result_callers(),
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default()
+                .with_host_api_catalog(Arc::clone(typed_vm_catalog())),
+        )
+        .expect("compile actual callback RSS callers against exact auth catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn typed_vm() -> Vm {
-    let catalog = auth_host_catalog();
-    let config_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/config_auth_rss/config.yaml");
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &config_path,
-        &rss_source_with_native_result_callers(),
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(&catalog)),
-    )
-    .expect("compile actual callback RSS callers against exact auth catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(typed_vm_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(typed_vm_program()));
     let mut registry = HostFunctionRegistry::restricted();
     let registration_home = FreshLoginHome::new("catalog-registration");
     let registration_auth = AuthHost::new_for_login(

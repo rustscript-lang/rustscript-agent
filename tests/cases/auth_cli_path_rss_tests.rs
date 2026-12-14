@@ -8,7 +8,7 @@ use rustscript_vm::{
 };
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const ENTRY_PATH: &str = "rss/config/path.rss";
@@ -78,8 +78,11 @@ impl Drop for TempArea {
     }
 }
 
-fn runner() -> AuthEntryRunner {
-    AuthEntryRunner::from_bundle(ENTRY_PATH, SOURCES).expect("compile production path bundle")
+fn runner() -> &'static AuthEntryRunner {
+    static RUNNER: OnceLock<AuthEntryRunner> = OnceLock::new();
+    RUNNER.get_or_init(|| {
+        AuthEntryRunner::from_bundle(ENTRY_PATH, SOURCES).expect("compile production path bundle")
+    })
 }
 
 fn command(
@@ -151,7 +154,7 @@ fn production_path_bundle_reports_the_common_auth_entry_wire() {
     let area = TempArea::new("common-wire");
     let home = area.0.join("home");
     fs::create_dir(&home).expect("existing home");
-    let output = run_path(&runner(), &home).expect("run production path bundle");
+    let output = run_path(runner(), &home).expect("run production path bundle");
     assert_eq!(field(&output, "ok"), &Value::Bool(true), "{output:?}");
     assert_eq!(field(&output, "operation"), &Value::string("config.path"));
     assert_eq!(field(&output, "generation"), &Value::Int(0));
@@ -169,7 +172,7 @@ fn missing_and_existing_homes_are_reported_lexically_without_creation() {
     let existing = area.0.join("existing");
     fs::create_dir(&existing).expect("existing home");
     let before = fs::read_dir(&existing).expect("read home").count();
-    let existing_result = run_path(&runner(), &existing).expect("existing home run");
+    let existing_result = run_path(runner(), &existing).expect("existing home run");
     assert_eq!(
         field(&existing_result, "status"),
         &Value::string(existing.join("config.yaml").to_str().unwrap())
@@ -177,7 +180,7 @@ fn missing_and_existing_homes_are_reported_lexically_without_creation() {
     assert_eq!(fs::read_dir(&existing).expect("read home").count(), before);
 
     let missing = area.0.join("nested").join("absent home");
-    let missing_result = run_path(&runner(), &missing).expect("missing home run");
+    let missing_result = run_path(runner(), &missing).expect("missing home run");
     assert_eq!(
         field(&missing_result, "status"),
         &Value::string(missing.join("config.yaml").to_str().unwrap())
@@ -199,7 +202,7 @@ fn corrupt_config_and_auth_bytes_are_ignored_by_the_path_branch() {
     let config_before = fs::read(home.join("config.yaml")).expect("config bytes");
     let auth_before = fs::read(home.join("auth.yaml")).expect("auth bytes");
 
-    let output = run_path(&runner(), &home).expect("path branch ignores config bytes");
+    let output = run_path(runner(), &home).expect("path branch ignores config bytes");
     assert_eq!(
         field(&output, "status"),
         &Value::string(home.join("config.yaml").to_str().unwrap())
@@ -220,14 +223,14 @@ fn corrupt_config_and_auth_bytes_are_ignored_by_the_path_branch() {
 fn legal_path_bytes_are_preserved_and_invalid_paths_are_redacted() {
     let area = TempArea::new("legal");
     let legal_home = area.0.join(r#"space "quoted" and \backslash"#);
-    let output = run_path(&runner(), &legal_home).expect("legal path run");
+    let output = run_path(runner(), &legal_home).expect("legal path run");
     assert_eq!(
         field(&output, "status"),
         &Value::string(legal_home.join("config.yaml").to_str().unwrap())
     );
 
     let control_home = area.0.join(format!("line{}break", '\n'));
-    let control = run_path(&runner(), &control_home).expect("control path report");
+    let control = run_path(runner(), &control_home).expect("control path report");
     assert_report_error(&control, "config.path", "invalid_path");
     assert!(
         !format!("{control:?}").contains("line"),
@@ -236,7 +239,7 @@ fn legal_path_bytes_are_preserved_and_invalid_paths_are_redacted() {
 
     let long_home = (0..11).fold(area.0.clone(), |path, _| path.join("x".repeat(220)));
     assert!(long_home.join("config.yaml").as_os_str().len() > 2048);
-    let long = run_path(&runner(), &long_home).expect("over-bound path report");
+    let long = run_path(runner(), &long_home).expect("over-bound path report");
     assert_report_error(&long, "config.path", "invalid_path");
 
     #[cfg(unix)]
@@ -245,7 +248,7 @@ fn legal_path_bytes_are_preserved_and_invalid_paths_are_redacted() {
         let mut bytes = area.0.as_os_str().as_encoded_bytes().to_vec();
         bytes.extend_from_slice(b"/invalid-\xff-home");
         let invalid_utf8 = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-        let report = run_path(&runner(), &invalid_utf8).expect("non-UTF-8 path report");
+        let report = run_path(runner(), &invalid_utf8).expect("non-UTF-8 path report");
         assert_report_error(&report, "config.path", "invalid_path");
         assert!(!format!("{report:?}").contains("invalid-"));
     }
@@ -257,12 +260,12 @@ fn rss_owns_operation_and_selector_validation_for_the_path_branch() {
     let home = area.0.join("home");
     fs::create_dir(&home).expect("home");
 
-    let unsupported = run_path_once(&runner(), &home, command("config.check", None, None))
+    let unsupported = run_path_once(runner(), &home, command("config.check", None, None))
         .expect("unsupported operation report");
     assert_report_error(&unsupported, "config.check", "unsupported_operation");
 
     let with_provider = run_path_once(
-        &runner(),
+        runner(),
         &home,
         command("config.path", Some("vendor"), None),
     )
@@ -270,7 +273,7 @@ fn rss_owns_operation_and_selector_validation_for_the_path_branch() {
     assert_report_error(&with_provider, "config.path", "invalid_command");
 
     let with_credential = run_path_once(
-        &runner(),
+        runner(),
         &home,
         command("config.path", None, Some("credential")),
     )
@@ -286,7 +289,7 @@ fn invalid_home_stays_a_static_setup_failure_without_disclosure() {
         PathBuf::from("relative-home"),
         PathBuf::from("/root/../outside"),
     ] {
-        let error = run_path(&runner(), &home).expect_err("invalid home must be rejected");
+        let error = run_path(runner(), &home).expect_err("invalid home must be rejected");
         assert_eq!(error, AuthEntryError::HostSetup);
         assert!(!format!("{error:?}").contains(&home.to_string_lossy().to_string()));
     }
@@ -420,7 +423,7 @@ fn cli_adapter_renders_success_and_bounded_business_failure() {
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let home_path = home.clone();
     let success = execute_config_path_cli(
-        &runner,
+        runner,
         command("config.path", None, None),
         &cancellation,
         move |child| ConfigPathHost::new(home_path, child),
@@ -438,7 +441,7 @@ fn cli_adapter_renders_success_and_bounded_business_failure() {
     let control_home = area.0.join(format!("bad{}path", '\x1b'));
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let failure = execute_config_path_cli(
-        &runner,
+        runner,
         command("config.path", None, None),
         &cancellation,
         move |child| ConfigPathHost::new(control_home, child),
@@ -450,7 +453,7 @@ fn cli_adapter_renders_success_and_bounded_business_failure() {
 
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let unsupported = execute_config_path_cli(
-        &runner,
+        runner,
         command("config.check", None, None),
         &cancellation,
         {

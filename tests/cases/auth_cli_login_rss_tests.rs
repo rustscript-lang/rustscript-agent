@@ -13,7 +13,7 @@ use rustscript_vm::Value;
 use serde_yaml::Value as YamlValue;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const ENTRY_PATH: &str = "rss/auth/login.rss";
@@ -254,9 +254,12 @@ fn command_with_credential(
     }
 }
 
-fn login_runner() -> AuthEntryRunner {
-    AuthEntryRunner::from_bundle(ENTRY_PATH, LOGIN_SOURCES)
-        .expect("compile production login bundle")
+fn login_runner() -> &'static AuthEntryRunner {
+    static RUNNER: OnceLock<AuthEntryRunner> = OnceLock::new();
+    RUNNER.get_or_init(|| {
+        AuthEntryRunner::from_bundle(ENTRY_PATH, LOGIN_SOURCES)
+            .expect("compile production login bundle")
+    })
 }
 
 fn oauth_host(transport: Arc<ScriptedHttpsTransport>) -> Arc<OAuthHost> {
@@ -452,7 +455,7 @@ fn pre_oauth_rejections_leave_fresh_home_without_auth_store_or_lock() {
         let config_before = home.config_bytes();
         let transport = Arc::new(ScriptedHttpsTransport::new());
 
-        let result = run_value(&runner, home, transport.clone(), None, input)
+        let result = run_value(runner, home, transport.clone(), None, input)
             .expect("pre-OAuth login rejection result");
         assert_failure(&result, code);
         if code == "provider_not_found" {
@@ -473,7 +476,7 @@ fn guest_login_baseline_reports_unsupported_operation() {
     let home = FixtureHome::new(None, "codex-device");
     let transport = Arc::new(ScriptedHttpsTransport::new());
     let result = run_value(
-        &login_runner(),
+        login_runner(),
         &home,
         transport.clone(),
         None,
@@ -504,7 +507,7 @@ fn missing_and_null_selected_provider_auth_fail_without_store_mutation() {
         assert!(!home.auth_exists());
 
         let result = run_value(
-            &runner,
+            runner,
             &home,
             transport.clone(),
             None,
@@ -550,7 +553,7 @@ fn empty_selected_provider_auth_is_rejected_by_native_config_validation() {
     let lock_before_run = home.auth_lock_bytes();
 
     let runner_error = run_value(
-        &login_runner(),
+        login_runner(),
         &home,
         transport.clone(),
         None,
@@ -593,7 +596,7 @@ fn existing_credential_provider_mismatch_fails_before_transport_or_mutation() {
     let transport = Arc::new(ScriptedHttpsTransport::new());
 
     let result = run_value(
-        &login_runner(),
+        login_runner(),
         &home,
         transport.clone(),
         None,
@@ -651,7 +654,7 @@ fn alias_device_flow_saves_native_credentials_and_renders_only_redacted_metadata
     let runner = login_runner();
 
     let first = run_cli(
-        &runner,
+        runner,
         &home,
         transport.clone(),
         Some(sender),
@@ -708,7 +711,7 @@ fn alias_device_flow_saves_native_credentials_and_renders_only_redacted_metadata
     queue_success(&transport);
     let (sender, receiver) = device_instruction_channel();
     let second = run_cli(
-        &runner,
+        runner,
         &home,
         transport.clone(),
         Some(sender),
@@ -767,7 +770,7 @@ fn configured_device_flow_treats_403_and_404_as_pending_before_exchange() {
     );
     let (sender, receiver) = device_instruction_channel();
     let result = run_value(
-        &login_runner(),
+        login_runner(),
         &home,
         transport.clone(),
         Some(sender),
@@ -807,7 +810,7 @@ fn fresh_ui_unavailable_failure_does_not_create_auth_or_lock() {
     );
     let runner = login_runner();
     let result = run_value(
-        &runner,
+        runner,
         &home,
         transport.clone(),
         None,
@@ -828,7 +831,7 @@ fn fresh_ui_unavailable_failure_does_not_create_auth_or_lock() {
     let (sender, receiver) = device_instruction_channel();
     drop(receiver);
     let closed = run_value(
-        &runner,
+        runner,
         &home,
         transport.clone(),
         Some(sender),
@@ -852,7 +855,7 @@ fn full_public_instruction_channel_stops_at_start_without_store_mutation() {
     for generation in 1..=4 {
         queue_success(&transport);
         let output = run_cli(
-            &runner,
+            runner,
             &home,
             transport.clone(),
             Some(sender.clone()),
@@ -888,7 +891,7 @@ fn full_public_instruction_channel_stops_at_start_without_store_mutation() {
         ),
     );
     let full = run_value(
-        &runner,
+        runner,
         &fresh_home,
         fifth_transport.clone(),
         Some(sender),

@@ -3,12 +3,20 @@ use rustscript_agent::{
     auth::host::{AuthHost, auth_host_catalog},
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+const HOME_POLICY_SOURCE: &str = "use config; pub fn run(home: resource<auth.host_home>) -> int { config::load_snapshot(&home).policy_generation }";
+const FOREIGN_HOME_SOURCE: &str = "use config; use auth; pub fn run(home: resource<auth.host_home>) -> int { let p = config::load_snapshot(&home).policy_handle; auth::delete(\"fixture-codex\", &p); 1 }";
 
 fn fixture_home() -> PathBuf {
     let root = PathBuf::from(std::env::var("RUSTSCRIPT_AGENT_TEST_TMP").expect("assigned temp"));
@@ -32,28 +40,68 @@ fn fixture_home() -> PathBuf {
     }
     home
 }
-fn vm_for(source: &str) -> Vm {
+fn auth_resource_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn compile_auth_resource_program_uncached(source: &str) -> Arc<Program> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/config_auth_rss/config.yaml");
     let compiled = compile_source_at_path_with_flavor_and_options(
         &path,
         source,
         SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(auth_host_catalog()),
+        CompileSourceFileOptions::default()
+            .with_host_api_catalog(Arc::clone(auth_resource_catalog())),
     )
     .expect("compile RSS");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    Arc::new(compiled.program)
+}
+
+fn compile_auth_resource_program(source: &str) -> Arc<Program> {
+    if source == FOREIGN_HOME_SOURCE {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        return Arc::clone(
+            PROGRAM.get_or_init(|| compile_auth_resource_program_uncached(FOREIGN_HOME_SOURCE)),
+        );
+    }
+    if source == HOME_POLICY_SOURCE {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        return Arc::clone(
+            PROGRAM.get_or_init(|| compile_auth_resource_program_uncached(HOME_POLICY_SOURCE)),
+        );
+    }
+    #[cfg(feature = "config-fixture")]
+    if source == SAVE_SOURCE {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        return Arc::clone(
+            PROGRAM.get_or_init(|| compile_auth_resource_program_uncached(SAVE_SOURCE)),
+        );
+    }
+    compile_auth_resource_program_uncached(source)
+}
+
+fn vm_for_program(program: Arc<Program>, catalog: &HostApiCatalog) -> Vm {
+    let mut vm = Vm::new_shared(program);
     let mut registry = HostFunctionRegistry::restricted();
     AuthHost::new(
         fixture_home(),
         RunCancellation::with_timeout(Duration::from_secs(30)),
     )
     .expect("registration host")
-    .register(&mut registry, auth_host_catalog().as_ref())
+    .register(&mut registry, catalog)
     .expect("register");
     registry.bind_vm_cached(&mut vm).expect("bind");
     assert!(matches!(vm.run().expect("root"), VmStatus::Halted));
     vm
+}
+
+fn vm_for(source: &str) -> Vm {
+    vm_for_program(
+        compile_auth_resource_program(source),
+        auth_resource_catalog().as_ref(),
+    )
 }
 fn home_arg(context: Value) -> Value {
     if let Value::Map(entries) = context {
@@ -301,20 +349,26 @@ fn refresh_issue_is_single_flight_for_one_credential() {
 
 #[test]
 fn unbound_and_foreign_vm_home_have_no_credential_effect() {
-    let source = "use config; use auth; pub fn run(home: resource<auth.host_home>) -> int { let p = config::load_snapshot(&home).policy_handle; auth::delete(\"fixture-codex\", &p); 1 }";
     let home = fixture_home();
     let initial = fs::read(home.join("auth.yaml")).expect("auth");
-    let mut unbound = vm_for(source);
+    let catalog = Arc::clone(auth_resource_catalog());
+    let program = compile_auth_resource_program(FOREIGN_HOME_SOURCE);
+    let repeated_program = compile_auth_resource_program(FOREIGN_HOME_SOURCE);
+    assert!(
+        Arc::ptr_eq(&program, &repeated_program),
+        "identical fixed RSS input must reuse its immutable program"
+    );
+    let mut unbound = vm_for_program(Arc::clone(&program), catalog.as_ref());
     let callable = unbound.resolve_exported_callable("run").expect("export");
     assert!(unbound.invoke_callable(callable, &[Value::Int(1)]).is_err());
-    let mut origin = vm_for(source);
+    let mut origin = vm_for_program(Arc::clone(&program), catalog.as_ref());
     let host = AuthHost::new(
         home.clone(),
         RunCancellation::with_timeout(Duration::from_secs(30)),
     )
     .expect("host");
     let foreign = home_arg(host.bind_vm(&mut origin).expect("origin"));
-    let mut target = vm_for(source);
+    let mut target = vm_for_program(Arc::clone(&program), catalog.as_ref());
     host.bind_vm(&mut target).expect("target");
     let callable = target.resolve_exported_callable("run").expect("export");
     assert!(target.invoke_callable(callable, &[foreign]).is_err());
@@ -323,7 +377,7 @@ fn unbound_and_foreign_vm_home_have_no_credential_effect() {
 
 #[test]
 fn scope_reset_invalidates_old_home_resource() {
-    let source = "use config; pub fn run(home: resource<auth.host_home>) -> int { config::load_snapshot(&home).policy_generation }";
+    let source = HOME_POLICY_SOURCE;
     let mut vm = vm_for(source);
     let host = AuthHost::new(
         fixture_home(),
@@ -348,7 +402,7 @@ fn scope_reset_invalidates_old_home_resource() {
 
 #[test]
 fn revoked_run_cannot_use_home_or_policy() {
-    let source = "use config; pub fn run(home: resource<auth.host_home>) -> int { config::load_snapshot(&home).policy_generation }";
+    let source = HOME_POLICY_SOURCE;
     let mut vm = vm_for(source);
     let host = AuthHost::new(
         fixture_home(),
@@ -365,7 +419,9 @@ fn revoked_run_cannot_use_home_or_policy() {
 #[test]
 fn reload_changes_only_future_vm_admission() {
     let source = "use config; use auth; pub fn run(home: resource<auth.host_home>, id: string) -> int { let p = config::load_snapshot(&home).policy_handle; auth::load_metadata(id, &p).metadata.generation }";
-    let mut old = vm_for(source);
+    let catalog = Arc::clone(auth_resource_catalog());
+    let program = compile_auth_resource_program(source);
+    let mut old = vm_for_program(Arc::clone(&program), catalog.as_ref());
     let home = fixture_home();
     let host = AuthHost::new(
         home.clone(),
@@ -387,7 +443,7 @@ fn reload_changes_only_future_vm_admission() {
         .invoke_callable(callable, &[old_home, Value::string("second")])
         .expect_err("old admission must not widen");
     assert!(failure.to_string().contains("credential_not_admitted"));
-    let mut fresh = vm_for(source);
+    let mut fresh = vm_for_program(Arc::clone(&program), catalog.as_ref());
     let fresh_home = home_arg(host.bind_vm(&mut fresh).expect("new bind"));
     assert_eq!(
         run(&mut fresh, &[fresh_home, Value::string("second")]),
@@ -433,7 +489,7 @@ fn live_resource_budget_releases_closed_slots() {
 
 #[test]
 fn cancellation_and_deadline_reject_bound_home() {
-    let source = "use config; pub fn run(home: resource<auth.host_home>) -> int { config::load_snapshot(&home).policy_generation }";
+    let source = HOME_POLICY_SOURCE;
     let mut vm = vm_for(source);
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(30));
     let host = AuthHost::new(fixture_home(), cancellation.clone()).expect("host");

@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -395,34 +395,67 @@ impl Drop for AmbientRestore {
     }
 }
 
-fn process_fixture(scratch: &Scratch) -> PathBuf {
-    scratch.helper(
-        "process-helper",
-        r#"
+fn process_fixture(_scratch: &Scratch) -> PathBuf {
+    static HELPER: OnceLock<PathBuf> = OnceLock::new();
+    HELPER
+        .get_or_init(|| {
+            let root = PathBuf::from(
+                std::env::var_os("RUSTSCRIPT_AGENT_TEST_TMP")
+                    .expect("assigned process-fixture temp"),
+            );
+            let directory = root.join(format!(
+                "native-browser-process-helper-{}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&directory).expect("create immutable helper directory");
+            let source = directory.join("process-helper.rs");
+            let executable = directory.join("process-helper");
+            fs::write(
+                &source,
+                r#"use std::env;
+use std::fs;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
 unsafe extern "C" { fn raise(signal: i32) -> i32; }
+
+fn marker(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(env::var_os("HOME").expect("isolated fixture home")).join(name)
+}
+
 fn spawn_descendant() {
     let executable = env::current_exe().expect("helper executable");
-    Command::new(executable).arg("descendant").env_clear()
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn().expect("start same-group descendant");
+    let home = env::var_os("HOME").expect("isolated fixture home");
+    Command::new(executable)
+        .arg("descendant")
+        .env_clear()
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start same-group descendant");
 }
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     assert_eq!(args.len(), 1, "the native launcher passes one URL");
     let arg = args[0].to_string_lossy();
     if arg == "descendant" {
         thread::sleep(Duration::from_millis(1500));
-        fs::write(DESCENDANT, "survived").expect("record descendant completion");
+        fs::write(marker("descendant-survived"), "survived")
+            .expect("record descendant completion");
         return;
     }
     if arg == "sibling" {
         thread::sleep(Duration::from_millis(200));
-        fs::write(SIBLING, "survived").expect("record sibling completion");
+        fs::write(marker("sibling-survived"), "survived")
+            .expect("record sibling completion");
         return;
     }
-    fs::write(STARTED, format!("{}", std::process::id())).expect("record launcher pid");
+    fs::write(marker("started"), format!("{}", std::process::id()))
+        .expect("record launcher pid");
     spawn_descendant();
     if arg.contains("mode=nonzero") { std::process::exit(23); }
     if arg.contains("mode=signal") {
@@ -437,7 +470,30 @@ fn main() {
     std::process::exit(25);
 }
 "#,
-        "",
+            )
+            .expect("write immutable process-fixture source");
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let output = Command::new(rustc)
+                .arg("--edition=2024")
+                .arg(&source)
+                .arg("-o")
+                .arg(&executable)
+                .output()
+                .expect("compile process fixture once");
+            assert!(
+                output.status.success(),
+                "process fixture compilation failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            executable
+        })
+        .clone()
+}
+
+fn opener_for_process_fixture(scratch: &Scratch, executable: PathBuf) -> NativeBrowserOpener {
+    opener(
+        executable,
+        BTreeMap::from([("HOME".into(), scratch.0.to_string_lossy().into_owned())]),
     )
 }
 
@@ -445,7 +501,7 @@ fn main() {
 fn successful_launcher_exit_is_only_ack_and_does_not_kill_owned_descendant_group() {
     let scratch = Scratch::new();
     let helper = process_fixture(&scratch);
-    let browser = Arc::new(opener(helper, BTreeMap::new()));
+    let browser = Arc::new(opener_for_process_fixture(&scratch, helper));
     let oauth = host(browser, Arc::new(TestCancel::default()));
     oauth
         .pkce_begin(&policy(DEFAULT_BUDGET), intent_mode("ack"))
@@ -461,7 +517,7 @@ fn nonzero_exit_and_signal_kill_only_the_owned_launcher_group_and_reap_direct_ch
     for mode in ["nonzero", "signal"] {
         let scratch = Scratch::new();
         let helper = process_fixture(&scratch);
-        let browser = Arc::new(opener(helper, BTreeMap::new()));
+        let browser = Arc::new(opener_for_process_fixture(&scratch, helper));
         let oauth = host(browser, Arc::new(TestCancel::default()));
         let result = oauth.pkce_begin(&policy(DEFAULT_BUDGET), intent_mode(mode));
         assert!(result.is_err(), "{mode} launcher outcome is an error");
@@ -485,6 +541,7 @@ fn cancellation_kills_owned_launcher_group_within_budget_and_preserves_unrelated
     let sibling = Command::new(&helper)
         .arg("sibling")
         .env_clear()
+        .env("HOME", scratch.0.as_os_str())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -493,7 +550,7 @@ fn cancellation_kills_owned_launcher_group_within_budget_and_preserves_unrelated
         .expect("spawn unrelated sibling group");
     let mut sibling = ChildGuard::new(sibling);
     let cancel = Arc::new(TestCancel::default());
-    let browser = Arc::new(opener(helper, BTreeMap::new()));
+    let browser = Arc::new(opener_for_process_fixture(&scratch, helper));
     let oauth = Arc::new(host(browser, cancel.clone()));
     let worker_cancel = Arc::clone(&cancel);
     let (sender, receiver) = mpsc::channel();
@@ -531,7 +588,7 @@ fn cancellation_kills_owned_launcher_group_within_budget_and_preserves_unrelated
 fn deadline_kills_owned_launcher_group_without_a_second_grace_period() {
     let scratch = Scratch::new();
     let helper = process_fixture(&scratch);
-    let browser = Arc::new(opener(helper, BTreeMap::new()));
+    let browser = Arc::new(opener_for_process_fixture(&scratch, helper));
     let oauth = host(browser, Arc::new(TestCancel::default()));
     let started_at = Instant::now();
     let result = oauth.pkce_begin(&policy(CANCEL_BUDGET), intent_mode("deadline"));

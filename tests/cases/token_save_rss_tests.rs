@@ -10,10 +10,15 @@ use rustscript_agent::{
     },
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 const STALE_ACCESS: &str = "KK_SAVE_STALE_ACCESS_SYNTHETIC";
 const STALE_REFRESH: &str = "KK_SAVE_STALE_REFRESH_SYNTHETIC";
@@ -83,11 +88,14 @@ pub fn cleanup(policy: resource<auth.policy>) -> () {
 }
 "#;
 
-fn production_source() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/token_save.rss");
-    let mut source = fs::read_to_string(path).expect("production token-save RSS entry");
-    source.push_str(TEST_PROBES);
-    source
+fn production_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/token_save.rss");
+        let mut source = fs::read_to_string(path).expect("production token-save RSS entry");
+        source.push_str(TEST_PROBES);
+        source
+    })
 }
 
 struct TempHome(PathBuf);
@@ -169,18 +177,36 @@ fn record(fields: Vec<(&str, Value)>) -> Value {
     )
 }
 
-fn compile_vm(auth: &AuthHost, source: &str) -> Vm {
+fn token_save_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn compile_token_save_program(source: &str, catalog: &Arc<HostApiCatalog>) -> Arc<Program> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/config_auth_rss/config.yaml");
-    let catalog = auth_host_catalog();
     let compiled = compile_source_at_path_with_flavor_and_options(
         &path,
         source,
         SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
+        CompileSourceFileOptions::default().with_host_api_catalog(Arc::clone(catalog)),
     )
     .expect("compile against the pinned restricted auth catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    Arc::new(compiled.program)
+}
+
+fn token_save_program(source: &str) -> Arc<Program> {
+    let catalog = token_save_catalog();
+    if source == production_source() {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        return Arc::clone(PROGRAM.get_or_init(|| compile_token_save_program(source, catalog)));
+    }
+    compile_token_save_program(source, catalog)
+}
+
+fn compile_vm(auth: &AuthHost, source: &str) -> Vm {
+    let catalog = Arc::clone(token_save_catalog());
+    let mut vm = Vm::new_shared(token_save_program(source));
     let mut registry = HostFunctionRegistry::restricted();
     auth.register(&mut registry, catalog.as_ref())
         .expect("register the native auth catalog");
@@ -386,7 +412,7 @@ fn native_none_credential_enrollment_saves_generation_one_without_refresh() {
     );
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let auth = native_enrollment_host(&home, transport.clone(), cancellation);
-    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, &production_source());
+    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, production_source());
 
     let captured = invoke(&mut vm, "capture_enrollment", std::slice::from_ref(&policy));
     assert_eq!(field(&captured, "ok"), &Value::Bool(true), "{captured:?}");
@@ -457,7 +483,7 @@ fn native_refresh_commit_replaces_tokens_and_returns_persisted_metadata() {
         ),
     );
     let auth = native_host(&home, transport.clone());
-    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, &production_source());
+    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, production_source());
     let (access, refresh) = capture_slots(&mut vm, &policy);
     assert_eq!(transport.take_sent().len(), 1, "native refresh transport");
     let input = save_input(
@@ -518,7 +544,7 @@ fn invalid_metadata_guard_preserves_native_store_and_enclosing_cleanup_retires_s
         ),
     );
     let auth = native_host(&home, transport.clone());
-    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, &production_source());
+    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, production_source());
     let (access, refresh) = capture_slots(&mut vm, &policy);
     let before = fs::read(home.0.join("auth.yaml")).expect("snapshot actual auth store");
     let input = save_input(
@@ -574,7 +600,7 @@ fn native_save_rejection_is_redacted_and_does_not_change_store() {
         ),
     );
     let auth = native_host(&home, transport.clone());
-    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, &production_source());
+    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, production_source());
     let (access, refresh) = capture_slots(&mut vm, &policy);
     let before = fs::read(home.0.join("auth.yaml")).expect("snapshot actual auth store");
     let input = save_input_for(SaveInputSpec {
@@ -632,7 +658,7 @@ fn native_secret_slot_kind_provenance_rejection_is_redacted_and_cleanup_retires_
         ),
     );
     let auth = native_host(&home, transport.clone());
-    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, &production_source());
+    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, production_source());
     let (original_access, refresh_candidate) = capture_slots(&mut vm, &policy);
     assert_eq!(transport.take_sent().len(), 1, "native refresh transport");
     assert!(!matches!(original_access, Value::Null));
@@ -695,7 +721,7 @@ fn cancelled_native_cas_fails_closed_without_persisted_mutation() {
     );
     let cancellation = RunCancellation::with_timeout(Duration::from_secs(10));
     let auth = native_host_with_cancellation(&home, transport.clone(), cancellation.clone());
-    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, &production_source());
+    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, production_source());
     let (access, refresh) = capture_slots(&mut vm, &policy);
     let before = fs::read(home.0.join("auth.yaml")).expect("snapshot actual auth store");
     cancellation.request(rustscript_agent::CancellationReason::Requested);
@@ -745,7 +771,7 @@ fn closed_native_candidate_cannot_be_reported_as_success() {
         ),
     );
     let auth = native_host(&home, transport.clone());
-    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, &production_source());
+    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, production_source());
     let (access, refresh) = capture_slots(&mut vm, &policy);
     let before = fs::read(home.0.join("auth.yaml")).expect("snapshot actual auth store");
     let _ = invoke(&mut vm, "close_slot", std::slice::from_ref(&access));
@@ -790,10 +816,10 @@ fn foreign_owner_home_and_policy_cannot_report_save_success() {
     );
     let foreign_transport = Arc::new(ScriptedHttpsTransport::new());
     let auth = native_host(&home, transport.clone());
-    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, &production_source());
+    let (mut vm, home_handle, policy) = bind_and_snapshot(&auth, production_source());
     let foreign_auth = native_host(&foreign_home, foreign_transport);
     let (mut foreign_vm, foreign_home_handle, foreign_policy) =
-        bind_and_snapshot(&foreign_auth, &production_source());
+        bind_and_snapshot(&foreign_auth, production_source());
     let (access, refresh) = capture_slots(&mut vm, &policy);
     let before = fs::read(home.0.join("auth.yaml")).expect("snapshot actual auth store");
     let input = save_input(
@@ -857,7 +883,7 @@ fn prepare_two_generations(
         ),
     );
     let stale_auth = native_host(&home, stale_transport.clone());
-    let (mut stale_vm, stale_home, stale_policy) = bind_and_snapshot(&stale_auth, &source);
+    let (mut stale_vm, stale_home, stale_policy) = bind_and_snapshot(&stale_auth, source);
     let (stale_access, stale_refresh) = capture_slots(&mut stale_vm, &stale_policy);
     assert_eq!(
         stale_transport.take_sent().len(),
@@ -873,7 +899,7 @@ fn prepare_two_generations(
         ),
     );
     let writer_auth = native_host(&home, writer_transport.clone());
-    let (mut writer_vm, _writer_home, writer_policy) = bind_and_snapshot(&writer_auth, &source);
+    let (mut writer_vm, _writer_home, writer_policy) = bind_and_snapshot(&writer_auth, source);
     let (writer_access, writer_refresh) = capture_slots(&mut writer_vm, &writer_policy);
     assert_eq!(
         writer_transport.take_sent().len(),

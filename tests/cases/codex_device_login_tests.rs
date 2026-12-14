@@ -10,15 +10,16 @@ use rustscript_agent::{
     },
 };
 use rustscript_vm::{
-    CallOutcome, CallReturn, CompileSourceFileOptions, HostApiBuilder, HostFunctionRegistry,
-    HostFunctionSchema, HostParamSchema, HostTypeSchema, SourceFlavor, Value, Vm, VmStatus,
-    catalog_import_schemas, compile_source_at_path_with_flavor_and_options,
+    CallOutcome, CallReturn, CompileSourceFileOptions, HostApiBuilder, HostApiCatalog,
+    HostFunctionRegistry, HostFunctionSchema, HostParamSchema, HostTypeSchema, Program,
+    SourceFlavor, Value, Vm, VmStatus, catalog_import_schemas,
+    compile_source_at_path_with_flavor_and_options,
 };
 use std::{
     fs,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -123,28 +124,49 @@ fn emit_instruction(vm: &mut Vm, args: &[Value]) -> rustscript_vm::VmResult<Call
     Ok(CallOutcome::Return(CallReturn::One(Value::Null)))
 }
 
-fn fixture_catalog() -> Arc<rustscript_vm::HostApiCatalog> {
-    let base = auth_host_catalog();
-    let mut builder = HostApiBuilder::new();
-    for resource in base.resources() {
-        builder.resource(resource.clone());
-    }
-    for named in base.structs() {
-        builder.named_struct(named.clone());
-    }
-    for function in base.functions() {
-        builder.function(function.clone());
-    }
-    builder.function(HostFunctionSchema::with_return(
-        "test::emit_instruction",
-        vec![
-            HostParamSchema::value("verification_url", HostTypeSchema::String),
-            HostParamSchema::value("user_code", HostTypeSchema::String),
-            HostParamSchema::value("expires_in_seconds", HostTypeSchema::Int),
-        ],
-        HostTypeSchema::Unit,
-    ));
-    Arc::new(builder.build().expect("test catalog"))
+fn fixture_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let base = auth_host_catalog();
+        let mut builder = HostApiBuilder::new();
+        for resource in base.resources() {
+            builder.resource(resource.clone());
+        }
+        for named in base.structs() {
+            builder.named_struct(named.clone());
+        }
+        for function in base.functions() {
+            builder.function(function.clone());
+        }
+        builder.function(HostFunctionSchema::with_return(
+            "test::emit_instruction",
+            vec![
+                HostParamSchema::value("verification_url", HostTypeSchema::String),
+                HostParamSchema::value("user_code", HostTypeSchema::String),
+                HostParamSchema::value("expires_in_seconds", HostTypeSchema::Int),
+            ],
+            HostTypeSchema::Unit,
+        ));
+        Arc::new(builder.build().expect("test catalog"))
+    })
+}
+
+fn fixture_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex_device/native_entry.rss");
+        let source = fs::read_to_string(&path).expect("native entry fixture");
+        let catalog = Arc::clone(fixture_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile native RSS wrapper against exact auth catalog");
+        Arc::new(compiled.program)
+    })
 }
 
 struct FixtureHome(PathBuf);
@@ -175,18 +197,8 @@ impl Drop for FixtureHome {
 }
 
 fn compiled_vm(auth: &AuthHost) -> Vm {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/codex_device/native_entry.rss");
-    let source = fs::read_to_string(&path).expect("native entry fixture");
-    let catalog = fixture_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .expect("compile native RSS wrapper against exact auth catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(fixture_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(fixture_program()));
     let mut registry = HostFunctionRegistry::restricted();
     auth.register(&mut registry, catalog.as_ref())
         .expect("register native auth catalog");

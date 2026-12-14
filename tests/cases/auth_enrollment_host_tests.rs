@@ -12,10 +12,15 @@ use rustscript_agent::{
     },
 };
 use rustscript_vm::{
-    CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-    compile_source_at_path_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor, Value,
+    Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
 };
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 const TARGET: &str = "enrollment-target";
 
@@ -219,18 +224,32 @@ fn assert_no_secrets(rendered: &str) {
         assert!(!rendered.contains(secret), "private data in public output");
     }
 }
+fn enrollment_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn enrollment_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/enrollment_contract.rss");
+        let source = fs::read_to_string(&path).expect("generic enrollment RSS contract");
+        let catalog = Arc::clone(enrollment_catalog());
+        let compiled = compile_source_at_path_with_flavor_and_options(
+            &path,
+            &source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile real enrollment contract against exact catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn vm_for(auth: &AuthHost) -> Vm {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/auth/enrollment_contract.rss");
-    let source = fs::read_to_string(&path).expect("generic enrollment RSS contract");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_at_path_with_flavor_and_options(
-        &path,
-        &source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .expect("compile real enrollment contract against exact catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(enrollment_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(enrollment_program()));
     let mut registry = HostFunctionRegistry::restricted();
     auth.register(&mut registry, catalog.as_ref())
         .expect("register exact catalog");

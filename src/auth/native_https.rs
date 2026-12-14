@@ -747,14 +747,13 @@ mod tests {
     );
 
     fn server() -> BasicTlsServer {
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(certified.cert.der().clone()).unwrap();
+        let identity = scripted_tls_identity();
+        let roots = identity.roots.clone();
         let tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
-                vec![certified.cert.der().clone()],
-                PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+                vec![identity.certificate.clone()],
+                PrivatePkcs8KeyDer::from(identity.private_key_der.clone()).into(),
             )
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -859,6 +858,28 @@ mod tests {
         }
     }
 
+    struct ScriptedTlsIdentity {
+        certificate: rustls::pki_types::CertificateDer<'static>,
+        private_key_der: Vec<u8>,
+        roots: rustls::RootCertStore,
+    }
+
+    fn scripted_tls_identity() -> &'static ScriptedTlsIdentity {
+        static IDENTITY: OnceLock<ScriptedTlsIdentity> = OnceLock::new();
+        IDENTITY.get_or_init(|| {
+            let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let certificate = certified.cert.der().clone();
+            let private_key_der = certified.signing_key.serialize_der();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(certificate.clone()).unwrap();
+            ScriptedTlsIdentity {
+                certificate,
+                private_key_der,
+                roots,
+            }
+        })
+    }
+
     type ScriptedServer = (
         String,
         rustls::RootCertStore,
@@ -876,14 +897,13 @@ mod tests {
         reply: Reply,
         upload: Option<(usize, Duration)>,
     ) -> ScriptedServer {
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(certified.cert.der().clone()).unwrap();
+        let identity = scripted_tls_identity();
+        let roots = identity.roots.clone();
         let tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
-                vec![certified.cert.der().clone()],
-                PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+                vec![identity.certificate.clone()],
+                PrivatePkcs8KeyDer::from(identity.private_key_der.clone()).into(),
             )
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1372,14 +1392,13 @@ mod tests {
 
     impl AdmissionServerSetup {
         fn new() -> (Self, String, rustls::RootCertStore) {
-            let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(certified.cert.der().clone()).unwrap();
+            let identity = scripted_tls_identity();
+            let roots = identity.roots.clone();
             let tls = rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(
-                    vec![certified.cert.der().clone()],
-                    PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+                    vec![identity.certificate.clone()],
+                    PrivatePkcs8KeyDer::from(identity.private_key_der.clone()).into(),
                 )
                 .unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2976,9 +2995,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn commands_runner() -> crate::runtime::AuthEntryRunner {
-        crate::runtime::AuthEntryRunner::from_bundle("rss/auth/commands.rss", COMMANDS_SOURCES)
-            .expect("compile the complete production auth command bundle")
+    fn commands_runner() -> &'static crate::runtime::AuthEntryRunner {
+        static RUNNER: OnceLock<crate::runtime::AuthEntryRunner> = OnceLock::new();
+        RUNNER.get_or_init(|| {
+            crate::runtime::AuthEntryRunner::from_bundle("rss/auth/commands.rss", COMMANDS_SOURCES)
+                .expect("compile the complete production auth command bundle")
+        })
     }
 
     #[cfg(unix)]
@@ -3791,7 +3813,7 @@ mod tests {
             let sender = crate::auth::host::DeviceInstructionSender::from_sink(sink);
             let cancellation =
                 crate::runtime::RunCancellation::with_timeout(Duration::from_secs(10));
-            let result = run_native_login(&runner, &home.0, server.roots(), sender, &cancellation)
+            let result = run_native_login(runner, &home.0, server.roots(), sender, &cancellation)
                 .expect("execute the actual auth.login command entry");
             let output = reader
                 .join()
@@ -3902,7 +3924,7 @@ mod tests {
         let sender = crate::auth::host::DeviceInstructionSender::from_sink(sink);
         let cancellation = crate::runtime::RunCancellation::with_timeout(Duration::from_secs(10));
 
-        let result = run_native_login(&runner, &home.0, server.roots(), sender, &cancellation)
+        let result = run_native_login(runner, &home.0, server.roots(), sender, &cancellation)
             .expect("RSS returns the native output failure as a sanitized result");
         assert_login_failed(&result, "ui_sink_closed");
         assert_private_values_absent(&format!("{result:?}"), &[secret]);

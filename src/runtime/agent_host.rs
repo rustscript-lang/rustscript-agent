@@ -7913,8 +7913,10 @@ mod logical_option_boundary_tests {
     use super::*;
     use crate::runtime::cancellation::CancellationReason;
     use rustscript_vm::{
-        CompileSourceFileOptions, SourceFlavor, VmStatus, compile_source_with_flavor_and_options,
+        CompileSourceFileOptions, HostApiCatalog, Program, SourceFlavor, VmStatus,
+        compile_source_with_flavor_and_options,
     };
+    use std::sync::OnceLock;
 
     const SOURCE: &str = r#"
 pub fn control_ok() -> bool {
@@ -7952,13 +7954,26 @@ pub fn run() -> map {
 }
 "#;
 
+    fn logical_option_catalog() -> &'static Arc<HostApiCatalog> {
+        static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+        CATALOG.get_or_init(agent_host_catalog)
+    }
+
+    fn logical_option_program() -> &'static Arc<Program> {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        PROGRAM.get_or_init(|| {
+            let catalog = Arc::clone(logical_option_catalog());
+            let options = CompileSourceFileOptions::default().with_host_api_catalog(catalog);
+            let compiled =
+                compile_source_with_flavor_and_options(SOURCE, SourceFlavor::RustScript, options)
+                    .expect("compile agent boundary probe");
+            Arc::new(compiled.program)
+        })
+    }
+
     fn bound_vm(cancellation: RunCancellation) -> Vm {
-        let catalog = agent_host_catalog();
-        let options = CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone());
-        let compiled =
-            compile_source_with_flavor_and_options(SOURCE, SourceFlavor::RustScript, options)
-                .expect("compile agent boundary probe");
-        let mut vm = Vm::new_shared(Arc::new(compiled.program));
+        let catalog = Arc::clone(logical_option_catalog());
+        let mut vm = Vm::new_shared(Arc::clone(logical_option_program()));
         let mut registry = HostFunctionRegistry::restricted();
         register_agent_host_functions(&mut registry, catalog.as_ref())
             .expect("register agent descriptors");
@@ -8071,9 +8086,10 @@ mod guardian_real_entry_tests {
     use super::*;
     use crate::runtime::cancellation::CancellationReason;
     use rustscript_vm::{
-        CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, VmStatus,
-        compile_source_at_path_with_flavor_and_options,
+        CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor,
+        VmStatus, compile_source_at_path_with_flavor_and_options,
     };
+    use std::sync::OnceLock;
 
     fn field<'a>(value: &'a Value, name: &str) -> &'a Value {
         let Value::Map(entries) = value else {
@@ -8095,24 +8111,37 @@ mod guardian_real_entry_tests {
         }
     }
 
+    fn guardian_catalog() -> &'static Arc<HostApiCatalog> {
+        static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+        CATALOG.get_or_init(agent_host_catalog)
+    }
+
+    fn guardian_program() -> &'static Arc<Program> {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        PROGRAM.get_or_init(|| {
+            let path =
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/guardian.rss");
+            let source = std::fs::read_to_string(&path).expect("bundled Guardian source");
+            let catalog = Arc::clone(guardian_catalog());
+            let compiled = compile_source_at_path_with_flavor_and_options(
+                &path,
+                &source,
+                SourceFlavor::RustScript,
+                CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+            )
+            .expect("the real Guardian entry must compile against the production catalog");
+            Arc::new(compiled.program)
+        })
+    }
+
     fn guardian_vm(provider: &Arc<ScriptedProvider>) -> Vm {
-        let path =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/guardian.rss");
-        let source = std::fs::read_to_string(&path).expect("bundled Guardian source");
-        let catalog = agent_host_catalog();
-        let compiled = compile_source_at_path_with_flavor_and_options(
-            &path,
-            &source,
-            SourceFlavor::RustScript,
-            CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-        )
-        .expect("the real Guardian entry must compile against the production catalog");
+        let catalog = Arc::clone(guardian_catalog());
         // The pinned core's trace tier-up needs the `cranelift-jit` feature,
         // which this build does not enable. Guardian loops over its prompts, so
         // it would trip the tier-up path; the interpreter is the configuration
         // under test here.
         let mut vm = Vm::new_shared_with_jit_config(
-            Arc::new(compiled.program),
+            Arc::clone(guardian_program()),
             rustscript_vm::jit::JitConfig {
                 enabled: false,
                 ..rustscript_vm::jit::JitConfig::default()

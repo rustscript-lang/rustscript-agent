@@ -554,10 +554,10 @@ mod tests {
     };
     use crate::runtime::RunCancellation;
     use rustscript_vm::{
-        CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm, VmStatus,
-        compile_source_at_path_with_flavor_and_options,
+        CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program, SourceFlavor,
+        Value, Vm, VmStatus, compile_source_at_path_with_flavor_and_options,
     };
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
     const OPEN_SOURCE: &str = r#"
@@ -719,17 +719,26 @@ mod tests {
         }
     }
 
-    fn compile_open_fixture() -> Arc<rustscript_vm::Program> {
-        let source_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/workspace.rss");
-        let catalog = auth_host_catalog();
-        let compiled = compile_source_at_path_with_flavor_and_options(
-            &source_path,
-            OPEN_SOURCE,
-            SourceFlavor::RustScript,
-            CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-        )
-        .expect("compile restricted native workspace call");
-        Arc::new(compiled.program)
+    fn workspace_auth_catalog() -> &'static Arc<HostApiCatalog> {
+        static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+        CATALOG.get_or_init(auth_host_catalog)
+    }
+
+    fn compile_open_fixture() -> Arc<Program> {
+        static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+        Arc::clone(PROGRAM.get_or_init(|| {
+            let source_path =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/workspace.rss");
+            let catalog = Arc::clone(workspace_auth_catalog());
+            let compiled = compile_source_at_path_with_flavor_and_options(
+                &source_path,
+                OPEN_SOURCE,
+                SourceFlavor::RustScript,
+                CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+            )
+            .expect("compile restricted native workspace call");
+            Arc::new(compiled.program)
+        }))
     }
 
     fn typed_open_vm(host: &AuthHost) -> (Vm, Value) {
@@ -740,7 +749,7 @@ mod tests {
 
     fn prepare_open_vm(host: &AuthHost) -> Vm {
         let mut vm = Vm::new_shared(compile_open_fixture());
-        let catalog = auth_host_catalog();
+        let catalog = Arc::clone(workspace_auth_catalog());
         let mut registry = HostFunctionRegistry::restricted();
         host.register(&mut registry, catalog.as_ref())
             .expect("install production auth/workspace host");

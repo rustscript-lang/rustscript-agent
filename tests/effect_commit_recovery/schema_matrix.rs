@@ -1,21 +1,41 @@
 use super::*;
-fn validator(name: &str) -> jsonschema::Validator {
-    let docs = rustscript_agent::plugins::canonical_schema_documents().unwrap();
-    let mut registry = jsonschema::Registry::new();
-    let mut selected = None;
-    for (filename, text) in docs {
-        let schema: Value = serde_json::from_str(&text).unwrap();
-        jsonschema::draft202012::meta::validate(&schema).unwrap();
-        let id = schema["$id"].as_str().unwrap().to_string();
-        if filename == name {
-            selected = Some(schema.clone());
+use std::sync::OnceLock;
+
+struct CanonicalSchemaSet {
+    registry: jsonschema::Registry<'static>,
+    documents: Vec<(String, Value)>,
+}
+
+fn canonical_schema_set() -> &'static CanonicalSchemaSet {
+    static SCHEMAS: OnceLock<CanonicalSchemaSet> = OnceLock::new();
+    SCHEMAS.get_or_init(|| {
+        let docs = rustscript_agent::plugins::canonical_schema_documents().unwrap();
+        let mut registry = jsonschema::Registry::new();
+        let mut documents = Vec::with_capacity(docs.len());
+        for (filename, text) in docs {
+            let schema: Value = serde_json::from_str(&text).unwrap();
+            jsonschema::draft202012::meta::validate(&schema).unwrap();
+            let id = schema["$id"].as_str().unwrap().to_string();
+            registry = registry.add(id, schema.clone()).unwrap();
+            documents.push((filename.to_owned(), schema));
         }
-        registry = registry.add(id, schema).unwrap();
-    }
-    let registry = registry.prepare().unwrap();
+        CanonicalSchemaSet {
+            registry: registry.prepare().unwrap(),
+            documents,
+        }
+    })
+}
+
+fn validator(name: &str) -> jsonschema::Validator {
+    let schemas = canonical_schema_set();
+    let selected = schemas
+        .documents
+        .iter()
+        .find_map(|(filename, schema)| (filename == name).then(|| schema.clone()))
+        .unwrap();
     jsonschema::options()
-        .with_registry(&registry)
-        .build(&selected.unwrap())
+        .with_registry(&schemas.registry)
+        .build(&selected)
         .unwrap()
 }
 #[tokio::test(flavor = "multi_thread")]

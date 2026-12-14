@@ -8,12 +8,12 @@ use rustscript_agent::auth::{
 };
 use rustscript_agent::runtime::{AuthCommandInput, AuthEntryRunner};
 use rustscript_vm::{
-    CapabilityProfile, CompileSourceFileOptions, HostFunctionRegistry, SourceFlavor, Value, Vm,
-    VmStatus, compile_source_with_flavor_and_options,
+    CapabilityProfile, CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, Program,
+    SourceFlavor, Value, Vm, VmStatus, compile_source_with_flavor_and_options,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const AUTH_ENTRY_TRANSPORT_PROOF_RSS: &str = r#"
@@ -167,16 +167,29 @@ fn assert_envelope_shape(value: &Value) {
     );
 }
 
+fn public_json_catalog() -> &'static Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(auth_host_catalog)
+}
+
+fn public_json_program() -> &'static Arc<Program> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let source = include_str!("../../rss/auth/public_json_contract.rss");
+        let catalog = Arc::clone(public_json_catalog());
+        let compiled = compile_source_with_flavor_and_options(
+            source,
+            SourceFlavor::RustScript,
+            CompileSourceFileOptions::default().with_host_api_catalog(catalog),
+        )
+        .expect("compile exact auth RSS catalog");
+        Arc::new(compiled.program)
+    })
+}
+
 fn bound_vm(home: &FixtureHome) -> (Vm, AuthHost, Value, Value) {
-    let source = include_str!("../../rss/auth/public_json_contract.rss");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_with_flavor_and_options(
-        source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .expect("compile exact auth RSS catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(public_json_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(public_json_program()));
     let mut registry = HostFunctionRegistry::restricted();
     let auth = AuthHost::new(
         home.0.clone(),
@@ -201,15 +214,8 @@ fn bound_vm(home: &FixtureHome) -> (Vm, AuthHost, Value, Value) {
 }
 
 fn vm_with_public_json_policy(auth: &AuthHost) -> (Vm, Value) {
-    let source = include_str!("../../rss/auth/public_json_contract.rss");
-    let catalog = auth_host_catalog();
-    let compiled = compile_source_with_flavor_and_options(
-        source,
-        SourceFlavor::RustScript,
-        CompileSourceFileOptions::default().with_host_api_catalog(catalog.clone()),
-    )
-    .expect("compile exact auth RSS catalog");
-    let mut vm = Vm::new_shared(Arc::new(compiled.program));
+    let catalog = Arc::clone(public_json_catalog());
+    let mut vm = Vm::new_shared(Arc::clone(public_json_program()));
     let mut registry = HostFunctionRegistry::restricted();
     auth.register(&mut registry, catalog.as_ref())
         .expect("register exact auth catalog");
