@@ -8,7 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -89,19 +89,25 @@ fn assert_temp_path_is_lease_safe(path: &std::path::Path) {
     );
 }
 
+static LOOP_RUNNER_TEMPLATE_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+fn loop_runner_template() -> &'static AgentRunner {
+    static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        LOOP_RUNNER_TEMPLATE_BUILDS.fetch_add(1, Ordering::SeqCst);
+        AgentRunner::from_file(agent_root().join("main.rss"), AgentConfig::default())
+            .expect("production loop policy should compile")
+    })
+}
+
 fn loop_runner() -> AgentRunner {
-    AgentRunner::from_file(agent_root().join("main.rss"), AgentConfig::default())
-        .expect("production loop policy should compile")
+    loop_runner_template()
+        .clone()
+        .with_host(AgentHostBridges::default())
 }
 
 fn shared_count_matrix_loop_runner() -> AgentRunner {
-    static RUNNER: OnceLock<AgentRunner> = OnceLock::new();
-    RUNNER
-        .get_or_init(|| {
-            AgentRunner::from_file(agent_root().join("main.rss"), AgentConfig::default())
-                .expect("production loop policy should compile")
-        })
-        .clone()
+    loop_runner()
 }
 
 fn configure_shared_count_matrix_runner(
@@ -854,6 +860,11 @@ fn loop_text_only_response_produces_final_answer() {
     assert_eq!(request["model"], json!("test-model"));
     assert_eq!(request["provider"], json!("openai"));
     assert_eq!(request["messages"][0]["role"], json!("user"));
+    assert_eq!(
+        LOOP_RUNNER_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+        1,
+        "serial loop cases reuse the fixed immutable main runner template"
+    );
 }
 
 #[test]

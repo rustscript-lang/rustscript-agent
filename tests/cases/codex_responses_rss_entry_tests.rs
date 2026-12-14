@@ -22,12 +22,15 @@ use provider_opaque_fixture::{
     sse_events, vm_value_to_json,
 };
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use opaque_chat_stream::StreamTransport;
 use rustscript_agent::auth::oauth::ScriptedHttpsTransport;
-use rustscript_agent::{AgentRunner, RunCancellation};
+use rustscript_agent::{AgentConfig, AgentHostBridges, AgentRunner, RunCancellation};
 use rustscript_vm::Value;
 use serde_json::{Value as JsonValue, json};
 
@@ -36,6 +39,30 @@ const BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const CREDENTIAL: &str = "fixture-codex";
 const ACCESS: &str = "SYNTHETIC_ACCESS_TOKEN";
 const EXPECTED_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+static RETRY_FLAG_HARNESS_TEMPLATE_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+fn retry_flag_harness_template() -> &'static AgentRunner {
+    static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        RETRY_FLAG_HARNESS_TEMPLATE_BUILDS.fetch_add(1, Ordering::SeqCst);
+        AgentRunner::from_file(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/llm/harness.rss"),
+            AgentConfig::default(),
+        )
+        .expect("compile fixed Codex Responses harness entry")
+    })
+}
+
+fn retry_flag_runner(home: &FixtureHome, transport: Arc<FailedTransport>) -> AgentRunner {
+    let bridges = AgentHostBridges {
+        auth_host_factory: Some(home.auth_factory(transport)),
+        ..AgentHostBridges::default()
+    };
+    retry_flag_harness_template()
+        .clone()
+        .with_host(bridges)
+        .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)))
+}
 
 fn run_harness(
     runner: &AgentRunner,
@@ -302,7 +329,7 @@ fn native_transport_retry_flag_excludes_cancellation_revocation_and_malformed_da
         for stream in [false, true] {
             let home = codex_home();
             let transport = Arc::new(FailedTransport(failure.clone()));
-            let runner = harness_runner(&home, transport);
+            let runner = retry_flag_runner(&home, transport);
             let result = run_harness(
                 &runner,
                 "openai_responses",
@@ -318,6 +345,11 @@ fn native_transport_retry_flag_excludes_cancellation_revocation_and_malformed_da
             );
             assert!(!result.to_string().contains("PRIVATE_TRANSPORT_DETAIL"));
         }
+        assert_eq!(
+            RETRY_FLAG_HARNESS_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+            1,
+            "retry and stream variants share one fixed harness template"
+        );
     }
 }
 

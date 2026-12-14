@@ -27,19 +27,31 @@ use std::{
 };
 const ID: &str = "synthetic-openai";
 const OLD: &str = "SYNTHETIC_EXISTING_ACCESS";
-fn real_loop(home: &FixtureHome, transport: Arc<ScriptedHttpsTransport>) -> Value {
-    let runner = AgentRunner::from_file(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/main.rss"),
-        AgentConfig::default(),
-    )
-    .expect("compile actual main")
-    .with_host(AgentHostBridges {
-        auth_host_factory: Some(home.auth_factory(transport)),
-        ..AgentHostBridges::default()
+static REAL_LOOP_TEMPLATE_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn main_runner_template() -> &'static AgentRunner {
+    static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        REAL_LOOP_TEMPLATE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        AgentRunner::from_file(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/agent/main.rss"),
+            AgentConfig::default(),
+        )
+        .expect("compile actual main")
     })
-    .with_skip_sleep(true)
-    .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)));
-    vm_value_to_json(
+}
+
+fn real_loop(home: &FixtureHome, transport: Arc<ScriptedHttpsTransport>) -> Value {
+    let runner = main_runner_template()
+        .clone()
+        .with_host(AgentHostBridges {
+            auth_host_factory: Some(home.auth_factory(transport)),
+            ..AgentHostBridges::default()
+        })
+        .with_skip_sleep(true)
+        .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)));
+    let decision = vm_value_to_json(
         &runner
             .run_with_context(json_to_vm_value(&json!({
                 "credential_id": ID, "provider": "openai", "model": "requested-model",
@@ -47,7 +59,13 @@ fn real_loop(home: &FixtureHome, transport: Arc<ScriptedHttpsTransport>) -> Valu
                 "limits": {"max_turns": 8, "max_tool_calls": 8}
             })))
             .expect("real main decision"),
-    )
+    );
+    assert_eq!(
+        REAL_LOOP_TEMPLATE_BUILDS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "fixed main runner template is shared across independent provider calls"
+    );
+    decision
 }
 fn completed() -> Value {
     json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "completed answer"}}]})

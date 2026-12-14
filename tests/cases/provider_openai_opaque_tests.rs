@@ -6,7 +6,8 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustscript_agent::auth::{
@@ -19,6 +20,8 @@ use rustscript_agent::auth::{
 use rustscript_agent::{AgentConfig, AgentHostBridges, AgentRunner, RunCancellation};
 use rustscript_vm::Value;
 use serde_json::{Value as JsonValue, json};
+
+static OPENAI_OPAQUE_TEMPLATE_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
 struct FixtureHome(PathBuf);
 
@@ -65,6 +68,18 @@ impl Drop for FixtureHome {
     }
 }
 
+fn openai_opaque_runner_template() -> &'static AgentRunner {
+    static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        OPENAI_OPAQUE_TEMPLATE_BUILDS.fetch_add(1, Ordering::SeqCst);
+        AgentRunner::from_file(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/llm/openai_opaque_chat.rss"),
+            AgentConfig::default(),
+        )
+        .expect("compile production opaque OpenAI Chat entry")
+    })
+}
+
 fn fixture_runner<T: BoundedHttpsTransport + 'static>(
     home: &FixtureHome,
     transport: Arc<T>,
@@ -97,13 +112,10 @@ fn fixture_runner_with_clock<T: BoundedHttpsTransport + 'static>(
         auth_host_factory: Some(factory),
         ..AgentHostBridges::default()
     };
-    AgentRunner::from_file(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/llm/openai_opaque_chat.rss"),
-        AgentConfig::default(),
-    )
-    .expect("compile production opaque OpenAI Chat entry")
-    .with_host(bridges)
-    .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)))
+    openai_opaque_runner_template()
+        .clone()
+        .with_host(bridges)
+        .with_cancellation(RunCancellation::with_timeout(Duration::from_secs(30)))
 }
 
 fn context(request: JsonValue, profile: JsonValue, credential_id: &str) -> Value {
@@ -222,6 +234,11 @@ fn opaque_openai_chat_accepts_tool_calls_without_content() {
         }])
     );
     assert_eq!(transport.take_sent().len(), 1);
+    assert_eq!(
+        OPENAI_OPAQUE_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+        1,
+        "separate OpenAI fixtures share only the immutable entry template"
+    );
 }
 
 #[test]

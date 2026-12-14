@@ -22,12 +22,13 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CREDENTIAL_ID: &str = "fixture-codex";
 const PROVIDER: &str = "openai-codex";
 const CLAIM_ACCOUNT_ID: &str = "acct-from-access-claim";
+static RESTRICTED_HARNESS_TEMPLATE_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
 struct PrivateAuthHome(PathBuf);
 
@@ -139,6 +140,18 @@ fn base64url_encode(input: &[u8]) -> String {
     output
 }
 
+fn restricted_harness_template() -> &'static AgentRunner {
+    static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        RESTRICTED_HARNESS_TEMPLATE_BUILDS.fetch_add(1, Ordering::SeqCst);
+        AgentRunner::from_file(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/llm/harness.rss"),
+            AgentConfig::default(),
+        )
+        .expect("production harness compiles")
+    })
+}
+
 fn run_restricted_harness(
     access_token: &str,
     scripted_transport: Arc<ScriptedHttpsTransport>,
@@ -164,15 +177,12 @@ fn run_restricted_harness(
             AuthHost::new(home_path.clone(), cancellation)
                 .map(|host| host.with_oauth_host(Arc::clone(&oauth)))
         });
-    let runner = AgentRunner::from_file(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rss/llm/harness.rss"),
-        AgentConfig::default(),
-    )
-    .expect("production harness compiles")
-    .with_host(AgentHostBridges {
-        auth_host_factory: Some(factory),
-        ..AgentHostBridges::default()
-    });
+    let runner = restricted_harness_template()
+        .clone()
+        .with_host(AgentHostBridges {
+            auth_host_factory: Some(factory),
+            ..AgentHostBridges::default()
+        });
     let mut sink = DiscardSink;
     let context = harness_context(
         "openai_responses",
@@ -184,7 +194,7 @@ fn run_restricted_harness(
         }),
         CREDENTIAL_ID,
     );
-    vm_value_to_json(
+    let result = vm_value_to_json(
         &runner
             .run_named_with_context_and_events(
                 "run_harness",
@@ -193,7 +203,13 @@ fn run_restricted_harness(
                 &RunCancellation::with_timeout(Duration::from_secs(30)),
             )
             .expect("harness invocation"),
-    )
+    );
+    assert_eq!(
+        RESTRICTED_HARNESS_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+        1,
+        "each metadata case clones the fixed immutable harness template"
+    );
+    result
 }
 
 #[test]

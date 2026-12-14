@@ -15,7 +15,11 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+static SOURCE_POLICY_TEMPLATE_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
 #[path = "support/gateway_ready.rs"]
 mod gateway_ready;
@@ -99,20 +103,35 @@ fn vm_to_json(value: &VmValue) -> Value {
     }
 }
 
+fn source_policy_template() -> &'static AgentRunner {
+    static TEMPLATE: OnceLock<AgentRunner> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        SOURCE_POLICY_TEMPLATE_BUILDS.fetch_add(1, Ordering::SeqCst);
+        let source = bundled_rss_sources()
+            .iter()
+            .find(|(key, _)| *key == "rss/agent/source_policy.rss")
+            .map(|(_, source)| *source)
+            .expect("generated catalog must embed rss/agent/source_policy.rss");
+        AgentRunner::from_source(source, AgentConfig::default())
+            .expect("generated source policy must compile")
+    })
+}
+
 /// Compiles the generated catalog's `rss/agent/source_policy.rss` bytes and
 /// runs its exported `run(context)` entry, returning the decision envelope.
 fn decide_policy(context: Value) -> Value {
-    let source = bundled_rss_sources()
-        .iter()
-        .find(|(key, _)| *key == "rss/agent/source_policy.rss")
-        .map(|(_, source)| *source)
-        .expect("generated catalog must embed rss/agent/source_policy.rss");
-    let runner = AgentRunner::from_source(source, AgentConfig::default())
-        .expect("generated source policy must compile");
-    let decision = runner
+    let decision = source_policy_template()
+        .clone()
+        .with_host(rustscript_agent::AgentHostBridges::default())
         .run_with_context(json_to_vm(&context))
         .expect("generated source policy must run");
-    vm_to_json(&decision)
+    let result = vm_to_json(&decision);
+    assert_eq!(
+        SOURCE_POLICY_TEMPLATE_BUILDS.load(Ordering::SeqCst),
+        1,
+        "all policy contexts use one immutable generated source template"
+    );
+    result
 }
 
 fn policy_bundled_success() -> Value {
